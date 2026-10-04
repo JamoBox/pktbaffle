@@ -10,9 +10,9 @@
 //!
 //! See ADR 0003.
 
-use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use libloading::Library;
@@ -254,8 +254,9 @@ pub struct WindowsLive {
     link_type: LinkType,
     // Mirrors the handle's pcap_setnonblock state so next_packet can tell
     // "nothing ready" apart from a blocking-mode read timeout: pcap_next_ex
-    // returns 0 for both. A Cell because set_nonblocking takes &self.
-    nonblocking: Cell<bool>,
+    // returns 0 for both. AtomicBool because set_nonblocking takes &self and
+    // to preserve Capture's RefUnwindSafe auto trait.
+    nonblocking: AtomicBool,
 }
 
 impl WindowsLive {
@@ -277,7 +278,7 @@ impl WindowsLive {
             link_type: handle.link_type(),
             handle,
             snaplen: snaplen as usize,
-            nonblocking: Cell::new(false),
+            nonblocking: AtomicBool::new(false),
         })
     }
 
@@ -308,7 +309,7 @@ impl WindowsLive {
         if unsafe { (lib.pcap_setnonblock)(raw, nb.into(), errbuf.as_mut_ptr()) } < 0 {
             return Err(unsafe { pcap_error("pcap_setnonblock", errbuf.as_ptr()) });
         }
-        self.nonblocking.set(nb);
+        self.nonblocking.store(nb, Ordering::Release);
         Ok(())
     }
 
@@ -343,7 +344,7 @@ impl WindowsLive {
                 }
                 // No packet: "nothing ready" in non-blocking mode, otherwise
                 // the 100 ms read timeout expired — retry.
-                0 if self.nonblocking.get() => return Ok(None),
+                0 if self.nonblocking.load(Ordering::Acquire) => return Ok(None),
                 0 => continue,
                 _ => return Err(self.handle.last_error("pcap_next_ex")),
             }
