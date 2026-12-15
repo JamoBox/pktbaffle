@@ -672,6 +672,25 @@ fn linuxsll_tcp_port() {
     compile("tcp port 443", LinkType::LinuxSll, Target::Classic).unwrap();
 }
 
+#[test]
+fn form_feed_is_not_filter_whitespace() {
+    // libpcap 1.10.3 accepts only space, tab, CR and LF as separators.
+    for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+        for target in [Target::Classic, Target::Extended] {
+            for f in ["tcp\x0cport 80", "\x0ctcp", "tcp\x0c"] {
+                assert!(
+                    compile(f, link, target).is_err(),
+                    "{f:?} must be rejected ({link:?}, {target:?})"
+                );
+            }
+        }
+    }
+    for f in ["tcp\rport 80", "\ttcp\n"] {
+        eth(f);
+    }
+    assert!(try_eth("tcp\x0bport 80").is_err());
+}
+
 // ── Unsupported features: must return Err, never panic ───────────────────────
 
 #[test]

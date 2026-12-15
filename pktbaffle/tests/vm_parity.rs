@@ -1354,3 +1354,15 @@ fn accepted_ipv6_nets_still_match() {
     assert!(hit("net 2001:db8::/128", v6(&[0x20, 0x01, 0x0d, 0xb8], 0)));
     assert!(!hit("net 2001:db8::/128", v6(&[0x20, 0x01, 0x0d, 0xb8], 1)));
 }
+
+// ── Form feed is not filter whitespace (#209) ─────────────────────────────────
+// libpcap 1.10.3 skips only space, tab, CR and LF; other control characters
+// are syntax errors. Accepted separators behave like spaces.
+
+#[test]
+fn cr_separator_matches_like_space() {
+    let tcp80 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 80, 0x02, 0);
+    let udp53 = eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1234, 53);
+    assert!(run_filter("tcp\rport 80", &tcp80));
+    assert!(!run_filter("tcp\rport 80", &udp53));
+}
