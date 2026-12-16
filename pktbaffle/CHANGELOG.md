@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`mpls` matches only EtherType 0x8847 and checks the label** (#185, #147).
+  `mpls` and `mpls <label>` no longer match MPLS multicast (0x8848), matching
+  libpcap 1.10.3, and the classic BPF backend now checks `<label>` for unicast
+  MPLS packets instead of matching every label.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a

@@ -195,38 +195,36 @@ fn vlan_with_id_masks_tci() {
 
 // ── MPLS ─────────────────────────────────────────────────────────────────────
 
-// `mpls` must accept both unicast (0x8847) AND multicast (0x8848) ethertypes.
+// `mpls` matches only the unicast MPLS ethertype (0x8847), as libpcap 1.10.3
+// does; 0x8848 is not matched (#185).
 #[test]
-fn mpls_any_accepts_both_ethertypes() {
+fn mpls_any_accepts_only_unicast_ethertype() {
     let prog = eth("mpls");
     // [0] ldh[12]
-    // [1] jeq 0x8847 jt→ACCEPT
-    // [2] jeq 0x8848 jt=0 (fall-through to ACCEPT), jf→DROP
-    // [3] ACCEPT, [4] DROP
+    // [1] jeq 0x8847 jt=0 (fall-through to ACCEPT), jf→DROP
+    // [2] ACCEPT, [3] DROP
     assert_eq!(prog[0], insn(LDH_ABS, 0, 0, 12));
     assert_eq!(prog[1].code, JEQ_K);
     assert_eq!(prog[1].k, 0x8847);
-    assert_eq!(prog[1].jt, 1); // jt → ACCEPT at [3]
-    assert_eq!(prog[2].code, JEQ_K);
-    assert_eq!(prog[2].k, 0x8848);
-    assert_eq!(prog[2].jt, 0); // jt → fall through to ACCEPT at [3]
-    assert_eq!(prog[3], insn(RET_K, 0, 0, ACCEPT));
-    assert_eq!(prog[4], insn(RET_K, 0, 0, DROP));
-    assert_eq!(prog.len(), 5);
+    assert_eq!(prog[1].jt, 0);
+    assert_eq!(prog[1].jf, 1);
+    assert_eq!(prog[2], insn(RET_K, 0, 0, ACCEPT));
+    assert_eq!(prog[3], insn(RET_K, 0, 0, DROP));
+    assert_eq!(prog.len(), 4);
 }
 
-// `mpls 12345` checks the top-20-bit label via RSH 12.
+// `mpls 12345` checks the top-20-bit label via RSH 12 (#147, #185).
 #[test]
 fn mpls_with_label_uses_rsh_12() {
     let prog = eth("mpls 12345");
-    // [0] ldh[12], [1] jeq 0x8847, [2] jeq 0x8848
-    // [3] ldw[14], [4] rsh 12, [5] jeq 12345
-    // [6] ACCEPT, [7] DROP
-    assert_eq!(prog[3], insn(LDW_ABS, 0, 0, 14));
-    assert_eq!(prog[4], insn(RSH_K, 0, 0, 12));
-    assert_eq!(prog[5].code, JEQ_K);
-    assert_eq!(prog[5].k, 12345);
-    assert_eq!(prog.len(), 8);
+    // [0] ldh[12], [1] jeq 0x8847
+    // [2] ldw[14], [3] rsh 12, [4] jeq 12345
+    // [5] ACCEPT, [6] DROP
+    assert_eq!(prog[2], insn(LDW_ABS, 0, 0, 14));
+    assert_eq!(prog[3], insn(RSH_K, 0, 0, 12));
+    assert_eq!(prog[4].code, JEQ_K);
+    assert_eq!(prog[4].k, 12345);
+    assert_eq!(prog.len(), 7);
 }
 
 // ── port 80 bug fix ──────────────────────────────────────────────────────────

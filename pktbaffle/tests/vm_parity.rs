@@ -1354,3 +1354,27 @@ fn accepted_ipv6_nets_still_match() {
     assert!(hit("net 2001:db8::/128", v6(&[0x20, 0x01, 0x0d, 0xb8], 0)));
     assert!(!hit("net 2001:db8::/128", v6(&[0x20, 0x01, 0x0d, 0xb8], 1)));
 }
+
+// ── MPLS ethertype and label (#185, #147) ─────────────────────────────────────
+// libpcap 1.10.3 matches only EtherType 0x8847 and checks the label for it.
+
+fn eth_mpls(ethertype: u16, label: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&MAC_B);
+    p.extend_from_slice(&MAC_A);
+    p.extend_from_slice(&ethertype.to_be_bytes());
+    p.extend_from_slice(&((label << 12) | (1 << 8) | 64).to_be_bytes());
+    p.extend_from_slice(&tcp(IP_A, IP_B, 1234, 80)[14..34]);
+    p
+}
+
+#[test]
+fn mpls_matches_unicast_and_checks_label() {
+    let unicast_100 = eth_mpls(0x8847, 100);
+    let multicast_100 = eth_mpls(0x8848, 100);
+    assert!(run_filter("mpls", &unicast_100));
+    assert!(run_filter("mpls 100", &unicast_100));
+    assert!(!run_filter("mpls 200", &unicast_100));
+    assert!(!run_filter("mpls", &multicast_100));
+    assert!(!run_filter("mpls 100", &multicast_100));
+}

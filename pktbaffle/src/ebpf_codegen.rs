@@ -929,17 +929,9 @@ impl Codegen {
                 message: "mpls cannot be matched on RawIp captures".into(),
             })?;
 
-        let bc = self.emit_load_half(off);
-        let eq_uni = Patch(self.push(Insn::jeq_imm(R4, 0x8847, 0)));
-        let cmp_mc = Patch(self.push(Insn::jne_imm(R4, 0x8848, 0)));
-        let after_et = self.insns.len();
-        self.resolve(eq_uni, after_et)?;
-
-        let mut p = Patches {
-            success: vec![],
-            failure: vec![bc, cmp_mc],
-        };
-
+        // Only the unicast MPLS ethertype 0x8847 matches, as in libpcap 1.10.3
+        // (#185).
+        let mut p = self.emit_ethertype(0x8847)?;
         if let Some(lbl) = label {
             let lse_off = off + 2;
             let bc2 = self.emit_load_word(lse_off);
