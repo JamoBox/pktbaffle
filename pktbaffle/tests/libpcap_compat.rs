@@ -208,12 +208,12 @@ fn udp_portrange() {
 
 #[test]
 fn tcp_src_portrange() {
-    eth("src tcp portrange 1024-65535");
+    eth("tcp src portrange 1024-65535");
 }
 
 #[test]
 fn tcp_dst_portrange() {
-    eth("dst tcp portrange 1024-65535");
+    eth("tcp dst portrange 1024-65535");
 }
 
 // ── Syntax parity: protocol keywords ─────────────────────────────────────────
@@ -1050,6 +1050,39 @@ fn net_within_the_mask_accepted_on_both_targets() {
         "net fe80::/10",
         "net 2001:db8::/128",
         "net ::/0",
+    ] {
+        eth(f);
+        compile(f, LinkType::Ethernet, Target::Extended)
+            .unwrap_or_else(|e| panic!("compile({f:?}, Extended) failed: {e}"));
+    }
+}
+
+// ── Direction after protocol keyword is rejected (#204) ─────────────────────
+// libpcap 1.10.3: `dir proto type` is a syntax error; `proto dir type` is valid.
+
+#[test]
+fn direction_after_protocol_rejected() {
+    for f in [
+        "dst tcp port 80",
+        "src and dst tcp port 80",
+        "src or dst tcp port 80",
+        "dst udp port 53",
+        "src sctp port 80",
+        "dst tcp portrange 1-5",
+    ] {
+        assert!(try_eth(f).is_err(), "{f:?} must be rejected (Classic)");
+        assert!(
+            compile(f, LinkType::Ethernet, Target::Extended).is_err(),
+            "{f:?} must be rejected (Extended)"
+        );
+    }
+    for f in [
+        "tcp dst port 80",
+        "tcp src and dst port 80",
+        "tcp src or dst port 80",
+        "udp dst port 53",
+        "sctp src port 80",
+        "tcp dst portrange 1-5",
     ] {
         eth(f);
         compile(f, LinkType::Ethernet, Target::Extended)
