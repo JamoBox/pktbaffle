@@ -384,6 +384,7 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         }
         Primitive::EtherProto(et) => g.ethertype = Some(*et as u32),
         Primitive::Vlan { .. } => g.ethertype = Some(0x8100),
+        Primitive::Mpls { .. } => g.ethertype = Some(0x8847),
         Primitive::PppoeDiscovery => g.ethertype = Some(0x8863),
         Primitive::PppoeSession { .. } => g.ethertype = Some(0x8864),
         Primitive::IpProtoChain(n) => {
@@ -394,9 +395,8 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
             g.ethertype = Some(0x86dd);
             g.ip6_nh = Some(*n);
         }
-        // MPLS matches two ethertypes; the rest imply no hoistable guard.
-        Primitive::Mpls { .. }
-        | Primitive::EtherHost { .. }
+        // The rest imply no hoistable guard.
+        Primitive::EtherHost { .. }
         | Primitive::EtherMulticast
         | Primitive::Len { .. }
         | Primitive::ByteAccess(_)
@@ -1391,16 +1391,10 @@ impl Codegen {
     // ── MPLS ──────────────────────────────────────────────────────────────────
 
     fn emit_mpls(&mut self, label: Option<u32>) -> Result<Patches> {
-        // MPLS unicast ethertype is 0x8847; multicast is 0x8848.
-        // Emit: ethertype == 0x8847 OR ethertype == 0x8848.
+        // MPLS unicast ethertype is 0x8847; libpcap 1.10.3 does not match
+        // multicast (0x8848) (#185).
         if let Some(off) = self.ether_proto_offset() {
-            self.push(Insn::ldh_abs(off));
-            let i_unicast = self.push(Insn::jeq_k(0x8847, 0xff, 0)); // match → success branch
-            let i_mcast = self.push(Insn::jeq_k(0x8848, 0, 0xff)); // no match → fail
-            let mut p = Patches {
-                success: vec![Patch::Jt(i_unicast)],
-                failure: vec![Patch::Jf(i_mcast)],
-            };
+            let mut p = self.emit_ethertype(0x8847)?;
             if let Some(lbl) = label {
                 // MPLS label stack entry is at ether_proto_offset + 2.
                 // Label is the top 20 bits of the 32-bit label stack entry.

@@ -143,7 +143,7 @@ pub enum Primitive {
     Ip6Multicast,
     /// Match VLAN-tagged packets (ethertype 0x8100), optionally with a specific VLAN ID.
     Vlan { id: Option<u16> },
-    /// Match MPLS-labeled packets (ethertype 0x8847/0x8848), optionally with a specific label.
+    /// Match MPLS-labeled packets (ethertype 0x8847), optionally with a specific label.
     Mpls { label: Option<u32> },
     /// PPPoE Discovery (ethertype 0x8863).
     PppoeDiscovery,

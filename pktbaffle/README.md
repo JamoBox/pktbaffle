@@ -237,7 +237,7 @@ ether proto 0x86dd               # EtherType = IPv6
 ```
 vlan                      # any VLAN-tagged frame (EtherType 0x8100)
 vlan 100                  # VLAN ID 100 specifically
-mpls                      # any MPLS-labeled packet (EtherType 0x8847 or 0x8848)
+mpls                      # any MPLS-labeled packet (EtherType 0x8847)
 mpls 1000                 # MPLS label 1000 specifically
 pppoed                    # PPPoE Discovery (EtherType 0x8863)
 pppoes                    # PPPoE Session (EtherType 0x8864)
