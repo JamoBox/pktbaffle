@@ -575,19 +575,35 @@ impl Parser<'_> {
         match self.cur_tok() {
             Some(Token::Src) => {
                 self.advance();
-                if self.eat(&Token::And) && self.cur_tok() == Some(&Token::Dst) {
-                    self.advance();
-                    Dir::SrcAndDst
-                } else if self.eat(&Token::Or) && self.cur_tok() == Some(&Token::Dst) {
-                    self.advance();
-                    Dir::SrcOrDst
-                } else {
-                    Dir::Src
+                match (self.cur_tok(), self.peek_tok(1)) {
+                    (Some(Token::And), Some(Token::Dst)) => {
+                        self.advance();
+                        self.advance();
+                        Dir::SrcAndDst
+                    }
+                    (Some(Token::Or), Some(Token::Dst)) => {
+                        self.advance();
+                        self.advance();
+                        Dir::SrcOrDst
+                    }
+                    _ => Dir::Src,
                 }
             }
             Some(Token::Dst) => {
                 self.advance();
-                Dir::Dst
+                match (self.cur_tok(), self.peek_tok(1)) {
+                    (Some(Token::And), Some(Token::Src)) => {
+                        self.advance();
+                        self.advance();
+                        Dir::SrcAndDst
+                    }
+                    (Some(Token::Or), Some(Token::Src)) => {
+                        self.advance();
+                        self.advance();
+                        Dir::SrcOrDst
+                    }
+                    _ => Dir::Dst,
+                }
             }
             _ => Dir::SrcOrDst,
         }
