@@ -475,7 +475,7 @@ fn ether_dst_mac_no_host() {
 
 #[test]
 fn sctp_port() {
-    let p = eth_prog("src sctp port 36412");
+    let p = eth_prog("sctp src port 36412");
     last_two_are_ret(&p);
 }
 
@@ -2252,4 +2252,48 @@ fn net_within_the_mask_is_still_accepted() {
         assert!(pktbaffle::parse(f).is_ok(), "{f:?} must compile");
     }
     assert_eq!(ast("net 10.1/24"), ast("net 10.1.0.0/24"));
+}
+
+// ── Protocol keyword after a direction qualifier is rejected (#204) ──────────
+// libpcap's grammar is `proto dir type`; `dir proto type` is a syntax error
+// in libpcap 1.10.3.
+
+#[test]
+fn protocol_after_direction_is_rejected() {
+    for f in [
+        "dst tcp port 80",
+        "src and dst tcp port 80",
+        "src or dst tcp port 80",
+        "dst udp port 53",
+        "src sctp port 80",
+        "dst tcp portrange 1-5",
+    ] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
+        assert!(
+            compile(f, LinkType::Ethernet, Target::Classic).is_err(),
+            "{f:?} must be rejected (Classic)"
+        );
+        assert!(
+            compile(f, LinkType::Ethernet, Target::Extended).is_err(),
+            "{f:?} must be rejected (Extended)"
+        );
+    }
+}
+
+#[test]
+fn protocol_before_direction_is_accepted() {
+    for f in [
+        "tcp dst port 80",
+        "tcp src and dst port 80",
+        "tcp src or dst port 80",
+        "udp dst port 53",
+        "sctp src port 80",
+        "tcp dst portrange 1-5",
+    ] {
+        assert!(pktbaffle::parse(f).is_ok(), "{f:?} must parse");
+        compile(f, LinkType::Ethernet, Target::Classic)
+            .unwrap_or_else(|e| panic!("compile({f:?}, Classic) failed: {e}"));
+        compile(f, LinkType::Ethernet, Target::Extended)
+            .unwrap_or_else(|e| panic!("compile({f:?}, Extended) failed: {e}"));
+    }
 }

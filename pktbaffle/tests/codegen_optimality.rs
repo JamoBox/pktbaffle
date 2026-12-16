@@ -1661,8 +1661,8 @@ fn sctp_port_and_portrange() {
     for f in &[
         "sctp port 9899",
         "sctp portrange 5000-6000",
-        "src sctp port 9899",
-        "dst sctp portrange 5000-6000",
+        "sctp src port 9899",
+        "sctp dst portrange 5000-6000",
     ] {
         let insns = cbpf(f);
         assert_well_formed(f, &insns);

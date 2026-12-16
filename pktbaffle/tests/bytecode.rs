@@ -451,29 +451,28 @@ fn sctp_port_emits_ethertype_check_exactly_once() {
     );
 }
 
-// Directed forms: `src tcp port`, `dst udp port`.
-// Prereqs are the same 12-instruction dual-path block; only the port check shrinks.
+// Directed forms: `tcp src port`, `udp dst port` (libpcap's `proto dir type`
+// order; `src tcp port` is a syntax error in libpcap 1.10.3, #204).
 #[test]
-fn src_tcp_port_emits_single_ethertype_check() {
-    let prog = eth("src tcp port 80");
+fn tcp_src_port_emits_single_ethertype_check() {
+    let prog = eth("tcp src port 80");
     let eth_loads = prog
         .iter()
         .filter(|i| i.code == LDH_ABS && i.k == 12)
         .count();
     assert_eq!(eth_loads, 1);
-    // 12 prereq + 2 port (src only) + 2 terminals = 16
-    assert_eq!(prog.len(), 16);
+    assert_eq!(prog.len(), 11);
 }
 
 #[test]
-fn dst_udp_port_emits_single_ethertype_check() {
-    let prog = eth("dst udp port 53");
+fn udp_dst_port_emits_single_ethertype_check() {
+    let prog = eth("udp dst port 53");
     let eth_loads = prog
         .iter()
         .filter(|i| i.code == LDH_ABS && i.k == 12)
         .count();
     assert_eq!(eth_loads, 1);
-    assert_eq!(prog.len(), 16);
+    assert_eq!(prog.len(), 11);
 }
 
 // Proto-qualified portrange forms.
@@ -491,10 +490,10 @@ fn tcp_portrange_emits_ethertype_check_exactly_once() {
 }
 
 #[test]
-fn src_tcp_portrange_is_valid() {
-    // Before the fix, `src tcp portrange N-M` would fail to parse because
-    // parse_after_dir only accepted `port`, not `portrange`, after a proto keyword.
-    let prog = eth("src tcp portrange 1024-65535");
+fn tcp_src_portrange_is_valid() {
+    // `tcp src portrange N-M` is the libpcap spelling (`src tcp ...` is rejected,
+    // libpcap 1.10.3, #204).
+    let prog = eth("tcp src portrange 1024-65535");
     assert_eq!(
         prog.last().unwrap(),
         &insn(RET_K, 0, 0, DROP),

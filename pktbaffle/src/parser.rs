@@ -599,45 +599,6 @@ impl Parser<'_> {
             Some(Token::Net)       => { self.advance(); self.parse_net(dir) }
             Some(Token::Port)      => { self.advance(); self.parse_port(dir, None) }
             Some(Token::PortRange) => { self.advance(); self.parse_portrange(dir, None) }
-            Some(Token::Tcp) => {
-                self.advance();
-                if self.eat(&Token::Port) {
-                    self.parse_port(dir, Some(Proto::Tcp))
-                } else if self.eat(&Token::PortRange) {
-                    self.parse_portrange(dir, Some(Proto::Tcp))
-                } else {
-                    Err(self.err(format!(
-                        "expected 'port' or 'portrange' after 'tcp', got {:?}",
-                        self.cur_tok()
-                    )))
-                }
-            }
-            Some(Token::Udp) => {
-                self.advance();
-                if self.eat(&Token::Port) {
-                    self.parse_port(dir, Some(Proto::Udp))
-                } else if self.eat(&Token::PortRange) {
-                    self.parse_portrange(dir, Some(Proto::Udp))
-                } else {
-                    Err(self.err(format!(
-                        "expected 'port' or 'portrange' after 'udp', got {:?}",
-                        self.cur_tok()
-                    )))
-                }
-            }
-            Some(Token::Sctp) => {
-                self.advance();
-                if self.eat(&Token::Port) {
-                    self.parse_port(dir, Some(Proto::Sctp))
-                } else if self.eat(&Token::PortRange) {
-                    self.parse_portrange(dir, Some(Proto::Sctp))
-                } else {
-                    Err(self.err(format!(
-                        "expected 'port' or 'portrange' after 'sctp', got {:?}",
-                        self.cur_tok()
-                    )))
-                }
-            }
             Some(Token::Ipv4(..)) | Some(Token::Ipv6(_)) | Some(Token::Num(_)) => {
                 self.parse_host(dir)
             }
