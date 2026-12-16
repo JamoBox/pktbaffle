@@ -2253,3 +2253,35 @@ fn net_within_the_mask_is_still_accepted() {
     }
     assert_eq!(ast("net 10.1/24"), ast("net 10.1.0.0/24"));
 }
+
+// ── Reversed portrange bounds (#153) ──────────────────────────────────────────
+// libpcap 1.10.3 swaps `portrange LO-HI` when LO > HI; every spelling shares
+// `parse_portrange`.
+
+#[test]
+fn reversed_portrange_bounds_are_swapped() {
+    for (reversed, sorted) in [
+        ("portrange 100-50", "portrange 50-100"),
+        ("src portrange 100-50", "src portrange 50-100"),
+        ("dst portrange 2032-1000", "dst portrange 1000-2032"),
+        ("tcp portrange 90-60", "tcp portrange 60-90"),
+        ("udp src portrange 2000-1000", "udp src portrange 1000-2000"),
+        ("tcp dst portrange 65535-0", "tcp dst portrange 0-65535"),
+    ] {
+        assert_eq!(ast(reversed), ast(sorted), "{reversed:?} vs {sorted:?}");
+        let classic_rev = compile(reversed, LinkType::Ethernet, Target::Classic).unwrap();
+        let classic_sorted = compile(sorted, LinkType::Ethernet, Target::Classic).unwrap();
+        assert_eq!(
+            classic_rev.instructions(),
+            classic_sorted.instructions(),
+            "{reversed:?} vs {sorted:?} on Classic"
+        );
+        let extended_rev = compile(reversed, LinkType::Ethernet, Target::Extended).unwrap();
+        let extended_sorted = compile(sorted, LinkType::Ethernet, Target::Extended).unwrap();
+        assert_eq!(
+            extended_rev.as_extended().unwrap().instructions(),
+            extended_sorted.as_extended().unwrap().instructions(),
+            "{reversed:?} vs {sorted:?} on Extended"
+        );
+    }
+}

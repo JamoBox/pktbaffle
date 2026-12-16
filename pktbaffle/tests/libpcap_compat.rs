@@ -216,6 +216,24 @@ fn tcp_dst_portrange() {
     eth("dst tcp portrange 1024-65535");
 }
 
+#[test]
+fn reversed_portrange_bounds() {
+    // libpcap 1.10.3 swaps LO and HI when LO > HI.
+    for (reversed, sorted) in [
+        ("portrange 100-50", "portrange 50-100"),
+        ("src portrange 100-50", "src portrange 50-100"),
+        ("dst portrange 65535-0", "dst portrange 0-65535"),
+        ("tcp portrange 90-60", "tcp portrange 60-90"),
+        ("udp src portrange 2000-1000", "udp src portrange 1000-2000"),
+    ] {
+        assert_eq!(
+            eth(reversed).instructions(),
+            eth(sorted).instructions(),
+            "{reversed:?} vs {sorted:?}"
+        );
+    }
+}
+
 // ── Syntax parity: protocol keywords ─────────────────────────────────────────
 // pcap-filter(7): ip, ip6, arp, rarp, tcp, udp, icmp, icmp6, ah, esp,
 //                 pim, igrp, vrrp, igmp, sctp
