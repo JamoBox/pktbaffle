@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Out-of-range `vlan`, `mpls`, `proto` and `ether proto` numbers are rejected**
+  (#161). The parser narrowed these numbers with unchecked casts, so
+  `vlan 65636` became `vlan 100` and `proto 262` became `proto 6`. Values above
+  the field maximum now return a parse error; `proto N` matches `ip proto N`.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a
