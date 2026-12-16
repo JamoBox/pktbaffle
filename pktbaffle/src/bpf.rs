@@ -437,8 +437,9 @@ impl std::fmt::Display for Insn {
 }
 
 /// Format a single instruction, optionally with its program counter so that
-/// conditional-jump targets can be printed as absolute instruction indices
-/// (matching libpcap's `bpf_dump` output).
+/// jump targets can be printed as absolute instruction indices (matching
+/// libpcap's `bpf_dump` output). With `pc = None` (standalone `Insn` Display)
+/// jump offsets are printed as raw relative values.
 fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> std::fmt::Result {
     let code = insn.code;
     let k = insn.k;
@@ -500,7 +501,8 @@ fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> 
             let op = code & 0xf0;
             let src = code & 0x08;
             if op == BPF_JA {
-                return write!(f, "{:<8} {}", "ja", k);
+                let target = pc.map_or(k as usize, |i| i + 1 + k as usize);
+                return write!(f, "{:<8} {}", "ja", target);
             }
             let mnem = match op {
                 BPF_JEQ => "jeq",
@@ -680,6 +682,14 @@ mod tests {
         assert!(s.contains("(000) ldh      [12]"), "got: {s}");
         assert!(s.contains("jt 3"), "got: {s}");
         assert!(s.contains("jf 15"), "got: {s}");
+    }
+
+    #[test]
+    fn display_program_absolute_ja_target() {
+        // ja at instruction index 0, k=1 → abs 2
+        let prog = Program::new(vec![Insn::ja(1), Insn::ret_k(0), Insn::ret_k(1)]);
+        let s = prog.to_string();
+        assert!(s.contains("(000) ja       2"), "got: {s}");
     }
 }
 

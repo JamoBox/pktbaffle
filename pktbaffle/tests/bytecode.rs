@@ -754,3 +754,12 @@ fn tcp_and_port_80_compiles_and_has_correct_terminals() {
     assert_eq!(prog[n - 2], insn(RET_K, 0, 0, ACCEPT));
     assert_eq!(prog[n - 1], insn(RET_K, 0, 0, DROP));
 }
+
+// Program Display prints jump targets as absolute instruction indices, like
+// libpcap's bpf_dump (#215).
+#[test]
+fn display_program_ja_is_absolute() {
+    let prog = compile("tcp port 80", LinkType::Ethernet, Target::Classic).unwrap();
+    let s = prog.as_classic().unwrap().to_string();
+    assert!(s.contains("(008) ja       12"), "got: {s}");
+}
