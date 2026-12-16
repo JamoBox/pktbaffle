@@ -215,13 +215,19 @@ fn mpls_any_accepts_both_ethertypes() {
     assert_eq!(prog.len(), 5);
 }
 
-// `mpls 12345` checks the top-20-bit label via RSH 12.
+// `mpls 12345` checks the top-20-bit label via RSH 12 on both ethertypes.
 #[test]
 fn mpls_with_label_uses_rsh_12() {
     let prog = eth("mpls 12345");
-    // [0] ldh[12], [1] jeq 0x8847, [2] jeq 0x8848
+    // [0] ldh[12], [1] jeq 0x8847 jt→[3] (skip the 0x8848 test), [2] jeq 0x8848 jt=0→[3]
     // [3] ldw[14], [4] rsh 12, [5] jeq 12345
     // [6] ACCEPT, [7] DROP
+    assert_eq!(prog[1].code, JEQ_K);
+    assert_eq!(prog[1].k, 0x8847);
+    assert_eq!(prog[1].jt, 1);
+    assert_eq!(prog[2].code, JEQ_K);
+    assert_eq!(prog[2].k, 0x8848);
+    assert_eq!(prog[2].jt, 0);
     assert_eq!(prog[3], insn(LDW_ABS, 0, 0, 14));
     assert_eq!(prog[4], insn(RSH_K, 0, 0, 12));
     assert_eq!(prog[5].code, JEQ_K);

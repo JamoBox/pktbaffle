@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **cBPF `mpls <label>` checks the label on unicast MPLS** (#147). The
+  0x8847 branch jumped straight to accept and skipped the label compare, so
+  `mpls 100` matched every unicast MPLS packet. Both 0x8847 and 0x8848 now
+  reach the top-label check.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a

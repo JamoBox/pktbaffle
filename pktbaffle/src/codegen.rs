@@ -1392,25 +1392,32 @@ impl Codegen {
 
     fn emit_mpls(&mut self, label: Option<u32>) -> Result<Patches> {
         // MPLS unicast ethertype is 0x8847; multicast is 0x8848.
-        // Emit: ethertype == 0x8847 OR ethertype == 0x8848.
         if let Some(off) = self.ether_proto_offset() {
             self.push(Insn::ldh_abs(off));
-            let i_unicast = self.push(Insn::jeq_k(0x8847, 0xff, 0)); // match → success branch
-            let i_mcast = self.push(Insn::jeq_k(0x8848, 0, 0xff)); // no match → fail
-            let mut p = Patches {
-                success: vec![Patch::Jt(i_unicast)],
-                failure: vec![Patch::Jf(i_mcast)],
-            };
             if let Some(lbl) = label {
+                // Both ethertypes fall through to the label check, as in
+                // libpcap (`mpls 100` must check unicast 0x8847 too).
+                self.push(Insn::jeq_k(0x8847, 1, 0));
+                let i_mcast = self.push(Insn::jeq_k(0x8848, 0, 0xff));
                 // MPLS label stack entry is at ether_proto_offset + 2.
                 // Label is the top 20 bits of the 32-bit label stack entry.
                 let lse_off = off + 2;
                 self.push(Insn::ldw_abs(lse_off));
                 self.push(Insn::rsh_k(12));
                 let idx = self.push(Insn::jeq_k(lbl, 0, 0xff));
-                p.failure.push(Patch::Jf(idx));
+                Ok(Patches {
+                    success: vec![],
+                    failure: vec![Patch::Jf(i_mcast), Patch::Jf(idx)],
+                })
+            } else {
+                // Emit: ethertype == 0x8847 OR ethertype == 0x8848.
+                let i_unicast = self.push(Insn::jeq_k(0x8847, 0xff, 0));
+                let i_mcast = self.push(Insn::jeq_k(0x8848, 0, 0xff));
+                Ok(Patches {
+                    success: vec![Patch::Jt(i_unicast)],
+                    failure: vec![Patch::Jf(i_mcast)],
+                })
             }
-            Ok(p)
         } else {
             Err(Error::CodegenError {
                 message: "mpls cannot be matched on RawIp captures".into(),

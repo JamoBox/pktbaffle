@@ -674,6 +674,7 @@ mod parity {
                 eth_ipv4_tcp(MAC_MCAST, MAC_A, IP_A, [224, 0, 0, 1], 1234, 80, 0x02, 100),
             ),
             ("mpls_100", eth_mpls(100)),
+            ("mpls_200", eth_mpls(200)),
             ("pppoes_7", eth_pppoe(0x8864, 7)),
             ("pppoed", eth_pppoe(0x8863, 0)),
             ("ipv4_frag_tcp", ipv4_non_first_fragment()),
@@ -740,8 +741,6 @@ mod parity {
         // ── #133: no offset shift after `vlan`.
         known("vlan 100 and ip", "vlan100_tcp80", "#133"),
         known("vlan and tcp port 80", "vlan100_tcp80", "#133"),
-        // ── #147: the cBPF *oracle* ignores the label of unicast MPLS.
-        known("mpls 200", "mpls_100", "#147"),
         // ── #148: no IPv4 non-first-fragment guard on port/portrange.
         known("port 80", "ipv4_frag_tcp", "#148"),
         known("tcp port 80", "ipv4_frag_tcp", "#148"),
