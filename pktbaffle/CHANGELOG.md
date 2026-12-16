@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`dst or src` / `dst and src` direction qualifiers are accepted** (#195).
+  The parser now accepts both qualifier orders like libpcap and rejects the
+  dangling forms `src and host ...` and `src or port ...`, which it previously
+  treated as plain `src`.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a

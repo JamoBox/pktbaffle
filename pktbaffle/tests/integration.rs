@@ -2253,3 +2253,54 @@ fn net_within_the_mask_is_still_accepted() {
     }
     assert_eq!(ast("net 10.1/24"), ast("net 10.1.0.0/24"));
 }
+
+// ── Direction qualifier order (#195) ──────────────────────────────────────────
+// libpcap 1.10.3 accepts both `src or dst` and `dst or src` (same for `and`),
+// and rejects a dangling `src and X` / `dst or X` without the opposite keyword.
+
+#[test]
+fn dst_first_direction_qualifiers_match_src_first() {
+    for (dst_first, src_first) in [
+        ("dst or src host 1.2.3.4", "src or dst host 1.2.3.4"),
+        ("dst and src port 80", "src and dst port 80"),
+        ("dst or src net 10.0.0.0/8", "src or dst net 10.0.0.0/8"),
+        (
+            "ip6 dst or src host 2001:db8::1",
+            "ip6 src or dst host 2001:db8::1",
+        ),
+        (
+            "ether dst and src host aa:bb:cc:dd:ee:ff",
+            "ether src and dst host aa:bb:cc:dd:ee:ff",
+        ),
+        (
+            "tcp dst and src portrange 80-90",
+            "tcp src and dst portrange 80-90",
+        ),
+        ("not dst or src host 1.2.3.4", "not src or dst host 1.2.3.4"),
+    ] {
+        assert_eq!(
+            ast(dst_first),
+            ast(src_first),
+            "{dst_first:?} vs {src_first:?}"
+        );
+        for target in [Target::Classic, Target::Extended] {
+            assert!(
+                compile(dst_first, LinkType::Ethernet, target).is_ok(),
+                "{dst_first:?} on {target:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dangling_direction_connectives_are_errors() {
+    for f in [
+        "src and host 1.2.3.4",
+        "src or port 80",
+        "src and tcp port 80",
+        "src and 1.2.3.4",
+        "ether src or aa:bb:cc:dd:ee:ff",
+    ] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
+    }
+}

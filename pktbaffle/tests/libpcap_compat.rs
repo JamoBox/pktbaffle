@@ -78,6 +78,31 @@ fn src_and_dst_host() {
 }
 
 #[test]
+fn dst_first_direction_qualifiers() {
+    // libpcap 1.10.3 accepts both orders for `src/dst or/and src/dst`.
+    eth("dst or src host 1.2.3.4");
+    eth("dst and src port 80");
+    eth("dst or src net 10.0.0.0/8");
+    eth("ip6 dst or src host 2001:db8::1");
+    eth("ether dst and src host aa:bb:cc:dd:ee:ff");
+    eth("tcp dst and src portrange 80-90");
+    eth("not dst or src host 1.2.3.4");
+}
+
+#[test]
+fn dangling_direction_connectives_are_rejected() {
+    for f in [
+        "src and host 1.2.3.4",
+        "src or port 80",
+        "src and tcp port 80",
+        "src and 1.2.3.4",
+        "ether src or aa:bb:cc:dd:ee:ff",
+    ] {
+        assert!(try_eth(f).is_err(), "{f:?} must be rejected");
+    }
+}
+
+#[test]
 fn host_ipv6() {
     eth("host 2001:db8::1");
 }
