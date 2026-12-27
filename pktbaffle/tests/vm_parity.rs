@@ -2322,3 +2322,45 @@ fn shift_boundary_31_matches_packet_bits() {
         assert!(!run_filter(filter, &negative), "{filter}");
     }
 }
+
+// ── `==` is `=` (#150); less/greater are inclusive (#213) ────────────────────
+
+#[test]
+fn double_equals_and_inclusive_lengths() {
+    let syn = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 80, 443, 0x02, 0);
+    let ack = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 443, 0x10, 0);
+    let len60 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 80, 0x02, 6);
+    let udp53 = eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1234, 53);
+    let echo = eth_ipv4_icmp(IP_A, IP_B, 8, 0);
+    let reply = eth_ipv4_icmp(IP_A, IP_B, 0, 0);
+    let [b63, b64, b65] = [vec![0; 63], vec![0; 64], vec![0; 65]];
+    // (filter, matching frame, non-matching frame); verdicts from libpcap 1.10.3.
+    let cases = [
+        ("len == 60", &len60, &syn),
+        ("ip[9] == 6", &syn, &udp53),
+        ("tcp[13] == 2", &syn, &ack),
+        ("tcp[0:2] == 80", &syn, &ack),
+        ("icmp[icmptype] == icmp-echo", &echo, &reply),
+        ("less 64", &b64, &b65),
+        ("greater 64", &b64, &b63),
+        ("len < 64", &b63, &b64),
+        ("len > 64", &b65, &b64),
+    ];
+    for (filter, yes, no) in cases {
+        for (pkt, want) in [(yes, true), (no, false)] {
+            assert_eq!(run_filter(filter, pkt), want, "{filter} on {pkt:02x?}");
+            // The IPv4 cases again without a link header and as Linux SLL.
+            if pkt.get(12..14) != Some(&[0x08, 0x00][..]) || filter.starts_with("len") {
+                continue;
+            }
+            let raw = pkt[14..].to_vec();
+            let mut sll = vec![0; 14];
+            sll.extend_from_slice(&pkt[12..]);
+            for (link, frame) in [(LinkType::RawIp, raw), (LinkType::LinuxSll, sll)] {
+                let p = compile(filter, link, Target::Classic).unwrap();
+                let got = pktbaffle::vm::run(p.instructions(), &frame);
+                assert_eq!(got, want, "{filter} on {link:?}");
+            }
+        }
+    }
+}

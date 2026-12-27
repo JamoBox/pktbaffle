@@ -60,7 +60,7 @@ let prog = compile("tcp port 443", LinkType::Ethernet, Target::Classic)?;
 println!("{} instructions", prog.len());
 let bytes = prog.to_le_bytes(); // 8 bytes per instruction, little-endian
 
-// eBPF — load into an XDP or TC hook
+// eBPF — load as an XDP program
 let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended)?;
 let bytes = prog.to_le_bytes();
 ```
@@ -277,8 +277,8 @@ len > 1500                # larger than standard Ethernet MTU
 len == 40                 # exactly 40 bytes
 len != 1500               # anything but 1500 bytes
 
-less 64                   # synonym for len < 64
-greater 1400              # synonym for len > 1400
+less 64                   # synonym for len <= 64
+greater 1400              # synonym for len >= 1400
 ```
 
 ### Raw byte access
@@ -445,7 +445,7 @@ for insn in cbpf.instructions() {
 
 ### Extended BPF (`Target::Extended`)
 
-Produces an `ebpf::Program` for modern Linux kernel attachment points (XDP, TC, cgroup filters). The program is translated from the classic one for the same filter, so both targets match the same packets.
+Produces an `ebpf::Program` for the Linux XDP hook, and no other: it must be loaded as `BPF_PROG_TYPE_XDP`. It takes a `struct xdp_md` context (`data` at offset 0, `data_end` at offset 4) and returns `XDP_PASS` (2) for a match and `XDP_DROP` (1) otherwise, so attaching it as is drops every packet that does not match. The program is translated from the classic one for the same filter, so both targets match the same packets.
 
 ```rust
 let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended)?;
@@ -471,7 +471,6 @@ for insn in ebpf.instructions() {
 | Raw socket (`AF_PACKET`, `SOCK_RAW`) | `Classic` |
 | `pcap` / Npcap / `/dev/bpf` | `Classic` |
 | XDP (`BPF_PROG_TYPE_XDP`) | `Extended` |
-| TC classifier (`BPF_PROG_TYPE_SCHED_CLS`) | `Extended` |
 | Userspace software filter | `Classic` + `vm` feature |
 
 ---
