@@ -169,6 +169,12 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
         // ── two-character operators first ────────────────────────────────────
         if pos + 1 < len {
             match (bytes[pos], bytes[pos + 1]) {
+                // libpcap's scanner returns `=` for `==`.
+                (b'=', b'=') => {
+                    push!(Token::Eq);
+                    pos += 2;
+                    continue;
+                }
                 (b'!', b'=') => {
                     push!(Token::Ne);
                     pos += 2;
@@ -663,6 +669,18 @@ mod tests {
             lex("tcp\x0bport 80"),
             Err(Error::LexError { ch: '\x0b', .. })
         ));
+    }
+
+    #[test]
+    fn double_equals_is_one_eq() {
+        // As in libpcap 1.10.3's scanner.
+        let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
+        assert_eq!(toks("=="), [Token::Eq]);
+        assert_eq!(toks("= ="), [Token::Eq, Token::Eq]);
+        assert_eq!(toks("==="), [Token::Eq, Token::Eq]);
+        assert_eq!(toks("!=="), [Token::Ne, Token::Eq]);
+        assert_eq!(toks("<=="), [Token::Le, Token::Eq]);
+        assert_eq!(toks(">=="), [Token::Ge, Token::Eq]);
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! `pktbaffle` turns the same filter syntax used by `tcpdump` and
 //! `pcap_compile(3)` into compact bytecode with no C runtime dependency.
 //! The output can be attached to a raw socket with `SO_ATTACH_FILTER`
-//! (classic BPF) or loaded into an XDP / TC hook (extended BPF).
+//! (classic BPF) or loaded as an XDP program (extended BPF). Extended output is
+//! XDP-only (`BPF_PROG_TYPE_XDP`): it reads `struct xdp_md` and returns
+//! `XDP_PASS` for a match and `XDP_DROP` otherwise.
 //!
 //! # Quick start
 //!
@@ -18,7 +20,7 @@
 //! assert!(prog.len() > 0);
 //! let bytes = prog.to_le_bytes(); // 8 bytes per instruction, little-endian
 //!
-//! // eBPF — load into an XDP or TC program
+//! // eBPF — load as an XDP program
 //! let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended).unwrap();
 //! let bytes = prog.to_le_bytes();
 //! ```
@@ -112,7 +114,10 @@ pub enum Target {
     /// so [`compile`] returns [`Error::CodegenError`] instead of a longer
     /// program. It can refuse a shorter one with `ENOMEM`; see there.
     Classic,
-    /// Extended BPF (eBPF) — for XDP, TC, and other modern hooks.
+    /// Extended BPF (eBPF) — for XDP only (`BPF_PROG_TYPE_XDP`).
+    ///
+    /// The program reads `struct xdp_md` and returns `XDP_PASS` for a match
+    /// and `XDP_DROP` otherwise; it cannot be used with other program types.
     Extended,
 }
 

@@ -1428,6 +1428,172 @@ fn mpls_matches_unicast_and_checks_label() {
     assert!(!run_filter("mpls 100", &multicast_100));
 }
 
+// ── Encapsulation: vlan / mpls / pppoes move the headers (#138, #139, #142, #155)
+
+/// libpcap 1.10.3's verdicts (`pcap_compile` + `pcap_offline_filter` on
+/// DLT_EN10MB) for [`encap_frames`], in that order. Everything after one of
+/// these keywords is decoded past its header, on both sides of an `or` and
+/// after `not` too: `vlan 100 or vlan 200` looks for 200 in a second tag, and
+/// `not vlan and ip` for the ethertype behind a tag that is not there.
+const ENCAP_VERDICTS: &[(&str, &str)] = &[
+    (
+        "ether src aa:bb:cc:dd:ee:ff and vlan 100 and ip",
+        "0000010011011000000000",
+    ),
+    ("len > 10 and vlan and tcp", "0000011100011000000000"),
+    ("(vlan 100 or vlan 200) and tcp", "0000000000000110000000"),
+    ("vlan 100 or vlan 200", "0000011011111110000001"),
+    ("vlan 100 and vlan 5 or tcp", "0000000000000110000000"),
+    ("vlan and vlan", "0000000000000110000000"),
+    ("vlan and vlan and ip", "0000000000000110000000"),
+    (
+        "vlan 5 and vlan 200 and tcp port 80",
+        "0000000000000100000000",
+    ),
+    ("vlan and not vlan", "0000011111111000000001"),
+    ("not vlan and ip", "0000000000000000000000"),
+    ("vlan or ip", "0000011111111110000001"),
+    ("vlan and not tcp and not vlan", "0000000011100000000001"),
+    ("vlan and ip[9] = 17", "0000000010000000000000"),
+    ("tcp or (vlan and tcp)", "1100011100011000000000"),
+    ("udp or (vlan and udp)", "0010000010000000000000"),
+    ("icmp or (vlan and icmp)", "0001000001000000000000"),
+    ("icmp6 or (vlan and icmp6)", "0000100000100000000000"),
+    ("port 80 or (vlan and port 80)", "1110011110011000000000"),
+    (
+        "tcp port 80 or (vlan and tcp port 80)",
+        "1100011100011000000000",
+    ),
+    (
+        "(vlan 100 and tcp) or (vlan 200 and tcp)",
+        "0000011000011100000000",
+    ),
+    ("tcp or (vlan and udp)", "1100000010000000000000"),
+    (
+        "vlan and (tcp port 80 or tcp port 443)",
+        "0000011100011000000000",
+    ),
+    ("vlan", "0000011111111110000001"),
+    ("vlan 100", "0000011011111010000001"),
+    ("vlan 5 and vlan 100", "0000000000000000000000"),
+    ("vlan 100 and vlan 5", "0000000000000010000000"),
+    ("mpls and ip", "0000000000000001000000"),
+    ("mpls 100 and tcp", "0000000000000001100000"),
+    ("mpls and host 192.168.1.1", "0000000000000001000000"),
+    ("mpls and ip6", "0000000000000000100000"),
+    ("mpls 100 and mpls 200", "0000000000000000010000"),
+    (
+        "mpls 100 and mpls 200 and tcp port 80",
+        "0000000000000000010000",
+    ),
+    ("mpls and not ip", "0000000000000000111000"),
+    ("mpls or ip", "0000000000000001111000"),
+    ("pppoes and ip", "0000000000000000000100"),
+    ("pppoes 0x27 and tcp port 80", "0000000000000000000110"),
+    ("pppoes 0x28 and tcp port 80", "0000000000000000000000"),
+    ("pppoes and ip6", "0000000000000000000010"),
+    ("pppoes and host 192.168.1.1", "0000000000000000000100"),
+    ("pppoes and ip[9] = 6", "0000000000000000000100"),
+    ("pppoes and ether[0:2] = 0x57", "0000000000000000000010"),
+    ("pppoes and not ip", "0000000000000000000010"),
+    ("pppoes or ip", "0000000000000000000110"),
+    ("vlan and pppoes and ip", "0000000000000000000001"),
+    (
+        "vlan and pppoes and tcp dst port 80",
+        "0000000000000000000001",
+    ),
+    ("vlan or pppoes and tcp", "0000000000000000000001"),
+];
+
+/// Each frame carries ports 1234 -> 80 behind IPv4 or IPv6.
+fn encap_frames() -> [Vec<u8>; 22] {
+    let ip4 = |proto| (0x0800, ip_packet(false, None, proto));
+    let ip6 = |proto| (0x86dd, ip_packet(true, None, proto));
+    let wrap = |header: &[u8], (ty, inner): (u16, Vec<u8>)| {
+        [header, &ty.to_be_bytes()[..], &inner[..]].concat()
+    };
+    let tag = |tpid: u16, vid: u8, inner| (tpid, wrap(&[0x20, vid], inner));
+    let mpls = |labels: &[u32], inner: Vec<u8>| {
+        let entries = labels.iter().enumerate().flat_map(|(i, label)| {
+            let bottom = (i + 1 == labels.len()) as u32;
+            (label << 12 | bottom << 8 | 64).to_be_bytes()
+        });
+        (0x8847, entries.chain(inner).collect())
+    };
+    // The PPP protocol number replaces the ethertype.
+    let pppoe = |ppp: u16, inner: Vec<u8>| (0x8864, wrap(&[0x11, 0, 0, 0x27, 0, 42], (ppp, inner)));
+    [
+        ip4(6),
+        ip6(6),
+        ip4(17),
+        ip4(1),
+        ip6(58),
+        tag(0x8100, 100, ip4(6)),
+        tag(0x8100, 100, ip6(6)),
+        tag(0x8100, 200, ip4(6)),
+        tag(0x8100, 100, ip4(17)),
+        tag(0x8100, 100, ip4(1)),
+        tag(0x8100, 100, ip6(58)),
+        tag(0x88a8, 100, ip4(6)),
+        tag(0x9100, 100, ip4(6)),
+        tag(0x88a8, 5, tag(0x8100, 200, ip4(6))),
+        tag(0x8100, 100, tag(0x8100, 5, ip4(6))),
+        mpls(&[100], ip4(6).1),
+        mpls(&[100], ip6(6).1),
+        mpls(&[100, 200], ip4(6).1),
+        mpls(&[100], vec![0; 60]),
+        pppoe(0x0021, ip4(6).1),
+        pppoe(0x0057, ip6(6).1),
+        tag(0x8100, 100, pppoe(0x0021, ip4(6).1)),
+    ]
+    .map(|frame| wrap(&[MAC_B, MAC_A].concat(), frame))
+}
+
+#[test]
+fn encapsulation_has_libpcap_verdicts() {
+    let frames = encap_frames();
+    for (filter, row) in ENCAP_VERDICTS {
+        let row = <[u8; 22]>::try_from(row.as_bytes()).unwrap();
+        let row = row.map(|c| c - b'0');
+        check_verdicts(&[LinkType::Ethernet], &[(filter, row)], &frames);
+    }
+}
+
+/// libpcap 1.10.3 gives a cooked capture the same shift for `pppoes`. It has
+/// no `vlan` or `mpls` there; pktbaffle takes the tag or label from the data.
+#[test]
+fn encapsulation_on_linux_sll() {
+    let frames = encap_frames();
+    for filter in [
+        "pppoes and ip",
+        "pppoes 0x27 and tcp port 80",
+        "vlan and vlan and ip",
+        "mpls 100 and tcp",
+    ] {
+        let (_, row) = ENCAP_VERDICTS.iter().find(|r| r.0 == filter).unwrap();
+        let frames: Vec<_> = frames
+            .iter()
+            .cloned()
+            .zip(row.bytes().map(|c| c == b'1'))
+            .collect();
+        check_list(&[LinkType::LinuxSll], filter, &frames);
+    }
+}
+
+/// An unread encapsulation header drops the packet, as in libpcap.
+#[test]
+fn truncated_encapsulation_never_matches() {
+    let frames = encap_frames();
+    for (filter, frame, len) in [
+        ("vlan and not ip", 5, 17),
+        ("mpls and not ip", 15, 16),
+        ("mpls 100 and not mpls", 15, 17),
+        ("pppoes and not ip", 19, 21),
+    ] {
+        assert!(!run_filter(filter, &frames[frame][..len]), "{filter}");
+    }
+}
+
 // ── IpNet::from_prefix above /32 clamps instead of wrapping (#187) ──────────
 // Before the fix a release build returned mask 0x80000000 for /33, so the
 // program tested only the top address bit: 1.1.1.1 -> 200.9.9.9 matched
@@ -2323,168 +2489,44 @@ fn shift_boundary_31_matches_packet_bits() {
     }
 }
 
-// ── Encapsulation: vlan / mpls / pppoes move the headers (#138, #139, #142, #155)
-
-/// libpcap 1.10.3's verdicts (`pcap_compile` + `pcap_offline_filter` on
-/// DLT_EN10MB) for [`encap_frames`], in that order. Everything after one of
-/// these keywords is decoded past its header, on both sides of an `or` and
-/// after `not` too: `vlan 100 or vlan 200` looks for 200 in a second tag, and
-/// `not vlan and ip` for the ethertype behind a tag that is not there.
-const ENCAP_VERDICTS: &[(&str, &str)] = &[
-    (
-        "ether src aa:bb:cc:dd:ee:ff and vlan 100 and ip",
-        "0000010011011000000000",
-    ),
-    ("len > 10 and vlan and tcp", "0000011100011000000000"),
-    ("(vlan 100 or vlan 200) and tcp", "0000000000000110000000"),
-    ("vlan 100 or vlan 200", "0000011011111110000001"),
-    ("vlan 100 and vlan 5 or tcp", "0000000000000110000000"),
-    ("vlan and vlan", "0000000000000110000000"),
-    ("vlan and vlan and ip", "0000000000000110000000"),
-    (
-        "vlan 5 and vlan 200 and tcp port 80",
-        "0000000000000100000000",
-    ),
-    ("vlan and not vlan", "0000011111111000000001"),
-    ("not vlan and ip", "0000000000000000000000"),
-    ("vlan or ip", "0000011111111110000001"),
-    ("vlan and not tcp and not vlan", "0000000011100000000001"),
-    ("vlan and ip[9] = 17", "0000000010000000000000"),
-    ("tcp or (vlan and tcp)", "1100011100011000000000"),
-    ("udp or (vlan and udp)", "0010000010000000000000"),
-    ("icmp or (vlan and icmp)", "0001000001000000000000"),
-    ("icmp6 or (vlan and icmp6)", "0000100000100000000000"),
-    ("port 80 or (vlan and port 80)", "1110011110011000000000"),
-    (
-        "tcp port 80 or (vlan and tcp port 80)",
-        "1100011100011000000000",
-    ),
-    (
-        "(vlan 100 and tcp) or (vlan 200 and tcp)",
-        "0000011000011100000000",
-    ),
-    ("tcp or (vlan and udp)", "1100000010000000000000"),
-    (
-        "vlan and (tcp port 80 or tcp port 443)",
-        "0000011100011000000000",
-    ),
-    ("vlan", "0000011111111110000001"),
-    ("vlan 100", "0000011011111010000001"),
-    ("vlan 5 and vlan 100", "0000000000000000000000"),
-    ("vlan 100 and vlan 5", "0000000000000010000000"),
-    ("mpls and ip", "0000000000000001000000"),
-    ("mpls 100 and tcp", "0000000000000001100000"),
-    ("mpls and host 192.168.1.1", "0000000000000001000000"),
-    ("mpls and ip6", "0000000000000000100000"),
-    ("mpls 100 and mpls 200", "0000000000000000010000"),
-    (
-        "mpls 100 and mpls 200 and tcp port 80",
-        "0000000000000000010000",
-    ),
-    ("mpls and not ip", "0000000000000000111000"),
-    ("mpls or ip", "0000000000000001111000"),
-    ("pppoes and ip", "0000000000000000000100"),
-    ("pppoes 0x27 and tcp port 80", "0000000000000000000110"),
-    ("pppoes 0x28 and tcp port 80", "0000000000000000000000"),
-    ("pppoes and ip6", "0000000000000000000010"),
-    ("pppoes and host 192.168.1.1", "0000000000000000000100"),
-    ("pppoes and ip[9] = 6", "0000000000000000000100"),
-    ("pppoes and ether[0:2] = 0x57", "0000000000000000000010"),
-    ("pppoes and not ip", "0000000000000000000010"),
-    ("pppoes or ip", "0000000000000000000110"),
-    ("vlan and pppoes and ip", "0000000000000000000001"),
-    (
-        "vlan and pppoes and tcp dst port 80",
-        "0000000000000000000001",
-    ),
-    ("vlan or pppoes and tcp", "0000000000000000000001"),
-];
-
-/// Each frame carries ports 1234 -> 80 behind IPv4 or IPv6.
-fn encap_frames() -> [Vec<u8>; 22] {
-    let ip4 = |proto| (0x0800, ip_packet(false, None, proto));
-    let ip6 = |proto| (0x86dd, ip_packet(true, None, proto));
-    let wrap = |header: &[u8], (ty, inner): (u16, Vec<u8>)| {
-        [header, &ty.to_be_bytes()[..], &inner[..]].concat()
-    };
-    let tag = |tpid: u16, vid: u8, inner| (tpid, wrap(&[0x20, vid], inner));
-    let mpls = |labels: &[u32], inner: Vec<u8>| {
-        let entries = labels.iter().enumerate().flat_map(|(i, label)| {
-            let bottom = (i + 1 == labels.len()) as u32;
-            (label << 12 | bottom << 8 | 64).to_be_bytes()
-        });
-        (0x8847, entries.chain(inner).collect())
-    };
-    // The PPP protocol number replaces the ethertype.
-    let pppoe = |ppp: u16, inner: Vec<u8>| (0x8864, wrap(&[0x11, 0, 0, 0x27, 0, 42], (ppp, inner)));
-    [
-        ip4(6),
-        ip6(6),
-        ip4(17),
-        ip4(1),
-        ip6(58),
-        tag(0x8100, 100, ip4(6)),
-        tag(0x8100, 100, ip6(6)),
-        tag(0x8100, 200, ip4(6)),
-        tag(0x8100, 100, ip4(17)),
-        tag(0x8100, 100, ip4(1)),
-        tag(0x8100, 100, ip6(58)),
-        tag(0x88a8, 100, ip4(6)),
-        tag(0x9100, 100, ip4(6)),
-        tag(0x88a8, 5, tag(0x8100, 200, ip4(6))),
-        tag(0x8100, 100, tag(0x8100, 5, ip4(6))),
-        mpls(&[100], ip4(6).1),
-        mpls(&[100], ip6(6).1),
-        mpls(&[100, 200], ip4(6).1),
-        mpls(&[100], vec![0; 60]),
-        pppoe(0x0021, ip4(6).1),
-        pppoe(0x0057, ip6(6).1),
-        tag(0x8100, 100, pppoe(0x0021, ip4(6).1)),
-    ]
-    .map(|frame| wrap(&[MAC_B, MAC_A].concat(), frame))
-}
+// ── `==` is `=` (#150); less/greater are inclusive (#213) ────────────────────
 
 #[test]
-fn encapsulation_has_libpcap_verdicts() {
-    let frames = encap_frames();
-    for (filter, row) in ENCAP_VERDICTS {
-        let row = <[u8; 22]>::try_from(row.as_bytes()).unwrap();
-        let row = row.map(|c| c - b'0');
-        check_verdicts(&[LinkType::Ethernet], &[(filter, row)], &frames);
-    }
-}
-
-/// libpcap 1.10.3 gives a cooked capture the same shift for `pppoes`. It has
-/// no `vlan` or `mpls` there; pktbaffle takes the tag or label from the data.
-#[test]
-fn encapsulation_on_linux_sll() {
-    let frames = encap_frames();
-    for filter in [
-        "pppoes and ip",
-        "pppoes 0x27 and tcp port 80",
-        "vlan and vlan and ip",
-        "mpls 100 and tcp",
-    ] {
-        let (_, row) = ENCAP_VERDICTS.iter().find(|r| r.0 == filter).unwrap();
-        let frames: Vec<_> = frames
-            .iter()
-            .cloned()
-            .zip(row.bytes().map(|c| c == b'1'))
-            .collect();
-        check_list(&[LinkType::LinuxSll], filter, &frames);
-    }
-}
-
-/// An unread encapsulation header drops the packet, as in libpcap.
-#[test]
-fn truncated_encapsulation_never_matches() {
-    let frames = encap_frames();
-    for (filter, frame, len) in [
-        ("vlan and not ip", 5, 17),
-        ("mpls and not ip", 15, 16),
-        ("mpls 100 and not mpls", 15, 17),
-        ("pppoes and not ip", 19, 21),
-    ] {
-        assert!(!run_filter(filter, &frames[frame][..len]), "{filter}");
+fn double_equals_and_inclusive_lengths() {
+    let syn = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 80, 443, 0x02, 0);
+    let ack = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 443, 0x10, 0);
+    let len60 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 80, 0x02, 6);
+    let udp53 = eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1234, 53);
+    let echo = eth_ipv4_icmp(IP_A, IP_B, 8, 0);
+    let reply = eth_ipv4_icmp(IP_A, IP_B, 0, 0);
+    let [b63, b64, b65] = [vec![0; 63], vec![0; 64], vec![0; 65]];
+    // (filter, matching frame, non-matching frame); verdicts from libpcap 1.10.3.
+    let cases = [
+        ("len == 60", &len60, &syn),
+        ("ip[9] == 6", &syn, &udp53),
+        ("tcp[13] == 2", &syn, &ack),
+        ("tcp[0:2] == 80", &syn, &ack),
+        ("icmp[icmptype] == icmp-echo", &echo, &reply),
+        ("less 64", &b64, &b65),
+        ("greater 64", &b64, &b63),
+        ("len < 64", &b63, &b64),
+        ("len > 64", &b65, &b64),
+    ];
+    for (filter, yes, no) in cases {
+        for (pkt, want) in [(yes, true), (no, false)] {
+            assert_eq!(run_filter(filter, pkt), want, "{filter} on {pkt:02x?}");
+            // The IPv4 cases again without a link header and as Linux SLL.
+            if pkt.get(12..14) != Some(&[0x08, 0x00][..]) || filter.starts_with("len") {
+                continue;
+            }
+            let raw = pkt[14..].to_vec();
+            let mut sll = vec![0; 14];
+            sll.extend_from_slice(&pkt[12..]);
+            for (link, frame) in [(LinkType::RawIp, raw), (LinkType::LinuxSll, sll)] {
+                let p = compile(filter, link, Target::Classic).unwrap();
+                let got = pktbaffle::vm::run(p.instructions(), &frame);
+                assert_eq!(got, want, "{filter} on {link:?}");
+            }
+        }
     }
 }
