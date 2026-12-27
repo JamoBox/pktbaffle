@@ -273,6 +273,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now parses as one `Primitive::Port` with its `proto` set, like `tcp port 80`,
   not as `Proto and Port`. This also fixes `sctp src|dst port N` and `sctp
   src|dst portrange A-B`, which never matched.
+- **Protocol keywords are rejected after a direction qualifier** (#204).
+  `dst tcp port 80`, `src and dst tcp port 80`, `dst udp port 53` and
+  `src sctp port 80` now return `Err(ParseError)`, matching libpcap 1.10.3;
+  use the `proto dir type` order (`tcp dst port 80`).
 
 ### Added
 

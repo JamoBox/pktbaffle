@@ -2006,6 +2006,27 @@ fn long_lists_that_only_overflow_before_optimization() {
 
 // ── A qualified primitive is one operand of `not` (#136) ─────────────────────
 
+/// Each filter gives `frames` the verdicts of its row (1 = match): classic on
+/// `links`, eBPF on Ethernet.
+fn check_verdicts<const N: usize>(
+    links: &[LinkType],
+    table: &[(&str, [u8; N])],
+    frames: &[Vec<u8>; N],
+) {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+
+    for (filter, want) in table {
+        let frames: Vec<_> = frames.iter().cloned().zip(want.map(|w| w == 1)).collect();
+        check_list(links, filter, &frames);
+        let prog = compile(filter, LinkType::Ethernet, Target::Extended).unwrap();
+        let insns = prog.as_extended().unwrap().instructions();
+        for (n, (frame, want)) in frames.iter().enumerate() {
+            let got = run_ebpf(insns, frame, Endian::Little) == Ok(Verdict::Match);
+            assert_eq!(got, *want, "eBPF frame {n}: {filter}");
+        }
+    }
+}
+
 /// libpcap 1.10.3's verdicts (`pcap_compile` + `bpf_filter`, the same on
 /// DLT_EN10MB, DLT_RAW and DLT_LINUX_SLL) for the frames in
 /// [`qualified_primitives_match_like_libpcap`], in that order.
@@ -2029,8 +2050,6 @@ const QUALIFIED_VERDICTS: &[(&str, [u8; 8])] = &[
 
 #[test]
 fn qualified_primitives_match_like_libpcap() {
-    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
-
     let (x, a, b) = ([10, 0, 0, 1], [8, 8, 8, 8], [9, 9, 9, 9]);
     let mut loopback6 = [0; 16];
     loopback6[15] = 1;
@@ -2047,14 +2066,39 @@ fn qualified_primitives_match_like_libpcap() {
         eth_ipv4_icmp([10, 0, 0, 2], b, 8, 0),
         sctp,
     ];
-    for (filter, want) in QUALIFIED_VERDICTS {
-        let frames: Vec<_> = frames.iter().cloned().zip(want.map(|w| w == 1)).collect();
-        check_list(ALL_LINKS, filter, &frames);
-        let prog = compile(filter, LinkType::Ethernet, Target::Extended).unwrap();
-        let insns = prog.as_extended().unwrap().instructions();
-        for (n, (frame, want)) in frames.iter().enumerate() {
-            let got = run_ebpf(insns, frame, Endian::Little) == Ok(Verdict::Match);
-            assert_eq!(got, *want, "eBPF frame {n}: {filter}");
-        }
-    }
+    check_verdicts(ALL_LINKS, QUALIFIED_VERDICTS, &frames);
+}
+
+// ── The protocol goes before the direction (#204) ────────────────────────────
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`].
+const PROTO_DIR_VERDICTS: &[(&str, [u8; 8])] = &[
+    ("tcp dst port 80", [1, 0, 1, 0, 0, 0, 0, 0]),
+    ("tcp src and dst port 80", [1, 0, 0, 0, 0, 0, 0, 0]),
+    ("tcp src or dst port 80", [1, 1, 1, 0, 0, 0, 0, 0]),
+    ("udp dst port 53", [0, 0, 0, 1, 0, 0, 0, 0]),
+    ("sctp src port 80", [0, 0, 0, 0, 0, 1, 0, 0]),
+    ("tcp dst portrange 1-5", [0, 1, 0, 0, 0, 0, 0, 0]),
+];
+
+#[test]
+fn protocol_before_direction_matches_like_libpcap() {
+    let sctp = |ports: [u8; 4]| {
+        let mut p = vec![0; 12];
+        p.extend(ETHERTYPE_IPV4.to_be_bytes());
+        p.extend(ip_packet(false, None, 132));
+        p[34..38].copy_from_slice(&ports);
+        p
+    };
+    let frames = [
+        tcp(IP_A, IP_B, 80, 80),
+        tcp(IP_A, IP_B, 80, 5),
+        eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 80, 0x02),
+        udp(IP_A, IP_B, 1234, 53),
+        udp(IP_A, IP_B, 53, 80),
+        sctp([0, 80, 0, 5]),
+        sctp([0, 5, 0, 80]),
+        eth_arp(IP_A, IP_B),
+    ];
+    check_verdicts(ALL_LINKS, PROTO_DIR_VERDICTS, &frames);
 }
