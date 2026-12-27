@@ -138,14 +138,14 @@ A dotted address with fewer than four octets stands for the network it starts, w
 ### Ports and port ranges
 
 ```
-port 80                   # src or dst port 80 (any IP protocol)
+port 80                   # src or dst port 80 (TCP, UDP or SCTP)
 tcp port 443              # TCP src or dst port 443
 udp port 53               # UDP src or dst port 53
 src port 1234             # source port only
 dst port 22               # destination port only
 tcp dst port 22           # TCP, destination port 22
 
-portrange 1024-65535      # src or dst in range (any IP protocol)
+portrange 1024-65535      # src or dst in range (TCP, UDP or SCTP)
 tcp portrange 1024-65535  # TCP only
 udp portrange 5000-6000   # UDP only
 src portrange 32768-60999 # source port range

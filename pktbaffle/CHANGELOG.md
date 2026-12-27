@@ -357,6 +357,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or `tcp and udp` return a `CodegenError`, "expression rejects all packets",
   as in libpcap. On `RawIp`, `arp` in a larger filter is false instead of an
   error.
+- **`port` and `portrange` without a protocol also match SCTP** (#154), over
+  IPv4 and IPv6, as in libpcap. This is a **behaviour change**: they matched TCP
+  and UDP only, and `not port 80` matched SCTP port 80. `sctp and port 80`,
+  which never matched, now does. Write `(tcp or udp) and port 80` for the old
+  meaning.
 
 ### Added
 

@@ -114,13 +114,14 @@ pub enum Proto {
 pub enum Primitive {
     /// Match a host IP address; IPv4 ones in ARP and RARP packets too.
     Host { addr: IpAddr, dir: Dir },
-    /// Match packets on a transport-layer port.
+    /// Match packets on a transport-layer port; without `proto`, a TCP, UDP or
+    /// SCTP one.
     Port {
         port: u16,
         dir: Dir,
         proto: Option<Proto>,
     },
-    /// Match packets in a port range (inclusive).
+    /// Match packets in a port range (inclusive); `proto` as for `Port`.
     PortRange {
         lo: u16,
         hi: u16,

@@ -192,6 +192,17 @@ fn sctp_port() {
     eth("sctp port 9000");
 }
 
+/// An unqualified port may be SCTP's, so these are not "expression rejects all
+/// packets" (#154). libpcap 1.10.3 accepts the first three only.
+#[test]
+fn sctp_with_an_unqualified_port() {
+    eth("sctp and port 80");
+    eth("sctp port 53 and portrange 50-1000");
+    eth("src and dst port 443 and sctp port 443");
+    assert!(try_eth("tcp and sctp port 80").is_err());
+    assert!(try_eth("(tcp or udp) and sctp port 80").is_err());
+}
+
 #[test]
 fn tcp_src_port() {
     eth("tcp src port 1024");

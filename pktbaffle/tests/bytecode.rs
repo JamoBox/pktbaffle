@@ -236,30 +236,35 @@ fn mpls_with_label_uses_rsh_12() {
 // the TCP protocol-match shortcut as an ACCEPT jump. The TCP jeq's jt field
 // must point to the fragment check (ldh ip[6:2]), NOT to ACCEPT.
 //
-// New layout with IPv4+IPv6 dual-path and fragmentation guard (20 instructions):
+// Like libpcap 1.10.3 (`tcpdump -d 'port 80'`), both paths test for TCP, UDP and
+// SCTP (#154).
+//
+// New layout with IPv4+IPv6 dual-path and fragmentation guard (22 instructions):
 //  [0]  ldh[12]          — ethertype
-//  [1]  jeq 0x86dd jt→[10] — branch to IPv6 path
+//  [1]  jeq 0x86dd jt→[11] — branch to IPv6 path
 //  [2]  jeq 0x0800 jf→DROP — IPv4 check
 //  [3]  ldb[23]          — IPv4 protocol
-//  [4]  jeq 6, jt=1      — TCP: skip [5] to [6]=frag check
-//  [5]  jeq 17 jf→DROP   — UDP check
-//  [6]  ldh[20]          — IP flags + fragment offset
-//  [7]  jset 0x1fff jt→DROP — non-first fragment → drop
-//  [8]  ldxb 4*([14]&0xf) — MSH: X = IHL*4
-//  [9]  ja → [14]        — skip IPv6 section
-//  [10] ldb[20]          — IPv6 next-header
-//  [11] jeq 6, jt=1      — TCP: skip [12] to [13]=ldx
-//  [12] jeq 17 jf→DROP   — UDP check
-//  [13] ldx #40          — X = IPv6 header length (fixed)
-//  [14] ldh[x+14]        — src port
-//  [15] jeq 80 jt→ACCEPT
-//  [16] ldh[x+16]        — dst port
-//  [17] jeq 80 jf→DROP
-//  [18] ACCEPT  [19] DROP
+//  [4]  jeq 6, jt=2      — TCP: skip to [7]=frag check
+//  [5]  jeq 17, jt=1     — UDP: skip to [7]=frag check
+//  [6]  jeq 132 jf→DROP  — SCTP check
+//  [7]  ldh[20]          — IP flags + fragment offset
+//  [8]  jset 0x1fff jt→DROP — non-first fragment → drop
+//  [9]  ldxb 4*([14]&0xf) — MSH: X = IHL*4
+//  [10] ja → [16]        — skip IPv6 section
+//  [11] ldb[20]          — IPv6 next-header
+//  [12] jeq 6, jt=2      — TCP: skip to [15]=ldx
+//  [13] jeq 17, jt=1     — UDP: skip to [15]=ldx
+//  [14] jeq 132 jf→DROP  — SCTP check
+//  [15] ldx #40          — X = IPv6 header length (fixed)
+//  [16] ldh[x+14]        — src port
+//  [17] jeq 80 jt→ACCEPT
+//  [18] ldh[x+16]        — dst port
+//  [19] jeq 80 jf→DROP
+//  [20] ACCEPT  [21] DROP
 #[test]
 fn port_no_proto_tcp_shortcut_resolves_to_frag_check_not_accept() {
     let prog = eth("port 80");
-    assert_eq!(prog.len(), 20, "port 80 must compile to 20 instructions");
+    assert_eq!(prog.len(), 22, "port 80 must compile to 22 instructions");
 
     // Ethertype section.
     assert_eq!(prog[0], insn(LDH_ABS, 0, 0, 12));
@@ -268,44 +273,50 @@ fn port_no_proto_tcp_shortcut_resolves_to_frag_check_not_accept() {
     assert_eq!(prog[2].code, JEQ_K);
     assert_eq!(prog[2].k, 0x0800);
 
-    // IPv4 protocol check: TCP jeq (jt skips UDP check to land on frag check).
+    // IPv4 protocol check: the TCP and UDP jeqs' jt land on the frag check.
     assert_eq!(prog[3], insn(LDB_ABS, 0, 0, 23));
     assert_eq!(prog[4].code, JEQ_K);
     assert_eq!(prog[4].k, 6);
     assert_eq!(
-        prog[4].jt, 1,
-        "TCP shortcut must skip UDP check, not jump to ACCEPT"
+        prog[4].jt, 2,
+        "TCP shortcut must skip UDP and SCTP checks, not jump to ACCEPT"
     );
     assert_eq!(prog[5].code, JEQ_K);
     assert_eq!(prog[5].k, 17);
+    assert_eq!(prog[5].jt, 1, "UDP shortcut must skip SCTP check");
+    assert_eq!(prog[6].code, JEQ_K);
+    assert_eq!(prog[6].k, 132);
 
     // Fragmentation guard: ip[6:2] & 0x1fff != 0 → drop.
-    assert_eq!(prog[6], insn(LDH_ABS, 0, 0, 20)); // net_offset(14)+6=20
-    assert_eq!(prog[7].code, JSET_K);
-    assert_eq!(prog[7].k, 0x1fff);
+    assert_eq!(prog[7], insn(LDH_ABS, 0, 0, 20)); // net_offset(14)+6=20
+    assert_eq!(prog[8].code, JSET_K);
+    assert_eq!(prog[8].k, 0x1fff);
 
     // MSH and jump past IPv6 section.
-    assert_eq!(prog[8], insn(LDX_MSH, 0, 0, 14));
-    assert_eq!(prog[9].code, JA);
+    assert_eq!(prog[9], insn(LDX_MSH, 0, 0, 14));
+    assert_eq!(prog[10].code, JA);
 
     // IPv6 path: next-header at net_offset(14)+6=20.
-    assert_eq!(prog[10], insn(LDB_ABS, 0, 0, 20));
-    assert_eq!(prog[11].code, JEQ_K);
-    assert_eq!(prog[11].k, 6); // TCP
-    assert_eq!(prog[11].jt, 1, "IPv6 TCP shortcut must skip UDP check");
+    assert_eq!(prog[11], insn(LDB_ABS, 0, 0, 20));
     assert_eq!(prog[12].code, JEQ_K);
-    assert_eq!(prog[12].k, 17); // UDP
-    assert_eq!(prog[13], insn(LDX_IMM, 0, 0, 40)); // X = 40
+    assert_eq!(prog[12].k, 6); // TCP
+    assert_eq!(prog[12].jt, 2, "IPv6 TCP shortcut must skip to ldx");
+    assert_eq!(prog[13].code, JEQ_K);
+    assert_eq!(prog[13].k, 17); // UDP
+    assert_eq!(prog[13].jt, 1, "IPv6 UDP shortcut must skip SCTP check");
+    assert_eq!(prog[14].code, JEQ_K);
+    assert_eq!(prog[14].k, 132); // SCTP
+    assert_eq!(prog[15], insn(LDX_IMM, 0, 0, 40)); // X = 40
 
     // Port check (same indirect loads work for both IPv4 and IPv6 via X).
-    assert_eq!(prog[14], insn(LDH_IND, 0, 0, 14));
-    assert_eq!(prog[15].code, JEQ_K);
-    assert_eq!(prog[15].k, 80);
-    assert_eq!(prog[16], insn(LDH_IND, 0, 0, 16));
+    assert_eq!(prog[16], insn(LDH_IND, 0, 0, 14));
     assert_eq!(prog[17].code, JEQ_K);
     assert_eq!(prog[17].k, 80);
-    assert_eq!(prog[18], insn(RET_K, 0, 0, ACCEPT));
-    assert_eq!(prog[19], insn(RET_K, 0, 0, DROP));
+    assert_eq!(prog[18], insn(LDH_IND, 0, 0, 16));
+    assert_eq!(prog[19].code, JEQ_K);
+    assert_eq!(prog[19].k, 80);
+    assert_eq!(prog[20], insn(RET_K, 0, 0, ACCEPT));
+    assert_eq!(prog[21], insn(RET_K, 0, 0, DROP));
 }
 
 // Same guard for portrange: TCP shortcut must not escape to ACCEPT.
