@@ -399,7 +399,8 @@ fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> 
             let op = code & 0xf0;
             let src = code & 0x08;
             if op == BPF_JA {
-                let target = pc.map_or(k as usize, |i| i + 1 + k as usize);
+                // Wraps at 32 bits like libpcap, where `usize` could overflow.
+                let target = pc.map_or(k, |i| k.wrapping_add(i as u32 + 1));
                 return write!(f, "{:<8} {}", "ja", target);
             }
             let mnem = match op {
@@ -605,6 +606,13 @@ mod tests {
         let prog = Program::new(vec![Insn::ja(1), Insn::ret_k(0), Insn::ret_k(1)]);
         let s = prog.to_string();
         assert!(s.contains("(000) ja       2"), "got: {s}");
+    }
+
+    #[test]
+    fn display_program_ja_target_wraps() {
+        let prog = Program::new(vec![Insn::ja(0), Insn::ja(u32::MAX - 1)]);
+        let s = prog.to_string();
+        assert!(s.contains("(001) ja       0"), "got: {s}");
     }
 }
 
