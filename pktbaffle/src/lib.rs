@@ -88,6 +88,8 @@
 //! |---|---|
 //! | `vm` | Enable the software cBPF interpreter (`bpf::Program::matches`) |
 
+#![forbid(unsafe_code)]
+
 pub mod ast;
 pub mod bpf;
 pub mod codegen;
