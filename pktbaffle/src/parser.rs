@@ -810,6 +810,8 @@ impl Parser<'_> {
         let lo = self.parse_port_num()?;
         self.expect(&Token::Minus)?;
         let hi = self.parse_port_num()?;
+        // libpcap swaps reversed bounds: `portrange 100-50` is `50-100`.
+        let (lo, hi) = if lo > hi { (hi, lo) } else { (lo, hi) };
         Ok(Primitive::PortRange { lo, hi, dir, proto })
     }
 

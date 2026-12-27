@@ -227,6 +227,27 @@ fn portrange_rejects_when_both_ports_below_range() {
     assert!(!run_filter("portrange 1024-65535", &pkt));
 }
 
+#[test]
+fn reversed_portrange_bounds_match_like_libpcap() {
+    // libpcap 1.10.3 treats `portrange 100-50` as `portrange 50-100`.
+    let pkt50 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 50, 0x02, 0);
+    let pkt85 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 85, 0x02, 0);
+    let pkt100 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 100, 0x02, 0);
+    let pkt101 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 101, 0x02, 0);
+    let pkt49 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 49, 0x02, 0);
+    assert!(run_filter("portrange 100-50", &pkt50));
+    assert!(run_filter("portrange 100-50", &pkt85));
+    assert!(run_filter("portrange 100-50", &pkt100));
+    assert!(!run_filter("portrange 100-50", &pkt101));
+    assert!(!run_filter("portrange 100-50", &pkt49));
+
+    let udp1500 = eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1500, 53);
+    assert!(run_filter("udp src portrange 2000-1000", &udp1500));
+    let v6tcp85 = eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 85, 0x02);
+    assert!(run_filter("dst portrange 90-80", &v6tcp85));
+    assert!(run_filter("tcp dst portrange 90-80", &pkt85));
+}
+
 // ── Logical operators ─────────────────────────────────────────────────────────
 
 #[test]
