@@ -29,7 +29,7 @@
 
 use crate::capture::{compile_filter, Capture, FilterSpec};
 use crate::error::{Error, Result};
-use crate::live::{query_link_type, Live, PlatformLive};
+use crate::live::{query_link_type, Live};
 use crate::ring::RingConfig;
 use crate::timestamp::TimestampMode;
 
@@ -192,17 +192,16 @@ impl FanoutGroup {
 
         let mut captures = Vec::with_capacity(n);
         for _ in 0..n {
-            let live = PlatformLive::open_fanout(
+            let live = Live::open(
                 &self.iface,
                 prog.as_ref(),
                 self.snaplen,
                 self.promiscuous,
                 self.timestamp_mode,
-                self.group_id,
-                mode,
                 self.ring.as_ref(),
             )?;
-            captures.push(Capture::from_live(Live(live)));
+            live.join_fanout(self.group_id, mode)?;
+            captures.push(Capture::from_live(live));
         }
         Ok(captures)
     }

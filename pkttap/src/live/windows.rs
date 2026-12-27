@@ -73,89 +73,44 @@ struct PcapIf {
 
 // ── Dynamic function table ────────────────────────────────────────────────────
 
-struct NpcapLib {
-    // Kept alive so the DLL is not unloaded while the function pointers live.
-    _lib: Library,
-    pcap_open_live: unsafe extern "C" fn(*const i8, i32, i32, i32, *mut i8) -> *mut PcapT,
-    pcap_close: unsafe extern "C" fn(*mut PcapT),
-    pcap_setfilter: unsafe extern "C" fn(*mut PcapT, *mut BpfProgram) -> i32,
-    pcap_datalink: unsafe extern "C" fn(*mut PcapT) -> i32,
-    pcap_next_ex: unsafe extern "C" fn(*mut PcapT, *mut *const PcapPkthdr, *mut *const u8) -> i32,
-    pcap_findalldevs: unsafe extern "C" fn(*mut *mut PcapIf, *mut i8) -> i32,
-    pcap_freealldevs: unsafe extern "C" fn(*mut PcapIf),
-    pcap_geterr: unsafe extern "C" fn(*mut PcapT) -> *const i8,
-    pcap_stats: unsafe extern "C" fn(*mut PcapT, *mut PcapStat) -> i32,
-    pcap_sendpacket: unsafe extern "C" fn(*mut PcapT, *const u8, i32) -> i32,
-    pcap_setnonblock: unsafe extern "C" fn(*mut PcapT, i32, *mut i8) -> i32,
+/// Declare `NpcapLib` and its loader from the signatures of the functions used.
+macro_rules! npcap_lib {
+    ($(fn $name:ident($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        struct NpcapLib {
+            // Kept alive so the DLL is not unloaded while the function pointers live.
+            _lib: Library,
+            $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+        }
+
+        impl NpcapLib {
+            fn load() -> std::result::Result<Self, String> {
+                let lib = load_wpcap_dll().map_err(|e| e.to_string())?;
+                $(let $name = unsafe { lib.get(stringify!($name).as_bytes()) }
+                    .map(|symbol| *symbol)
+                    .map_err(|e| format!("wpcap.dll missing {}: {e}", stringify!($name)))?;)*
+                Ok(NpcapLib { _lib: lib, $($name,)* })
+            }
+        }
+    };
+}
+
+npcap_lib! {
+    fn pcap_open_live(*const i8, i32, i32, i32, *mut i8) -> *mut PcapT;
+    fn pcap_close(*mut PcapT);
+    fn pcap_setfilter(*mut PcapT, *mut BpfProgram) -> i32;
+    fn pcap_datalink(*mut PcapT) -> i32;
+    fn pcap_next_ex(*mut PcapT, *mut *const PcapPkthdr, *mut *const u8) -> i32;
+    fn pcap_findalldevs(*mut *mut PcapIf, *mut i8) -> i32;
+    fn pcap_freealldevs(*mut PcapIf);
+    fn pcap_geterr(*mut PcapT) -> *const i8;
+    fn pcap_stats(*mut PcapT, *mut PcapStat) -> i32;
+    fn pcap_sendpacket(*mut PcapT, *const u8, i32) -> i32;
+    fn pcap_setnonblock(*mut PcapT, i32, *mut i8) -> i32;
 }
 
 // SAFETY: Library and raw fn pointers are both Send+Sync on Windows.
 unsafe impl Send for NpcapLib {}
 unsafe impl Sync for NpcapLib {}
-
-impl NpcapLib {
-    fn load() -> std::result::Result<Self, String> {
-        let lib = load_wpcap_dll().map_err(|e| e.to_string())?;
-        unsafe {
-            macro_rules! sym {
-                ($name:literal, $ty:ty) => {
-                    *lib.get::<$ty>($name)
-                        .map_err(|e| format!("wpcap.dll missing {}: {e}", stringify!($name)))?
-                };
-            }
-            let pcap_open_live = sym!(
-                b"pcap_open_live\0",
-                unsafe extern "C" fn(*const i8, i32, i32, i32, *mut i8) -> *mut PcapT
-            );
-            let pcap_close = sym!(b"pcap_close\0", unsafe extern "C" fn(*mut PcapT));
-            let pcap_setfilter = sym!(
-                b"pcap_setfilter\0",
-                unsafe extern "C" fn(*mut PcapT, *mut BpfProgram) -> i32
-            );
-            let pcap_datalink = sym!(b"pcap_datalink\0", unsafe extern "C" fn(*mut PcapT) -> i32);
-            let pcap_next_ex = sym!(
-                b"pcap_next_ex\0",
-                unsafe extern "C" fn(*mut PcapT, *mut *const PcapPkthdr, *mut *const u8) -> i32
-            );
-            let pcap_findalldevs = sym!(
-                b"pcap_findalldevs\0",
-                unsafe extern "C" fn(*mut *mut PcapIf, *mut i8) -> i32
-            );
-            let pcap_freealldevs = sym!(b"pcap_freealldevs\0", unsafe extern "C" fn(*mut PcapIf));
-            let pcap_geterr = sym!(
-                b"pcap_geterr\0",
-                unsafe extern "C" fn(*mut PcapT) -> *const i8
-            );
-            let pcap_stats = sym!(
-                b"pcap_stats\0",
-                unsafe extern "C" fn(*mut PcapT, *mut PcapStat) -> i32
-            );
-            let pcap_sendpacket = sym!(
-                b"pcap_sendpacket\0",
-                unsafe extern "C" fn(*mut PcapT, *const u8, i32) -> i32
-            );
-            let pcap_setnonblock = sym!(
-                b"pcap_setnonblock\0",
-                unsafe extern "C" fn(*mut PcapT, i32, *mut i8) -> i32
-            );
-
-            Ok(NpcapLib {
-                _lib: lib,
-                pcap_open_live,
-                pcap_close,
-                pcap_setfilter,
-                pcap_datalink,
-                pcap_next_ex,
-                pcap_findalldevs,
-                pcap_freealldevs,
-                pcap_geterr,
-                pcap_stats,
-                pcap_sendpacket,
-                pcap_setnonblock,
-            })
-        }
-    }
-}
 
 fn load_wpcap_dll() -> std::result::Result<Library, libloading::Error> {
     // Try Npcap's dedicated directory first, then the system directory (WinPcap
@@ -187,156 +142,114 @@ fn npcap() -> Result<&'static NpcapLib> {
 
 // ── Interface helpers ─────────────────────────────────────────────────────────
 
-/// Walk the pcap_if_t list and return the device's internal name for `iface`.
-///
-/// Matches first by description (case-insensitive), then by name. If `iface`
-/// starts with `\Device\` it is returned as-is (raw device path escape hatch).
-unsafe fn resolve_device_name(alldevs: *mut PcapIf, iface: &str) -> Option<String> {
-    if iface.starts_with("\\Device\\") || iface.starts_with("\\\\Device\\") {
-        return Some(iface.to_owned());
+/// Copy a C string; null is empty.
+unsafe fn string(s: *const i8) -> String {
+    if s.is_null() {
+        return String::new();
     }
-    let iface_lower = iface.to_lowercase();
-    let mut cur = alldevs;
-    while !cur.is_null() {
-        let dev = &*cur;
-        let name = if dev.name.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(dev.name).to_string_lossy().into_owned()
-        };
-        let desc = if dev.description.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(dev.description)
-                .to_string_lossy()
-                .into_owned()
-        };
-        if desc.to_lowercase() == iface_lower || name.to_lowercase() == iface_lower {
-            return Some(name);
-        }
-        cur = dev.next;
-    }
-    None
+    CStr::from_ptr(s).to_string_lossy().into_owned()
 }
 
-/// Open a temporary pcap handle, run `f`, close it. Used by query_link_type.
-unsafe fn with_temp_handle<T>(
-    lib: &NpcapLib,
-    device: &CString,
-    f: impl FnOnce(*mut PcapT) -> T,
-) -> Result<T> {
-    let mut errbuf = [0i8; PCAP_ERRBUF_SIZE];
-    let handle = (lib.pcap_open_live)(
-        device.as_ptr(),
-        65535,
-        0, // non-promiscuous
-        100,
-        errbuf.as_mut_ptr(),
-    );
-    if handle.is_null() {
-        let msg = CStr::from_ptr(errbuf.as_ptr())
-            .to_string_lossy()
-            .into_owned();
-        return Err(Error::Platform(format!("pcap_open_live failed: {msg}")));
-    }
-    let result = f(handle);
-    (lib.pcap_close)(handle);
-    Ok(result)
+/// The error for a failed `call` that left its reason in `msg`, a C string.
+unsafe fn pcap_error(call: &str, msg: *const i8) -> Error {
+    Error::Platform(format!("{call} failed: {}", string(msg)))
 }
 
-fn alldevs_to_vec(lib: &NpcapLib) -> Result<(*mut PcapIf, Vec<String>)> {
+/// The internal name and the description of every device Npcap reports.
+fn devices(lib: &NpcapLib) -> Result<Vec<(String, String)>> {
     let mut alldevs: *mut PcapIf = std::ptr::null_mut();
     let mut errbuf = [0i8; PCAP_ERRBUF_SIZE];
-    let rc = unsafe { (lib.pcap_findalldevs)(&mut alldevs, errbuf.as_mut_ptr()) };
-    if rc < 0 {
-        let msg = unsafe { CStr::from_ptr(errbuf.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        return Err(Error::Platform(format!("pcap_findalldevs failed: {msg}")));
+    if unsafe { (lib.pcap_findalldevs)(&mut alldevs, errbuf.as_mut_ptr()) } < 0 {
+        return Err(unsafe { pcap_error("pcap_findalldevs", errbuf.as_ptr()) });
     }
-    let mut names = Vec::new();
+    let mut devs = Vec::new();
     let mut cur = alldevs;
     while !cur.is_null() {
         let dev = unsafe { &*cur };
-        let friendly = if !dev.description.is_null() {
-            unsafe { CStr::from_ptr(dev.description) }
-                .to_string_lossy()
-                .into_owned()
-        } else if !dev.name.is_null() {
-            unsafe { CStr::from_ptr(dev.name) }
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            String::new()
-        };
-        if !friendly.is_empty() {
-            names.push(friendly);
-        }
+        devs.push(unsafe { (string(dev.name), string(dev.description)) });
         cur = dev.next;
     }
-    Ok((alldevs, names))
-}
-
-/// Resolve `iface` to an Npcap device and open a live handle on it.
-fn open_device(lib: &NpcapLib, iface: &str, snaplen: u32, promiscuous: bool) -> Result<*mut PcapT> {
-    let (alldevs, _) = alldevs_to_vec(lib)?;
-    let device_name = unsafe { resolve_device_name(alldevs, iface) };
     unsafe { (lib.pcap_freealldevs)(alldevs) };
-
-    let device_name =
-        device_name.ok_or_else(|| Error::Platform(format!("interface not found: {iface}")))?;
-    let device_c =
-        CString::new(device_name).map_err(|_| Error::Platform("invalid interface name".into()))?;
-
-    let mut errbuf = [0i8; PCAP_ERRBUF_SIZE];
-    let handle = unsafe {
-        (lib.pcap_open_live)(
-            device_c.as_ptr(),
-            snaplen as i32,
-            if promiscuous { 1 } else { 0 },
-            100, // 100 ms read timeout; next_packet loops on timeout
-            errbuf.as_mut_ptr(),
-        )
-    };
-    if handle.is_null() {
-        let msg = unsafe { CStr::from_ptr(errbuf.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        return Err(Error::Platform(format!("pcap_open_live failed: {msg}")));
-    }
-    Ok(handle)
+    Ok(devs)
 }
 
-/// Install a cBPF filter on an open handle. Leaves the handle open on failure;
-/// the caller decides whether to close it.
-unsafe fn set_filter(
-    lib: &NpcapLib,
-    handle: *mut PcapT,
-    insns: &[pktbaffle::bpf::Insn],
-) -> Result<()> {
-    let mut bpf_prog = BpfProgram {
-        bf_len: insns.len() as u32,
-        bf_insns: insns.as_ptr(),
-    };
-    if (lib.pcap_setfilter)(handle, &mut bpf_prog) < 0 {
-        return Err(last_error(lib, handle, "pcap_setfilter"));
-    }
-    Ok(())
+/// An open pcap handle, closed on drop.
+struct Handle {
+    lib: &'static NpcapLib,
+    // SAFETY: never aliased; the owner decides who may use it at a time.
+    raw: *mut PcapT,
 }
 
-/// Build an error from the handle's last error message (`pcap_geterr`).
-unsafe fn last_error(lib: &NpcapLib, handle: *mut PcapT, call: &str) -> Error {
-    let msg = CStr::from_ptr((lib.pcap_geterr)(handle))
-        .to_string_lossy()
-        .into_owned();
-    Error::Platform(format!("{call} failed: {msg}"))
+// SAFETY: a pcap_t may move between threads, just not be used by two at once.
+unsafe impl Send for Handle {}
+
+impl Handle {
+    /// Open a live handle on `iface`: a device's description or name, in any
+    /// case, or a raw `\Device\` path, which need not be listed.
+    fn open(iface: &str, snaplen: u32, promiscuous: bool) -> Result<Self> {
+        let lib = npcap()?;
+        let is_path = iface.starts_with("\\Device\\") || iface.starts_with("\\\\Device\\");
+        let device = if is_path {
+            iface.to_owned()
+        } else {
+            let wanted = iface.to_lowercase();
+            devices(lib)?
+                .into_iter()
+                .find(|(name, desc)| [name, desc].iter().any(|s| s.to_lowercase() == wanted))
+                .ok_or_else(|| Error::Platform(format!("interface not found: {iface}")))?
+                .0
+        };
+        let device =
+            CString::new(device).map_err(|_| Error::Platform("invalid interface name".into()))?;
+
+        let mut errbuf = [0i8; PCAP_ERRBUF_SIZE];
+        let raw = unsafe {
+            (lib.pcap_open_live)(
+                device.as_ptr(),
+                snaplen as i32,
+                promiscuous.into(),
+                100, // 100 ms read timeout; next_packet loops on timeout
+                errbuf.as_mut_ptr(),
+            )
+        };
+        if raw.is_null() {
+            return Err(unsafe { pcap_error("pcap_open_live", errbuf.as_ptr()) });
+        }
+        Ok(Self { lib, raw })
+    }
+
+    fn link_type(&self) -> LinkType {
+        super::dlt_to_link_type(unsafe { (self.lib.pcap_datalink)(self.raw) } as u32)
+    }
+
+    /// Install a cBPF filter.
+    fn set_filter(&self, insns: &[pktbaffle::bpf::Insn]) -> Result<()> {
+        let mut bpf_prog = BpfProgram {
+            bf_len: insns.len() as u32,
+            bf_insns: insns.as_ptr(),
+        };
+        if unsafe { (self.lib.pcap_setfilter)(self.raw, &mut bpf_prog) } < 0 {
+            return Err(self.last_error("pcap_setfilter"));
+        }
+        Ok(())
+    }
+
+    /// Build an error from the handle's last error message (`pcap_geterr`).
+    fn last_error(&self, call: &str) -> Error {
+        unsafe { pcap_error(call, (self.lib.pcap_geterr)(self.raw)) }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { (self.lib.pcap_close)(self.raw) };
+    }
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
 pub struct WindowsLive {
-    // SAFETY: pcap_t is not aliased; we only access it through &mut self.
-    handle: *mut PcapT,
+    handle: Handle,
     snaplen: usize,
     link_type: LinkType,
     // Mirrors the handle's pcap_setnonblock state so next_packet can tell
@@ -344,8 +257,6 @@ pub struct WindowsLive {
     // returns 0 for both. A Cell because set_nonblocking takes &self.
     nonblocking: Cell<bool>,
 }
-
-unsafe impl Send for WindowsLive {}
 
 impl WindowsLive {
     pub fn open(
@@ -357,23 +268,15 @@ impl WindowsLive {
         // are not accessible through the Npcap/WinPcap API.
         _timestamp_mode: crate::timestamp::TimestampMode,
     ) -> Result<Self> {
-        let lib = npcap()?;
-        let handle = open_device(lib, iface, snaplen, promiscuous)?;
-
-        let dlt = unsafe { (lib.pcap_datalink)(handle) };
-        let link_type = super::dlt_to_link_type(dlt as u32);
-
+        let handle = Handle::open(iface, snaplen, promiscuous)?;
         if let Some(prog) = filter {
-            if let Err(e) = unsafe { set_filter(lib, handle, prog.instructions()) } {
-                unsafe { (lib.pcap_close)(handle) };
-                return Err(e);
-            }
+            handle.set_filter(prog.instructions())?;
         }
 
         Ok(Self {
+            link_type: handle.link_type(),
             handle,
             snaplen: snaplen as usize,
-            link_type,
             nonblocking: Cell::new(false),
         })
     }
@@ -384,16 +287,9 @@ impl WindowsLive {
 
     /// Return cumulative capture statistics via `pcap_stats`.
     pub fn stats(&mut self) -> Result<CaptureStats> {
-        let lib = npcap()?;
         let mut stat: PcapStat = unsafe { std::mem::zeroed() };
-        let rc = unsafe { (lib.pcap_stats)(self.handle, &mut stat) };
-        if rc < 0 {
-            let msg = unsafe {
-                CStr::from_ptr((lib.pcap_geterr)(self.handle))
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            return Err(Error::Platform(format!("pcap_stats failed: {msg}")));
+        if unsafe { (self.handle.lib.pcap_stats)(self.handle.raw, &mut stat) } < 0 {
+            return Err(self.handle.last_error("pcap_stats"));
         }
         Ok(CaptureStats {
             received: stat.ps_recv as u64,
@@ -407,14 +303,10 @@ impl WindowsLive {
     /// When non-blocking mode is active, [`Self::next_packet`] returns
     /// `Ok(None)` immediately if no packet is ready, rather than blocking.
     pub fn set_nonblocking(&self, nb: bool) -> Result<()> {
-        let lib = npcap()?;
+        let Handle { lib, raw } = self.handle;
         let mut errbuf = [0i8; PCAP_ERRBUF_SIZE];
-        let rc = unsafe { (lib.pcap_setnonblock)(self.handle, i32::from(nb), errbuf.as_mut_ptr()) };
-        if rc < 0 {
-            let msg = unsafe { CStr::from_ptr(errbuf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            return Err(Error::Platform(format!("pcap_setnonblock failed: {msg}")));
+        if unsafe { (lib.pcap_setnonblock)(raw, nb.into(), errbuf.as_mut_ptr()) } < 0 {
+            return Err(unsafe { pcap_error("pcap_setnonblock", errbuf.as_ptr()) });
         }
         self.nonblocking.set(nb);
         Ok(())
@@ -426,11 +318,11 @@ impl WindowsLive {
     /// Returns `Ok(None)` when non-blocking mode is active and no packet is
     /// ready.
     pub fn next_packet(&mut self) -> Result<Option<PacketRef<'_>>> {
-        let lib = npcap()?;
+        let Handle { lib, raw } = self.handle;
         loop {
             let mut hdr_ptr: *const PcapPkthdr = std::ptr::null();
             let mut data_ptr: *const u8 = std::ptr::null();
-            let rc = unsafe { (lib.pcap_next_ex)(self.handle, &mut hdr_ptr, &mut data_ptr) };
+            let rc = unsafe { (lib.pcap_next_ex)(raw, &mut hdr_ptr, &mut data_ptr) };
             match rc {
                 1 => {
                     let hdr = unsafe { &*hdr_ptr };
@@ -453,23 +345,8 @@ impl WindowsLive {
                 // the 100 ms read timeout expired — retry.
                 0 if self.nonblocking.get() => return Ok(None),
                 0 => continue,
-                _ => {
-                    let msg = unsafe {
-                        CStr::from_ptr((lib.pcap_geterr)(self.handle))
-                            .to_string_lossy()
-                            .into_owned()
-                    };
-                    return Err(Error::Platform(format!("pcap_next_ex failed: {msg}")));
-                }
+                _ => return Err(self.handle.last_error("pcap_next_ex")),
             }
-        }
-    }
-}
-
-impl Drop for WindowsLive {
-    fn drop(&mut self) {
-        if let Ok(lib) = npcap() {
-            unsafe { (lib.pcap_close)(self.handle) };
         }
     }
 }
@@ -485,13 +362,9 @@ impl Drop for WindowsLive {
 /// through would mutate memory behind a shared reference, which is undefined
 /// behaviour; the stack scribbles on this private copy instead.
 struct Tx {
-    handle: *mut PcapT,
+    handle: Handle,
     buf: Vec<u8>,
 }
-
-// SAFETY: `Tx` is only ever used through the injector's Mutex, so the handle is
-// never touched by two threads at once; moving it between threads is fine.
-unsafe impl Send for Tx {}
 
 /// Transmit-only Npcap handle backing [`crate::Injector`].
 ///
@@ -510,22 +383,14 @@ pub struct WindowsInjector {
 
 impl WindowsInjector {
     pub fn open(iface: &str) -> Result<Self> {
-        let lib = npcap()?;
-        let handle = open_device(lib, iface, 65535, false)?;
-
-        let reject_all = [pktbaffle::bpf::Insn::ret_k(pktbaffle::bpf::BPF_DROP)];
-        if let Err(e) = unsafe { set_filter(lib, handle, &reject_all) } {
-            unsafe { (lib.pcap_close)(handle) };
-            return Err(e);
-        }
-
-        let dlt = unsafe { (lib.pcap_datalink)(handle) };
+        let handle = Handle::open(iface, 65535, false)?;
+        handle.set_filter(&[pktbaffle::bpf::Insn::ret_k(pktbaffle::bpf::BPF_DROP)])?;
         Ok(Self {
+            link_type: handle.link_type(),
             tx: std::sync::Mutex::new(Tx {
                 handle,
                 buf: Vec::new(),
             }),
-            link_type: super::dlt_to_link_type(dlt as u32),
         })
     }
 
@@ -539,52 +404,29 @@ impl WindowsInjector {
     pub fn send(&self, frame: &[u8]) -> Result<usize> {
         let len = i32::try_from(frame.len())
             .map_err(|_| Error::Platform(format!("frame too large: {} bytes", frame.len())))?;
-        let lib = npcap()?;
         // A panic while holding the lock cannot leave `Tx` in a state a later
         // send would trip over, so recover from poisoning.
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let Tx { handle, buf } = &mut *tx;
         buf.clear();
         buf.extend_from_slice(frame);
-        if unsafe { (lib.pcap_sendpacket)(*handle, buf.as_ptr(), len) } != 0 {
-            return Err(unsafe { last_error(lib, *handle, "pcap_sendpacket") });
+        if unsafe { (handle.lib.pcap_sendpacket)(handle.raw, buf.as_ptr(), len) } != 0 {
+            return Err(handle.last_error("pcap_sendpacket"));
         }
         Ok(frame.len())
     }
 }
 
-impl Drop for WindowsInjector {
-    fn drop(&mut self) {
-        if let Ok(lib) = npcap() {
-            let tx = self.tx.get_mut().unwrap_or_else(|e| e.into_inner());
-            unsafe { (lib.pcap_close)(tx.handle) };
-        }
-    }
-}
-
 /// Query the link type by opening a temporary capture handle and reading the DLT.
 pub fn query_link_type(iface: &str) -> Result<LinkType> {
-    let lib = npcap()?;
-
-    let (alldevs, _) = alldevs_to_vec(lib)?;
-    let device_name = unsafe { resolve_device_name(alldevs, iface) };
-    unsafe { (lib.pcap_freealldevs)(alldevs) };
-
-    let device_name =
-        device_name.ok_or_else(|| Error::Platform(format!("interface not found: {iface}")))?;
-    let device_c =
-        CString::new(device_name).map_err(|_| Error::Platform("invalid interface name".into()))?;
-
-    let dlt = unsafe { with_temp_handle(lib, &device_c, |h| (lib.pcap_datalink)(h))? };
-    Ok(super::dlt_to_link_type(dlt as u32))
+    Ok(Handle::open(iface, 65535, false)?.link_type())
 }
 
 /// List available network interfaces by their friendly names.
 pub fn list_interfaces() -> Result<Vec<String>> {
-    let lib = npcap()?;
-    let (alldevs, names) = alldevs_to_vec(lib)?;
-    unsafe { (lib.pcap_freealldevs)(alldevs) };
-    Ok(names)
+    let friendly = |(name, desc): (String, String)| if desc.is_empty() { name } else { desc };
+    let names = devices(npcap()?)?.into_iter().map(friendly);
+    Ok(names.filter(|name| !name.is_empty()).collect())
 }
 
 /// Return the default interface for live capture: the first device Npcap reports.

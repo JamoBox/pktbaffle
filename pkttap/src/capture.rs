@@ -45,23 +45,9 @@ pub struct CaptureBuilder {
 }
 
 impl CaptureBuilder {
-    fn new_live(iface: &str) -> Self {
+    fn new(source: Source) -> Self {
         Self {
-            source: Source::Live(iface.to_owned()),
-            filter: None,
-            snaplen: 65535,
-            promiscuous: false,
-            buffer_timeout: Duration::from_millis(100),
-            nonblocking: false,
-            timestamp_mode: TimestampMode::default(),
-            #[cfg(target_os = "linux")]
-            ring: None,
-        }
-    }
-
-    fn new_file(path: PathBuf) -> Self {
-        Self {
-            source: Source::File(path),
+            source,
             filter: None,
             snaplen: 65535,
             promiscuous: false,
@@ -190,31 +176,14 @@ impl CaptureBuilder {
                 // so that field offsets in the BPF program match the captured frames.
                 let link_type = live::query_link_type(&iface)?;
                 let prog = compile_filter(self.filter, link_type)?;
-                #[cfg(target_os = "linux")]
-                let live = match &self.ring {
-                    Some(cfg) => Live::open_ring(
-                        &iface,
-                        prog.as_ref(),
-                        self.snaplen,
-                        self.promiscuous,
-                        self.timestamp_mode,
-                        cfg,
-                    )?,
-                    None => Live::open(
-                        &iface,
-                        prog.as_ref(),
-                        self.snaplen,
-                        self.promiscuous,
-                        self.timestamp_mode,
-                    )?,
-                };
-                #[cfg(not(target_os = "linux"))]
                 let live = Live::open(
                     &iface,
                     prog.as_ref(),
                     self.snaplen,
                     self.promiscuous,
                     self.timestamp_mode,
+                    #[cfg(target_os = "linux")]
+                    self.ring.as_ref(),
                 )?;
                 if self.nonblocking {
                     live.set_nonblocking(true)?;
@@ -255,7 +224,7 @@ pub struct Capture {
 impl Capture {
     /// Begin building a live capture on `iface`.
     pub fn live(iface: &str) -> CaptureBuilder {
-        CaptureBuilder::new_live(iface)
+        CaptureBuilder::new(Source::Live(iface.to_owned()))
     }
 
     /// Wrap an already-open [`Live`] source, e.g. one member socket of a
@@ -269,7 +238,7 @@ impl Capture {
 
     /// Begin building a file capture from a pcap or pcapng file.
     pub fn from_file(path: impl AsRef<Path>) -> CaptureBuilder {
-        CaptureBuilder::new_file(path.as_ref().to_owned())
+        CaptureBuilder::new(Source::File(path.as_ref().to_owned()))
     }
 
     /// Return cumulative packet statistics from the kernel capture layer.

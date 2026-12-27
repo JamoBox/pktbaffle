@@ -38,7 +38,7 @@
 //! [`LinuxInjector`] is the transmit side: a separate, receive-nothing
 //! `AF_PACKET` socket that `send()`s frames out of the interface it is bound to.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use super::linux_ring::Ring;
 use crate::error::{Error, Result};
@@ -157,41 +157,13 @@ pub struct LinuxLive {
 }
 
 impl LinuxLive {
-    /// Open a capture socket reading via `recvmsg()`.
-    pub fn open(
-        iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
-        snaplen: u32,
-        promiscuous: bool,
-        timestamp_mode: TimestampMode,
-    ) -> Result<Self> {
-        Self::open_inner(iface, filter, snaplen, promiscuous, timestamp_mode, None)
-    }
-
-    /// Open a capture socket reading from a `TPACKET_V3` mmap ring instead of
-    /// `recvmsg()`, eliminating the per-packet syscall and copy.
+    /// Open a capture socket reading via `recvmsg()`, or, if `ring` is set,
+    /// from a `TPACKET_V3` mmap ring, eliminating the per-packet syscall and
+    /// copy.
     ///
     /// Returns an error if the kernel does not support `TPACKET_V3` (pre-3.2)
     /// or cannot allocate a ring of the requested geometry.
-    pub fn open_ring(
-        iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
-        snaplen: u32,
-        promiscuous: bool,
-        timestamp_mode: TimestampMode,
-        ring: &RingConfig,
-    ) -> Result<Self> {
-        Self::open_inner(
-            iface,
-            filter,
-            snaplen,
-            promiscuous,
-            timestamp_mode,
-            Some(ring),
-        )
-    }
-
-    fn open_inner(
+    pub fn open(
         iface: &str,
         filter: Option<&pktbaffle::bpf::Program>,
         snaplen: u32,
@@ -201,13 +173,7 @@ impl LinuxLive {
     ) -> Result<Self> {
         let snaplen = snaplen as usize;
 
-        // AF_PACKET / SOCK_RAW socket capturing all ethertypes
-        let raw_fd =
-            unsafe { libc::socket(AF_PACKET, libc::SOCK_RAW, ETH_P_ALL.to_be() as libc::c_int) };
-        if raw_fd < 0 {
-            return Err(super::io_err());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let fd = packet_socket(ETH_P_ALL)?;
 
         // Attach BPF filter before binding so we don't receive unfiltered frames
         if let Some(prog) = filter {
@@ -216,18 +182,7 @@ impl LinuxLive {
                 len: insns.len() as u16,
                 filter: insns.as_ptr(),
             };
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd.as_raw_fd(),
-                    SOL_SOCKET,
-                    SO_ATTACH_FILTER,
-                    &fprog as *const _ as *const libc::c_void,
-                    std::mem::size_of::<SockFprog>() as libc::socklen_t,
-                )
-            };
-            if rc < 0 {
-                return Err(super::io_err());
-            }
+            setsockopt(fd.as_raw_fd(), SOL_SOCKET, SO_ATTACH_FILTER, &fprog)?;
         }
 
         // Set up the receive path before binding, so nothing is captured before
@@ -243,18 +198,7 @@ impl LinuxLive {
                     TimestampMode::Software => {
                         // SO_TIMESTAMPNS: kernel stores a timespec in SCM_TIMESTAMPNS cmsg.
                         let one: libc::c_int = 1;
-                        let rc = unsafe {
-                            libc::setsockopt(
-                                fd.as_raw_fd(),
-                                SOL_SOCKET,
-                                SO_TIMESTAMPNS,
-                                &one as *const _ as *const libc::c_void,
-                                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                            )
-                        };
-                        if rc < 0 {
-                            return Err(super::io_err());
-                        }
+                        setsockopt(fd.as_raw_fd(), SOL_SOCKET, SO_TIMESTAMPNS, &one)?;
                     }
                     TimestampMode::Hardware => {
                         // SO_TIMESTAMPING with hardware + software fallback flags.
@@ -265,18 +209,7 @@ impl LinuxLive {
                             | SOF_TIMESTAMPING_RAW_HARDWARE
                             | SOF_TIMESTAMPING_RX_SOFTWARE
                             | SOF_TIMESTAMPING_SOFTWARE;
-                        let rc = unsafe {
-                            libc::setsockopt(
-                                fd.as_raw_fd(),
-                                SOL_SOCKET,
-                                SO_TIMESTAMPING,
-                                &flags as *const _ as *const libc::c_void,
-                                std::mem::size_of::<u32>() as libc::socklen_t,
-                            )
-                        };
-                        if rc < 0 {
-                            return Err(super::io_err());
-                        }
+                        setsockopt(fd.as_raw_fd(), SOL_SOCKET, SO_TIMESTAMPING, &flags)?;
                     }
                 }
                 Rx::Recv {
@@ -296,35 +229,15 @@ impl LinuxLive {
                 mr_alen: 0,
                 mr_address: [0; 8],
             };
-            let rc = unsafe {
-                libc::setsockopt(
-                    fd.as_raw_fd(),
-                    SOL_PACKET,
-                    libc::PACKET_ADD_MEMBERSHIP,
-                    &mreq as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::packet_mreq>() as libc::socklen_t,
-                )
-            };
-            if rc < 0 {
-                return Err(super::io_err());
-            }
+            setsockopt(
+                fd.as_raw_fd(),
+                SOL_PACKET,
+                libc::PACKET_ADD_MEMBERSHIP,
+                &mreq,
+            )?;
         }
 
-        // Bind to the specific interface
-        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-        addr.sll_family = AF_PACKET as u16;
-        addr.sll_protocol = ETH_P_ALL.to_be();
-        addr.sll_ifindex = ifindex;
-        let rc = unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        bind(&fd, ifindex, ETH_P_ALL)?;
 
         let link_type = query_link_type(iface).unwrap_or(LinkType::Ethernet);
 
@@ -339,43 +252,19 @@ impl LinuxLive {
         })
     }
 
-    /// Open a socket like [`Self::open`] (or [`Self::open_ring`], when `ring`
-    /// is set), then join a `PACKET_FANOUT` group so the kernel distributes
-    /// traffic between this socket and every other member of the same
-    /// `group_id`, according to `mode`.
+    /// Join a `PACKET_FANOUT` group, so the kernel distributes traffic between
+    /// this socket and every other member of the same `group_id`, according to
+    /// `mode`.
     ///
     /// `mode` is a raw `PACKET_FANOUT_*` value (see `man 7 packet`); the
     /// `pkttap::FanoutMode` enum maps to these. All members of a group must
     /// join with the same mode — the kernel rejects a mismatched join with
     /// `EINVAL`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_fanout(
-        iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
-        snaplen: u32,
-        promiscuous: bool,
-        timestamp_mode: TimestampMode,
-        group_id: u16,
-        mode: u16,
-        ring: Option<&RingConfig>,
-    ) -> Result<Self> {
-        let live = Self::open_inner(iface, filter, snaplen, promiscuous, timestamp_mode, ring)?;
-
+    pub fn join_fanout(&self, group_id: u16, mode: u16) -> Result<()> {
         // Low 16 bits: group id: high 16 bits: mode (+ optional flags).
-        let fanout_arg: libc::c_int = (group_id as libc::c_int) | ((mode as libc::c_int) << 16);
-        let rc = unsafe {
-            libc::setsockopt(
-                live.fd.as_raw_fd(),
-                SOL_PACKET,
-                PACKET_FANOUT,
-                &fanout_arg as *const libc::c_int as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
-        Ok(live)
+        let arg = (group_id as libc::c_int) | ((mode as libc::c_int) << 16);
+        setsockopt(self.fd.as_raw_fd(), SOL_PACKET, PACKET_FANOUT, &arg)?;
+        Ok(())
     }
 
     pub fn link_type(&self) -> LinkType {
@@ -395,7 +284,7 @@ impl LinuxLive {
     pub fn stats(&mut self) -> Result<CaptureStats> {
         let mut ts: TpacketStats = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<TpacketStats>() as libc::socklen_t;
-        let rc = unsafe {
+        super::check(unsafe {
             libc::getsockopt(
                 self.fd.as_raw_fd(),
                 SOL_PACKET,
@@ -403,10 +292,7 @@ impl LinuxLive {
                 &mut ts as *mut _ as *mut libc::c_void,
                 &mut len,
             )
-        };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        })?;
         self.recv_acc += ts.tp_packets as u64;
         self.drop_acc += ts.tp_drops as u64;
         Ok(CaptureStats {
@@ -428,19 +314,7 @@ impl LinuxLive {
         if let Rx::Ring(ring) = &self.rx {
             ring.set_nonblocking(nb);
         }
-        let flags = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(super::io_err());
-        }
-        let new_flags = if nb {
-            flags | libc::O_NONBLOCK
-        } else {
-            flags & !libc::O_NONBLOCK
-        };
-        let rc = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, new_flags) };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        super::set_nonblocking(self.fd.as_raw_fd(), nb)?;
         Ok(())
     }
 
@@ -480,64 +354,53 @@ fn recv_packet<'a>(
     link_type: LinkType,
     timestamp_mode: TimestampMode,
 ) -> Result<Option<PacketRef<'a>>> {
-    loop {
-        let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-            iov_len: buf.len(),
-        };
-        // 128 bytes is always enough for a single cmsghdr plus either a
-        // `timespec` (SCM_TIMESTAMPNS) or an `scm_timestamping` (3×
-        // `timespec`, SCM_TIMESTAMPING). `cmsghdr` requires 8-byte alignment
-        // (it holds a `size_t` length field); a plain `[u8; 128]` only
-        // guarantees 1-byte alignment, and CMSG_FIRSTHDR/CMSG_DATA hand back
-        // pointers into this buffer without re-aligning them. On an unlucky
-        // stack layout that produced a misaligned `cmsghdr` read here, which
-        // is undefined behavior and aborts under Rust's runtime alignment
-        // checks. `CmsgBuf` forces 8-byte alignment so the pointers CMSG_*
-        // returns are always valid to dereference.
-        let mut cmsg_buf = CmsgBuf([0u8; 128]);
-        let mut src: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-        let mut mhdr = libc::msghdr {
-            msg_name: &mut src as *mut libc::sockaddr_ll as *mut libc::c_void,
-            msg_namelen: std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: cmsg_buf.0.as_mut_ptr() as *mut libc::c_void,
-            msg_controllen: cmsg_buf.0.len(),
-            msg_flags: 0,
-        };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    // 128 bytes is always enough for a single cmsghdr plus either a
+    // `timespec` (SCM_TIMESTAMPNS) or an `scm_timestamping` (3×
+    // `timespec`, SCM_TIMESTAMPING). `cmsghdr` requires 8-byte alignment
+    // (it holds a `size_t` length field); a plain `[u8; 128]` only
+    // guarantees 1-byte alignment, and CMSG_FIRSTHDR/CMSG_DATA hand back
+    // pointers into this buffer without re-aligning them. On an unlucky
+    // stack layout that produced a misaligned `cmsghdr` read here, which
+    // is undefined behavior and aborts under Rust's runtime alignment
+    // checks. `CmsgBuf` forces 8-byte alignment so the pointers CMSG_*
+    // returns are always valid to dereference.
+    let mut cmsg_buf = CmsgBuf([0u8; 128]);
+    let mut src: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    let mut mhdr = libc::msghdr {
+        msg_name: &mut src as *mut libc::sockaddr_ll as *mut libc::c_void,
+        msg_namelen: std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.0.as_mut_ptr() as *mut libc::c_void,
+        msg_controllen: cmsg_buf.0.len(),
+        msg_flags: 0,
+    };
 
-        let n = unsafe { libc::recvmsg(fd, &mut mhdr, 0) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(None);
-            }
-            return Err(e.into());
-        }
-        let n = n as usize;
-        let orig_len = n as u32;
-        let n = n.min(snaplen);
+    let n = match super::retry(|| unsafe { libc::recvmsg(fd, &mut mhdr, 0) }) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let orig_len = n as u32;
+    let n = n.min(snaplen);
 
-        // Extract timestamp from ancillary data.
-        let (ts_sec, ts_nsec) = extract_timestamp(&mhdr, timestamp_mode);
+    // Extract timestamp from ancillary data.
+    let (ts_sec, ts_nsec) = extract_timestamp(&mhdr, timestamp_mode);
 
-        // Zero-copy: borrow the receive buffer rather than allocating. The
-        // EINTR `continue` path above never creates this borrow, so the
-        // slice is born only on the return path — keeping the lending
-        // iterator in safe Rust (see ADR 0002). The kernel→userspace copy
-        // recvmsg performs is what the TPACKET_V3 ring path avoids.
-        return Ok(Some(PacketRef::new(
-            &buf[..n],
-            ts_sec,
-            ts_nsec,
-            orig_len,
-            link_type,
-        )));
-    }
+    // Zero-copy: borrow the receive buffer rather than allocating. The
+    // kernel→userspace copy recvmsg performs is what the TPACKET_V3 ring path
+    // avoids.
+    Ok(Some(PacketRef::new(
+        &buf[..n],
+        ts_sec,
+        ts_nsec,
+        orig_len,
+        link_type,
+    )))
 }
 
 /// Extract a (seconds, nanoseconds) timestamp from `recvmsg()` ancillary data.
@@ -613,30 +476,13 @@ pub struct LinuxInjector {
 
 impl LinuxInjector {
     pub fn open(iface: &str) -> Result<Self> {
-        let raw_fd = unsafe { libc::socket(AF_PACKET, libc::SOCK_RAW, 0) };
-        if raw_fd < 0 {
-            return Err(super::io_err());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
+        let fd = packet_socket(0)?;
         let ifindex = iface_index(fd.as_raw_fd(), iface)?;
 
         // Binding with sll_protocol 0 keeps the socket's protocol (also 0, so
         // still receive-nothing) while fixing the egress interface, letting
         // `send` omit a destination address.
-        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-        addr.sll_family = AF_PACKET as u16;
-        addr.sll_ifindex = ifindex;
-        let rc = unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        bind(&fd, ifindex, 0)?;
 
         let link_type = query_link_type(iface).unwrap_or(LinkType::Ethernet);
         Ok(Self { fd, link_type })
@@ -649,25 +495,51 @@ impl LinuxInjector {
     /// Transmit `frame` unmodified. A `SOCK_RAW` packet socket sends the whole
     /// frame or fails, so a successful return is always `frame.len()`.
     pub fn send(&self, frame: &[u8]) -> Result<usize> {
-        loop {
-            let n = unsafe {
-                libc::send(
-                    self.fd.as_raw_fd(),
-                    frame.as_ptr() as *const libc::c_void,
-                    frame.len(),
-                    0,
-                )
-            };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e.into());
-            }
-            return Ok(n as usize);
-        }
+        let (buf, len) = (frame.as_ptr() as *const libc::c_void, frame.len());
+        let fd = self.fd.as_raw_fd();
+        Ok(super::retry(|| unsafe { libc::send(fd, buf, len, 0) })?)
     }
+}
+
+/// Open an `AF_PACKET` / `SOCK_RAW` socket receiving `protocol` (0 for nothing).
+fn packet_socket(protocol: u16) -> Result<OwnedFd> {
+    let protocol = protocol.to_be() as libc::c_int;
+    let fd = super::check(unsafe { libc::socket(AF_PACKET, libc::SOCK_RAW, protocol) })?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn bind(fd: &OwnedFd, ifindex: libc::c_int, protocol: u16) -> Result<()> {
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = AF_PACKET as u16;
+    addr.sll_protocol = protocol.to_be();
+    addr.sll_ifindex = ifindex;
+    super::check(unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    })?;
+    Ok(())
+}
+
+/// Set a socket option to `value`, which must have the C layout it expects.
+pub(super) fn setsockopt<T>(
+    fd: RawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: &T,
+) -> std::io::Result<()> {
+    super::check(unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            value as *const T as *const libc::c_void,
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    })?;
+    Ok(())
 }
 
 fn iface_index(fd: libc::c_int, name: &str) -> Result<libc::c_int> {
@@ -680,10 +552,7 @@ fn iface_index(fd: libc::c_int, name: &str) -> Result<libc::c_int> {
     for (i, &b) in bytes.iter().enumerate() {
         dst[i] = b as libc::c_char;
     }
-    let rc = unsafe { libc::ioctl(fd, SIOCGIFINDEX, &ifreq) };
-    if rc < 0 {
-        return Err(super::io_err());
-    }
+    super::check(unsafe { libc::ioctl(fd, SIOCGIFINDEX, &ifreq) })?;
     Ok(unsafe { ifreq.ifr_ifru.ifru_ifindex })
 }
 

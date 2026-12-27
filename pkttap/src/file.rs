@@ -12,8 +12,9 @@
 //! code in safe Rust.)
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::time::Duration;
 
 use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::Block;
@@ -31,8 +32,7 @@ use crate::packet::{LinkType, PacketRef};
 #[derive(Clone, Copy)]
 struct PktMeta {
     len: usize,
-    ts_sec: u64,
-    ts_nsec: u32,
+    ts: Duration,
     orig_len: u32,
     link_type: LinkType,
 }
@@ -55,45 +55,29 @@ pub struct FileCapture {
 impl FileCapture {
     pub fn open(path: &Path, filter: Option<FilterSpec>) -> Result<Self> {
         let file = File::open(path)?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
+        let magic = reader.fill_buf()?;
+        if magic.len() < 4 {
+            return Err(Error::Platform("file too short".into()));
+        }
 
-        use std::io::BufRead;
-        let mut reader = reader;
-        let magic = {
-            let buf = reader.fill_buf().map_err(Error::Io)?;
-            if buf.len() < 4 {
-                return Err(Error::Platform("file too short".into()));
-            }
-            [buf[0], buf[1], buf[2], buf[3]]
-        };
-
-        let is_pcapng = magic == [0x0A, 0x0D, 0x0D, 0x0A];
-
-        if is_pcapng {
-            let ng = PcapNgReader::new(reader).map_err(Error::Pcap)?;
+        let (inner, link_type) = if magic.starts_with(&[0x0A, 0x0D, 0x0D, 0x0A]) {
             // IDB link types are discovered as blocks are read; Ethernet is used
             // as the compilation default since the SHB carries no global DLT.
-            let link_type = LinkType::Ethernet;
-            let compiled = compile_filter(filter, link_type)?;
-            Ok(Self {
-                inner: Inner::PcapNg(ng),
-                filter: compiled,
-                link_type,
-                idb_link_types: Vec::new(),
-                scratch: Vec::new(),
-            })
+            let ng = PcapNgReader::new(reader)?;
+            (Inner::PcapNg(ng), LinkType::Ethernet)
         } else {
-            let pcap = PcapReader::new(reader).map_err(Error::Pcap)?;
+            let pcap = PcapReader::new(reader)?;
             let link_type = datalink_to_link_type(pcap.header().datalink);
-            let compiled = compile_filter(filter, link_type)?;
-            Ok(Self {
-                inner: Inner::Pcap(pcap),
-                filter: compiled,
-                link_type,
-                idb_link_types: Vec::new(),
-                scratch: Vec::new(),
-            })
-        }
+            (Inner::Pcap(pcap), link_type)
+        };
+        Ok(Self {
+            inner,
+            filter: compile_filter(filter, link_type)?,
+            link_type,
+            idb_link_types: Vec::new(),
+            scratch: Vec::new(),
+        })
     }
 
     pub fn link_type(&self) -> LinkType {
@@ -123,8 +107,8 @@ impl FileCapture {
 
             return Ok(Some(PacketRef::new(
                 &self.scratch[..meta.len],
-                meta.ts_sec,
-                meta.ts_nsec,
+                meta.ts.as_secs(),
+                meta.ts.subsec_nanos(),
                 meta.orig_len,
                 meta.link_type,
             )));
@@ -144,21 +128,15 @@ fn fetch_pcap(
     scratch: &mut Vec<u8>,
     link_type: LinkType,
 ) -> Result<Option<PktMeta>> {
-    match r.next_packet() {
-        None => Ok(None),
-        Some(Err(e)) => Err(Error::Pcap(e)),
-        Some(Ok(pkt)) => {
-            let ts = pkt.timestamp;
-            let len = fill_scratch(scratch, &pkt.data);
-            Ok(Some(PktMeta {
-                len,
-                ts_sec: ts.as_secs(),
-                ts_nsec: ts.subsec_nanos(),
-                orig_len: pkt.orig_len,
-                link_type,
-            }))
-        }
-    }
+    let Some(pkt) = r.next_packet().transpose()? else {
+        return Ok(None);
+    };
+    Ok(Some(PktMeta {
+        len: fill_scratch(scratch, &pkt.data),
+        ts: pkt.timestamp,
+        orig_len: pkt.orig_len,
+        link_type,
+    }))
 }
 
 fn fetch_pcapng(
@@ -166,59 +144,30 @@ fn fetch_pcapng(
     scratch: &mut Vec<u8>,
     idb_types: &mut Vec<LinkType>,
 ) -> Result<Option<PktMeta>> {
-    loop {
-        match r.next_block() {
-            None => return Ok(None),
-            Some(Err(e)) => return Err(Error::Pcap(e)),
-            Some(Ok(block)) => match block {
-                Block::InterfaceDescription(idb) => {
-                    idb_types.push(datalink_to_link_type(idb.linktype));
-                    continue;
-                }
-                Block::EnhancedPacket(epb) => {
-                    let link_type = idb_types
-                        .get(epb.interface_id as usize)
-                        .copied()
-                        .unwrap_or(LinkType::Ethernet);
-                    let ts = epb.timestamp;
-                    let len = fill_scratch(scratch, &epb.data);
-                    return Ok(Some(PktMeta {
-                        len,
-                        ts_sec: ts.as_secs(),
-                        ts_nsec: ts.subsec_nanos(),
-                        orig_len: epb.original_len,
-                        link_type,
-                    }));
-                }
-                Block::SimplePacket(spb) => {
-                    let link_type = idb_types.first().copied().unwrap_or(LinkType::Ethernet);
-                    let len = fill_scratch(scratch, &spb.data);
-                    return Ok(Some(PktMeta {
-                        len,
-                        ts_sec: 0,
-                        ts_nsec: 0,
-                        orig_len: spb.original_len,
-                        link_type,
-                    }));
-                }
-                Block::Packet(pb) => {
-                    let link_type = idb_types
-                        .get(pb.interface_id as usize)
-                        .copied()
-                        .unwrap_or(LinkType::Ethernet);
-                    // PacketBlock timestamp is in microseconds since epoch
-                    let ts_usec = pb.timestamp;
-                    let len = fill_scratch(scratch, &pb.data);
-                    return Ok(Some(PktMeta {
-                        len,
-                        ts_sec: ts_usec / 1_000_000,
-                        ts_nsec: ((ts_usec % 1_000_000) * 1000) as u32,
-                        orig_len: pb.original_len,
-                        link_type,
-                    }));
-                }
-                _ => continue,
-            },
-        }
+    while let Some(block) = r.next_block().transpose()? {
+        let (data, interface, ts, orig_len) = match block {
+            Block::InterfaceDescription(idb) => {
+                idb_types.push(datalink_to_link_type(idb.linktype));
+                continue;
+            }
+            Block::EnhancedPacket(b) => (b.data, b.interface_id, b.timestamp, b.original_len),
+            // Carries no timestamp, and always belongs to the first interface.
+            Block::SimplePacket(b) => (b.data, 0, Duration::ZERO, b.original_len),
+            Block::Packet(b) => (
+                b.data,
+                b.interface_id.into(),
+                Duration::from_micros(b.timestamp),
+                b.original_len,
+            ),
+            _ => continue,
+        };
+        let link_type = idb_types.get(interface as usize).copied();
+        return Ok(Some(PktMeta {
+            len: fill_scratch(scratch, &data),
+            ts,
+            orig_len,
+            link_type: link_type.unwrap_or(LinkType::Ethernet),
+        }));
     }
+    Ok(None)
 }

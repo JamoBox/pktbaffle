@@ -26,6 +26,7 @@
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use super::linux::{setsockopt, PACKET_VERSION, SOL_PACKET};
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
 use crate::ring::RingConfig;
@@ -339,22 +340,11 @@ impl Ring {
     /// Call before `bind()`, so no packet is queued on the socket before the
     /// ring exists to receive it.
     pub(super) fn open(fd: RawFd, cfg: &RingConfig, snaplen: usize) -> Result<Self> {
-        let version: libc::c_int = TPACKET_V3;
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                super::linux::SOL_PACKET,
-                super::linux::PACKET_VERSION,
-                &version as *const libc::c_int as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            let e = std::io::Error::last_os_error();
-            return Err(Error::Platform(format!(
+        setsockopt(fd, SOL_PACKET, PACKET_VERSION, &TPACKET_V3).map_err(|e| {
+            Error::Platform(format!(
                 "TPACKET_V3 ring capture is unavailable on this kernel (requires Linux 3.2+): {e}"
-            )));
-        }
+            ))
+        })?;
 
         let geom = ring_geometry(cfg, snaplen, page_size())?;
         let req = TpacketReq3 {
@@ -366,22 +356,12 @@ impl Ring {
             tp_sizeof_priv: 0,
             tp_feature_req_word: 0,
         };
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                super::linux::SOL_PACKET,
-                PACKET_RX_RING,
-                &req as *const TpacketReq3 as *const libc::c_void,
-                std::mem::size_of::<TpacketReq3>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            let e = std::io::Error::last_os_error();
-            return Err(Error::Platform(format!(
+        setsockopt(fd, SOL_PACKET, PACKET_RX_RING, &req).map_err(|e| {
+            Error::Platform(format!(
                 "failed to allocate a {}×{} byte TPACKET_V3 ring: {e}",
                 geom.block_count, geom.block_size
-            )));
-        }
+            ))
+        })?;
 
         let map = unsafe {
             libc::mmap(
@@ -394,7 +374,7 @@ impl Ring {
             )
         };
         if map == libc::MAP_FAILED {
-            return Err(super::io_err());
+            return Err(std::io::Error::last_os_error().into());
         }
 
         Ok(Self {
