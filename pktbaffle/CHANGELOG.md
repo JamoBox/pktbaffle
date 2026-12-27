@@ -277,6 +277,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `dst tcp port 80`, `src and dst tcp port 80`, `dst udp port 53` and
   `src sctp port 80` now return `Err(ParseError)`, matching libpcap 1.10.3;
   use the `proto dir type` order (`tcp dst port 80`).
+- **`dst or src` / `dst and src` direction qualifiers are accepted** (#195).
+  The parser now accepts both qualifier orders like libpcap and rejects the
+  dangling forms `src and host ...` and `src or port ...`, which it previously
+  treated as plain `src`.
 
 ### Added
 

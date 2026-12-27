@@ -2102,3 +2102,23 @@ fn protocol_before_direction_matches_like_libpcap() {
     ];
     check_verdicts(ALL_LINKS, PROTO_DIR_VERDICTS, &frames);
 }
+
+// ── Direction qualifier order (#195) ──────────────────────────────────────────
+
+#[test]
+fn dst_first_direction_qualifiers_match_like_libpcap() {
+    let same = tcp(IP_B, IP_B, 80, 80);
+    assert!(run_filter("dst and src host 10.0.0.1", &same));
+    assert!(run_filter("dst and src port 80", &same));
+    assert!(!run_filter(
+        "dst and src host 10.0.0.1",
+        &tcp(IP_A, IP_B, 80, 80)
+    ));
+
+    let one_side = tcp(IP_A, IP_B, 1234, 80);
+    assert!(run_filter("dst or src host 10.0.0.1", &one_side));
+    assert!(!run_filter(
+        "dst or src host 192.168.1.1",
+        &tcp(IP_C, IP_B, 1234, 80)
+    ));
+}
