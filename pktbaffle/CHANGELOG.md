@@ -265,6 +265,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     kernel cannot address, are a `CodegenError` (#162).
 - **`mpls <label>` checks the label of unicast MPLS packets in classic BPF**
   (#147). It accepted any label for EtherType 0x8847.
+- **`not` negates a whole qualified primitive** (#136). A protocol name and the
+  `src`, `dst`, `host`, `net`, `port` or `portrange` after it are now one
+  primitive, as in libpcap. This is a **behaviour change**:
+  `not ip host 10.0.0.1` was `(not ip) and host 10.0.0.1`, which never matches,
+  and `not tcp dst port 80` was `(not tcp) and dst port 80`. `tcp dst port 80`
+  now parses as one `Primitive::Port` with its `proto` set, like `tcp port 80`,
+  not as `Proto and Port`. This also fixes `sctp src|dst port N` and `sctp
+  src|dst portrange A-B`, which never matched.
 
 ### Added
 

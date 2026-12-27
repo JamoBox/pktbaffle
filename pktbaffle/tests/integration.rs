@@ -528,7 +528,13 @@ fn and_or_equal_precedence_left_assoc() {
             "((arp or tcp) and udp) or icmp",
         ),
         // Juxtaposition is AND at the same level.
-        ("tcp or udp host 10.0.0.1", "(tcp or udp) and host 10.0.0.1"),
+        (
+            "tcp or udp (host 10.0.0.1)",
+            "(tcp or udp) and host 10.0.0.1",
+        ),
+        // A protocol name belongs to the qualifier after it (#136). libpcap
+        // 1.10.3 groups this the same way, then rejects `udp host`.
+        ("tcp or udp host 10.0.0.1", "tcp or (udp host 10.0.0.1)"),
         ("tcp or udp icmp or arp", "((tcp or udp) and icmp) or arp"),
         // `not` still binds tighter than both.
         ("not tcp or udp and icmp", "((not tcp) or udp) and icmp"),
@@ -541,6 +547,47 @@ fn and_or_equal_precedence_left_assoc() {
     ] {
         assert_eq!(ast(flat), ast(grouped), "{flat:?} vs {grouped:?}");
     }
+}
+
+/// `proto dir type id` is one primitive in libpcap 1.10.3, so `not` negates all
+/// of it, as with parentheses (#136).
+#[test]
+fn not_negates_a_whole_qualified_primitive() {
+    for f in [
+        "ip host 10.0.0.1",
+        "ip src 10.0.0.1",
+        "ip net 10.0.0.0/8",
+        "ip6 host ::1",
+        "arp host 10.0.0.1",
+        "rarp src host 10.0.0.1",
+        "tcp dst port 80",
+        "udp src port 53",
+        "tcp src or dst port 80",
+        "tcp src and dst port 80",
+        "sctp dst portrange 1-5",
+    ] {
+        assert_eq!(
+            ast(&format!("not {f}")),
+            ast(&format!("not ({f})")),
+            "{f:?}"
+        );
+        assert_eq!(ast(&format!("! {f}")), ast(&format!("not ({f})")), "{f:?}");
+        assert_eq!(
+            ast(&format!("port 80 and not {f} or icmp")),
+            ast(&format!("(port 80 and (not ({f}))) or icmp")),
+            "{f:?}"
+        );
+    }
+    assert_eq!(
+        ast("tcp src or dst port 80"),
+        ast("tcp port 80"),
+        "`src or dst` is the default direction"
+    );
+    // `ip proto 6` is complete: nothing after it belongs to it.
+    assert_eq!(
+        ast("not ip proto 6 host 10.0.0.1"),
+        ast("(not ip proto 6) and host 10.0.0.1")
+    );
 }
 
 #[test]

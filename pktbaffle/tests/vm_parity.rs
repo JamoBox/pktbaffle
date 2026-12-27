@@ -2003,3 +2003,58 @@ fn long_lists_that_only_overflow_before_optimization() {
     let f = list(200, "or", |i| format!("len > {}", 1000 - i));
     check_list(eth, &f, &frames);
 }
+
+// ── A qualified primitive is one operand of `not` (#136) ─────────────────────
+
+/// libpcap 1.10.3's verdicts (`pcap_compile` + `bpf_filter`, the same on
+/// DLT_EN10MB, DLT_RAW and DLT_LINUX_SLL) for the frames in
+/// [`qualified_primitives_match_like_libpcap`], in that order.
+const QUALIFIED_VERDICTS: &[(&str, [u8; 8])] = &[
+    ("ip host 10.0.0.1", [0, 1, 0, 0, 0, 0, 0, 1]),
+    ("not ip host 10.0.0.1", [1, 0, 1, 1, 1, 1, 1, 0]),
+    ("! ip host 10.0.0.1", [1, 0, 1, 1, 1, 1, 1, 0]),
+    ("not ip src 10.0.0.1", [1, 0, 1, 1, 1, 1, 1, 1]),
+    ("not ip dst 10.0.0.1", [1, 1, 1, 1, 1, 1, 1, 0]),
+    ("not ip net 10.0.0.0/8", [1, 0, 1, 1, 1, 1, 0, 0]),
+    ("not ip6 host ::1", [1, 1, 1, 1, 0, 1, 1, 1]),
+    ("not tcp dst port 80", [1, 0, 1, 1, 0, 1, 1, 1]),
+    ("not udp src port 53", [1, 1, 0, 1, 1, 1, 1, 1]),
+    ("not tcp src or dst port 80", [1, 0, 1, 1, 0, 1, 1, 1]),
+    ("not tcp src and dst port 80", [1, 1, 1, 1, 1, 1, 1, 1]),
+    ("not tcp dst portrange 20-30", [0, 1, 1, 0, 1, 1, 1, 1]),
+    ("udp or not ip src 10.0.0.1", [1, 0, 1, 1, 1, 1, 1, 1]),
+    ("sctp dst port 80", [0, 0, 0, 0, 0, 0, 0, 1]),
+    ("not sctp dst port 80", [1, 1, 1, 1, 1, 1, 1, 0]),
+];
+
+#[test]
+fn qualified_primitives_match_like_libpcap() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+
+    let (x, a, b) = ([10, 0, 0, 1], [8, 8, 8, 8], [9, 9, 9, 9]);
+    let mut loopback6 = [0; 16];
+    loopback6[15] = 1;
+    let mut sctp = vec![0; 12];
+    sctp.extend(ETHERTYPE_IPV4.to_be_bytes());
+    sctp.extend(ip_packet(false, None, 132)); // 1234 -> 80
+    let frames = [
+        tcp(a, b, 1234, 22),
+        tcp(x, b, 1234, 80),
+        udp(a, b, 53, 80),
+        eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 22, 0x02),
+        eth_ipv6_tcp(loopback6, IPV6_B, 1234, 80, 0x02),
+        eth_arp(a, b),
+        eth_ipv4_icmp([10, 0, 0, 2], b, 8, 0),
+        sctp,
+    ];
+    for (filter, want) in QUALIFIED_VERDICTS {
+        let frames: Vec<_> = frames.iter().cloned().zip(want.map(|w| w == 1)).collect();
+        check_list(ALL_LINKS, filter, &frames);
+        let prog = compile(filter, LinkType::Ethernet, Target::Extended).unwrap();
+        let insns = prog.as_extended().unwrap().instructions();
+        for (n, (frame, want)) in frames.iter().enumerate() {
+            let got = run_ebpf(insns, frame, Endian::Little) == Ok(Verdict::Match);
+            assert_eq!(got, *want, "eBPF frame {n}: {filter}");
+        }
+    }
+}

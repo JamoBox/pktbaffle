@@ -187,6 +187,8 @@ src or dst port 80        # either src OR dst port (same as just "port 80")
 
 When no direction qualifier is given, `src or dst` is implied — the primitive matches if either field satisfies the condition.
 
+A protocol, a direction and the address or port after them form one primitive, so `not` applies to all of it: `not ip host 1.2.3.4` is `not (ip and host 1.2.3.4)`, and `not tcp dst port 80` is `not (tcp and dst port 80)`.
+
 ### Logical operators
 
 Combine primitives with boolean operators:
@@ -207,8 +209,8 @@ Both word and symbol forms are accepted:
 | `or`  | `\|\|` | Either side must match |
 | `not` | `!`    | Negation |
 
-**Precedence:** `not` binds tightest. `and`, `or` and juxtaposition (`tcp port 80`
-style implicit AND) have *equal* precedence and associate left to right, exactly
+**Precedence:** `not` binds tightest. `and`, `or` and juxtaposition (implicit
+AND, as in `tcp (port 80)`) have *equal* precedence and associate left to right, exactly
 as in libpcap/tcpdump (see pcap-filter(7)). So `a or b and c` is `(a or b) and c`,
 not `a or (b and c)`.
 

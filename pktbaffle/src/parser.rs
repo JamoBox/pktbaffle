@@ -9,6 +9,7 @@
 //! expr      ::= not_expr (('and' | 'or')? not_expr)*   // juxtaposition = AND
 //! not_expr  ::= ('not' | '!')* atom
 //! atom      ::= '(' expr ')' | primitive
+//! primitive ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') id | ...
 //! ```
 
 use std::net::IpAddr;
@@ -248,13 +249,43 @@ impl Parser<'_> {
         )
     }
 
-    /// Parse a primitive. As in libpcap, a byte access also requires the header
-    /// it reads (#131): `tcp[13] = 2` parses as
+    /// Parse a primitive, with the checks it implies in front.
+    ///
+    /// As in libpcap, a protocol name and the qualified address or port after it
+    /// are one primitive, so `not` applies to both (#136): `ip host X` parses as
+    /// `(ip and host X)`. A byte access also requires the header it reads
+    /// (#131): `tcp[13] = 2` parses as
     /// `ip proto 6 and ip[6:2] & 0x1fff = 0 and tcp[13] = 2`.
     fn parse_operand(&mut self) -> Result<Expr> {
         let start = self.pos;
-        let prim = self.parse_primitive()?;
+        let mut prim = self.parse_primitive()?;
         let mut guards = Vec::new();
+        // One token, so not `ip proto 6`.
+        let is_proto_name =
+            self.pos == start + 1 && matches!(prim, Primitive::Proto(_) | Primitive::AnyIpProto(_));
+        if is_proto_name
+            && matches!(
+                self.cur_tok(),
+                Some(
+                    Token::Src
+                        | Token::Dst
+                        | Token::Host
+                        | Token::Net
+                        | Token::Port
+                        | Token::PortRange
+                )
+            )
+        {
+            let mut qualified = self.parse_primitive()?;
+            match (&prim, &mut qualified) {
+                (
+                    Primitive::Proto(p @ (Proto::Tcp | Proto::Udp | Proto::Sctp)),
+                    Primitive::Port { proto, .. } | Primitive::PortRange { proto, .. },
+                ) if proto.is_none() => *proto = Some(*p),
+                _ => guards.push(prim),
+            }
+            prim = qualified;
+        }
         if matches!(prim, Primitive::ByteAccess(_)) {
             // Each accessor is a keyword followed by `[`; there may be one on
             // either side of the comparison.
@@ -407,12 +438,6 @@ impl Parser<'_> {
             }
             Some(Token::Sctp) => {
                 self.advance();
-                if self.eat(&Token::Port) {
-                    return self.parse_port(Dir::SrcOrDst, Some(Proto::Sctp));
-                }
-                if self.eat(&Token::PortRange) {
-                    return self.parse_portrange(Dir::SrcOrDst, Some(Proto::Sctp));
-                }
                 Ok(Primitive::Proto(Proto::Sctp))
             }
 
@@ -421,24 +446,12 @@ impl Parser<'_> {
                 if self.cur_tok() == Some(&Token::LBracket) {
                     return self.parse_byte_access(Layer::Trans);
                 }
-                if self.eat(&Token::Port) {
-                    return self.parse_port(Dir::SrcOrDst, Some(Proto::Tcp));
-                }
-                if self.eat(&Token::PortRange) {
-                    return self.parse_portrange(Dir::SrcOrDst, Some(Proto::Tcp));
-                }
                 Ok(Primitive::Proto(Proto::Tcp))
             }
             Some(Token::Udp) => {
                 self.advance();
                 if self.cur_tok() == Some(&Token::LBracket) {
                     return self.parse_byte_access(Layer::Trans);
-                }
-                if self.eat(&Token::Port) {
-                    return self.parse_port(Dir::SrcOrDst, Some(Proto::Udp));
-                }
-                if self.eat(&Token::PortRange) {
-                    return self.parse_portrange(Dir::SrcOrDst, Some(Proto::Udp));
                 }
                 Ok(Primitive::Proto(Proto::Udp))
             }
