@@ -118,7 +118,12 @@ jobs:
       - name: Run unit tests under MIRI (pktbaffle with vm)
         # MIRI cannot run live-capture tests (syscalls/FFI) so scope to pktbaffle.
         # -Zmiri-disable-isolation lets MIRI access system time for test harness output.
-        run: cargo miri test -p pktbaffle --features vm
+        # Stress tests (fuzz rounds, long chains, jump relays) take hours under MIRI;
+        # the ordinary test jobs run them.
+        run: >
+          cargo miri test -p pktbaffle --features vm
+          --lib --test bytecode --test ebpf --test vm_parity --
+          --skip ebpf::tests --skip long_ --skip only_exact_cbpf_opcodes
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
 
