@@ -111,6 +111,10 @@ pub use bpf::Insn;
 pub enum Target {
     /// Classic BPF (cBPF) — for `SO_ATTACH_FILTER` / raw socket filters.
     ///
+    /// For a filter with `vlan`, `inbound` or `outbound` on a Linux `AF_PACKET`
+    /// socket, use [`codegen::compile_linux_live`] instead: the VLAN tag of a
+    /// received frame and the direction are not in the packet data there.
+    ///
     /// The kernel accepts at most [`bpf::BPF_MAXINSNS`] (4096) instructions,
     /// so [`compile`] returns [`Error::CodegenError`] instead of a longer
     /// program. It can refuse a shorter one with `ENOMEM`; see there.

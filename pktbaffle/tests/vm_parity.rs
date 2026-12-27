@@ -1708,6 +1708,190 @@ fn truncated_encapsulation_never_matches() {
     }
 }
 
+// ── vlan, inbound and outbound on a live Linux socket (#143, #178) ───────────────────────────────────────
+
+/// Verdicts of the kernel (6.6) running what libpcap 1.10.3 compiles for a live
+/// handle, for each of [`encap_frames`] and one SYN segment in VLAN 100, sent on
+/// `lo`: 1 if only the copy being sent matches, 2 if only the received copy,
+/// 3 if both. The received copy has its 0x8100 or 0x88a8 tag in the metadata.
+const LINUX_LIVE_VERDICTS: &[(&str, &str)] = &[
+    ("vlan", "00000333333333300000033"),
+    ("vlan 100", "00000330333330300000033"),
+    ("vlan 200", "00000003000000000000000"),
+    ("not vlan", "33333000000000033333300"),
+    ("not vlan 100", "33333003000003033333300"),
+    ("ip and not vlan", "30330000000000000000000"),
+    ("vlan and ip", "00000303330330000000003"),
+    ("vlan 100 and tcp port 80", "00000330000330000000003"),
+    ("vlan and tcp[13] = 2", "00000000000000000000003"),
+    ("not vlan and tcp[13] = 2", "00000000000000000000000"),
+    ("not (vlan and tcp[13] = 2)", "33333333333333333333330"),
+    ("vlan and ip[9] = 6", "00000303000330000000003"),
+    ("vlan and ether[12:2] = 0x800", "00000202220200000000002"),
+    ("vlan 100 or vlan 200", "00000330333333300000033"),
+    ("vlan 100 and vlan 5", "00000000000000300000000"),
+    ("vlan and vlan", "00000000000003300000000"),
+    ("vlan and vlan and tcp", "00000000000003300000000"),
+    ("tcp or (vlan and tcp)", "33000333000330000000003"),
+    ("(vlan and tcp) or tcp", "00000333000330000000003"),
+    ("(vlan 100 and ip6) or arp", "00000030003000000000000"),
+    ("not (vlan and ip)", "33333030003003333333330"),
+    ("pppoes and ip or tcp", "00000000000000000003320"),
+    ("tcp", "33000222000200000000002"),
+    ("inbound", "22222222222222222222222"),
+    ("outbound", "11111111111111111111111"),
+    ("not inbound", "11111111111111111111111"),
+    ("not outbound", "22222222222222222222222"),
+    ("inbound and tcp", "22000222000200000000002"),
+    ("vlan and inbound", "00000222222222200000022"),
+    ("outbound and vlan 100", "00000110111110100000011"),
+    ("vlan 5 or outbound", "11111111111113111111111"),
+    ("not (vlan and outbound)", "33333222222222233333322"),
+    ("inbound or tcp", "33222222222222222222222"),
+    ("mpls and outbound", "00000000000000011110000"),
+    (
+        "(outbound or vlan) and tcp[13] = 2",
+        "00000000000000000000002",
+    ),
+];
+
+/// Run a [`pktbaffle::codegen::compile_linux_live`] program as Linux does for a packet with this
+/// type and tag in its metadata: the software VM has none, so put the values in.
+fn run_linux_live(filter: &str, pkt: &[u8], pkttype: u32, tag: Option<u16>) -> bool {
+    use pktbaffle::bpf::{Insn, BPF_ABS, BPF_B, BPF_H, BPF_LD};
+    const LDB: u16 = BPF_LD | BPF_B | BPF_ABS;
+    const LDH: u16 = BPF_LD | BPF_H | BPF_ABS;
+    let expr = pktbaffle::parse(filter).unwrap();
+    let prog = pktbaffle::codegen::compile_linux_live(&expr, LinkType::Ethernet).unwrap();
+    let insns: Vec<Insn> = prog
+        .instructions()
+        .iter()
+        .map(|&i| match (i.code, i.k) {
+            (LDH, 0xffff_f004) => Insn::ld_imm(pkttype),
+            (LDB, 0xffff_f02c) => Insn::ld_imm(tag.unwrap_or(0) as u32),
+            (LDB, 0xffff_f030) => Insn::ld_imm(tag.is_some() as u32),
+            _ => i,
+        })
+        .collect();
+    pktbaffle::vm::run(&insns, pkt)
+}
+
+#[test]
+fn linux_live_has_libpcap_verdicts() {
+    let mut frames = encap_frames().to_vec();
+    let mut syn = frames[5].clone();
+    syn[14 + 4 + 20 + 13] = 0x02;
+    frames.push(syn);
+
+    for (filter, row) in LINUX_LIVE_VERDICTS {
+        assert_eq!(row.len(), frames.len());
+        for (i, (frame, want)) in frames.iter().zip(row.bytes()).enumerate() {
+            let (received, tag) = match frame[12..14] {
+                [0x81, 0x00] | [0x88, 0xa8] => (
+                    [&frame[..12], &frame[16..]].concat(),
+                    Some(u16::from_be_bytes([frame[14], frame[15]])),
+                ),
+                _ => (frame.clone(), None),
+            };
+            let got = run_linux_live(filter, frame, 4, None) as u8
+                + 2 * run_linux_live(filter, &received, 2, tag) as u8;
+            assert_eq!(got, want - b'0', "{filter:?} on frame {i}");
+        }
+    }
+}
+
+/// libpcap 1.10.3 looks for the packet type 20 bytes too far after `pppoes`,
+/// at the queue number. pktbaffle does not.
+#[test]
+fn linux_live_direction_after_pppoes() {
+    let frames = encap_frames();
+    for (filter, frame, pkttype, want) in [
+        ("pppoes and outbound", 19, 4, true),
+        ("pppoes and outbound", 19, 0, false),
+        ("pppoes and inbound", 19, 4, false),
+        ("pppoes and inbound", 19, 0, true),
+        ("vlan and pppoes and outbound", 21, 4, true),
+    ] {
+        let got = run_linux_live(filter, &frames[frame], pkttype, None);
+        assert_eq!(got, want, "{filter:?}, type {pkttype}");
+    }
+}
+
+/// Verdicts of libpcap 1.10.3 (`pcap_compile` + `pcap_offline_filter`, on
+/// DLT_LINUX_SLL) for a TCP, then a UDP packet, each of type 0 to 4.
+/// 4 is `PACKET_OUTGOING`.
+#[test]
+fn linux_sll_direction_has_libpcap_verdicts() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+
+    let frames = [6, 17].map(|proto| {
+        [0, 1, 2, 3, 4].map(|pkttype| {
+            let header = [0, pkttype, 0, 1, 0, 6, 0, 0, 0, 0, 0, 1, 0, 0, 0x08, 0x00];
+            [&header[..], &ip_packet(false, None, proto)].concat()
+        })
+    });
+    for (filter, want) in [
+        ("outbound", [0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+        ("inbound", [1, 1, 1, 1, 0, 1, 1, 1, 1, 0]),
+        ("not inbound", [0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+        ("ip and outbound", [0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+        ("inbound or tcp", [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]),
+        ("outbound and udp", [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        ("not (udp and inbound)", [1, 1, 1, 1, 1, 0, 0, 0, 0, 1]),
+        ("ip6 or outbound", [0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+        ("ip6 or inbound", [1, 1, 1, 1, 0, 1, 1, 1, 1, 0]),
+    ] {
+        let classic = compile(filter, LinkType::LinuxSll, Target::Classic).unwrap();
+        let extended = compile(filter, LinkType::LinuxSll, Target::Extended).unwrap();
+        for (n, (pkt, want)) in frames.as_flattened().iter().zip(want).enumerate() {
+            let got = pktbaffle::vm::run(classic.instructions(), pkt);
+            assert_eq!(got, want == 1, "{filter:?} on packet {n}");
+            for endian in [Endian::Little, Endian::Big] {
+                let insns = extended.as_extended().unwrap().instructions();
+                let got = run_ebpf(insns, pkt, endian) == Ok(Verdict::Match);
+                assert_eq!(got, want == 1, "eBPF {endian:?} {filter:?} on packet {n}");
+            }
+        }
+    }
+    // libpcap 1.10.3 reads the type from the wrong place here too.
+    let filter = compile("pppoes or outbound", LinkType::LinuxSll, Target::Classic).unwrap();
+    for (n, pkt) in frames.as_flattened().iter().enumerate() {
+        assert_eq!(pktbaffle::vm::run(filter.instructions(), pkt), n % 5 == 4);
+    }
+}
+
+/// Only a filter that needs the metadata gets a different program, and only the
+/// first `vlan` can have its tag in the metadata.
+#[test]
+fn linux_live_differs_only_where_metadata_is_needed() {
+    use pktbaffle::codegen::{compile, compile_linux_live};
+    let both = |filter: &str, link| {
+        let expr = pktbaffle::parse(filter).unwrap();
+        let live = compile_linux_live(&expr, link).unwrap().to_string();
+        (live, compile(&expr, link).unwrap().to_string())
+    };
+    for (filter, link) in [
+        ("tcp port 80 or arp", LinkType::Ethernet),
+        ("pppoes and ip", LinkType::Ethernet),
+        ("tcp port 80", LinkType::RawIp),
+        ("vlan 100 and ip", LinkType::LinuxSll),
+        ("inbound and tcp", LinkType::LinuxSll),
+    ] {
+        let (live, file) = both(filter, link);
+        assert_eq!(live, file, "{filter}");
+    }
+    let (live, file) = both("vlan 100 and vlan 5 and tcp", LinkType::Ethernet);
+    assert_eq!(live.matches("[vlanp]").count(), 1, "{live}");
+    assert_eq!(live.matches("[vlan_tci]").count(), 1, "{live}");
+    assert!(!file.contains("[vlan"), "{file}");
+
+    for link in [LinkType::Ethernet, LinkType::RawIp] {
+        let expr = pktbaffle::parse("outbound").unwrap();
+        let live = compile_linux_live(&expr, link).unwrap().to_string();
+        assert!(live.starts_with("(000) ldh      [type]\n"), "{live}");
+    }
+}
+
 // ── IpNet::from_prefix above /32 clamps instead of wrapping (#187) ──────────
 // Before the fix a release build returned mask 0x80000000 for /33, so the
 // program tested only the top address bit: 1.1.1.1 -> 200.9.9.9 matched

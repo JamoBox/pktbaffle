@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use crate::bpf::{
     Insn, BPF_ABS, BPF_ALU, BPF_IND, BPF_JA, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_LDX, BPF_MEM,
-    BPF_MISC, BPF_RET, BPF_ST, BPF_STX, BPF_TXA, BPF_X,
+    BPF_MISC, BPF_RET, BPF_ST, BPF_STX, BPF_TXA, BPF_X, SKF_AD_PKTTYPE,
 };
 
 /// How many scratch slots, from `M[0]` up, programs may use: the eBPF backend
@@ -232,6 +232,8 @@ pub(crate) fn never_accepts(insns: &[Insn], targets: &[[usize; 2]]) -> bool {
                 let base = match class {
                     BPF_ALU if insn.code & BPF_X == 0 => Some(a),
                     BPF_LD if mode == BPF_IND => Some(x),
+                    // The packet type is the same each time.
+                    BPF_LD if mode == BPF_ABS && insn.k == SKF_AD_PKTTYPE => Some(0),
                     BPF_LD if mode == BPF_ABS && insn.k >= ANCILLARY => None,
                     BPF_LD | BPF_LDX if mode != BPF_MEM => Some(0),
                     _ => None,

@@ -301,7 +301,25 @@ As in libpcap, "after it" means the rest of the filter text, not only the operan
 
 After `mpls`, only `ip` and `ip6` and what builds on them can be matched: they need the label to be the last of the stack, and are told apart by the IP version. After `pppoes`, they are the PPP protocols 0x0021 and 0x0057, and `ether[...]` starts at the PPP header. Combinations that cannot occur, such as `mpls and arp`, `mpls and vlan` and `pppoes and vlan`, are a `CodegenError`.
 
+**Live capture on Linux.** Before a received frame reaches an `AF_PACKET` socket, Linux moves its outermost VLAN tag from the packet data to metadata. A program from `compile` looks for the tag in the data, where capture files have it, so on such a socket `vlan` misses the frame and `not vlan` accepts it. For a filter to attach with `SO_ATTACH_FILTER`, use `codegen::compile_linux_live` (Linux 3.8 or later):
+
+```rust
+use pktbaffle::{codegen::compile_linux_live, parse, LinkType};
+
+let prog = compile_linux_live(&parse("vlan 100 and udp port 53")?, LinkType::Ethernet)?;
+```
+
+As libpcap does for a live handle, the first `vlan` of the filter then looks in both places. Use the result nowhere else: capture files, the software VM, macOS, Windows and XDP have no such metadata. [pkttap](#pkttap) picks the right one for filter strings.
+
+If the tag was in the metadata, the headers after it have not moved, so raw offsets differ between the two: in `vlan and ether[12:2] = 0x800`, libpcap and pktbaffle read the EtherType of a received frame, but the TPID of one that still has its tag.
+
 libpcap has no `vlan` or `mpls` for `LinkType::LinuxSll`; pktbaffle accepts them and expects the tag or label in the packet data.
+
+### Packet direction
+
+`outbound` matches packets sent by this host, and `inbound` all others, as in `inbound and tcp`.
+
+The header of `LinkType::LinuxSll` says which it is, so there these work with every target. For the other link types only a Linux `AF_PACKET` socket knows the direction, in the same metadata as [VLAN tags](#vlan-and-mpls): use `codegen::compile_linux_live`. `compile` returns a `CodegenError`, because files, macOS, Windows and XDP do not have it.
 
 ### Broadcast and multicast
 
@@ -471,7 +489,7 @@ ip6 and tcp and (dst port 80 or dst port 443)
 
 Produces a `bpf::Program` — the original Berkeley Packet Filter format. This is the format required by:
 
-- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`)
+- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`; a filter with `vlan`, `inbound` or `outbound` needs [`compile_linux_live`](#vlan-and-mpls))
 - macOS `/dev/bpf*` via `BIOCSETF`
 - Windows Npcap via `pcap_setfilter`
 - All `pcap_compile`-compatible APIs
@@ -669,8 +687,8 @@ match pktbaffle::compile("tcp port ???", LinkType::Ethernet, Target::Classic) {
         eprintln!("parse error: {message}");
     }
     Err(Error::CodegenError { message }) => {
-        // Triggered by constructs valid to parse but not representable
-        // in BPF, such as "inbound" or "outbound".
+        // Triggered by constructs valid to parse but with no program for
+        // this link type and target, such as "mpls" on LinkType::RawIp.
         eprintln!("cannot compile: {message}");
     }
 }
@@ -714,7 +732,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
 - **Byte-access arithmetic** — constants can be applied to one packet field, on the left of the comparison. Unlike libpcap, arithmetic between two fields (`ip[0] + ip[1] == 3`), on a field on the right, on a constant that comes first (`1 == ip[0]`), and an offset read from the packet (`ip[ip[0]]`) are a `ParseError`; `%` on a field is a `CodegenError`.
-- **`inbound` / `outbound`** — these direction primitives cannot be expressed in BPF and produce a `CodegenError`.
+- **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
 - **`ether multicast`** — parsed but generates a stub that always accepts; use `ip multicast` or `ip6 multicast` instead.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).

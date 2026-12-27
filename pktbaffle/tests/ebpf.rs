@@ -248,16 +248,6 @@ fn complex_expression_compiles() {
 // ── Error cases ────────────────────────────────────────────────────────────────
 
 #[test]
-fn inbound_is_error() {
-    assert!(ebpf_compile_err("inbound", LinkType::Ethernet));
-}
-
-#[test]
-fn outbound_is_error() {
-    assert!(ebpf_compile_err("outbound", LinkType::Ethernet));
-}
-
-#[test]
 fn rawip_ether_host_is_error() {
     assert!(ebpf_compile_err(
         "ether host aa:bb:cc:dd:ee:ff",

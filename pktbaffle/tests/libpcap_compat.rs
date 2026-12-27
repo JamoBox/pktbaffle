@@ -33,7 +33,7 @@
 //! | Feature | Behaviour | Notes |
 //! |---------|-----------|-------|
 //! | `gateway host` | `Err(CodegenError)` | Requires ARP/routing table at compile time |
-//! | `inbound` / `outbound` | `Err(CodegenError)` | Requires kernel/interface context |
+//! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
 //! | `ip[0] = ip[1] + 1`, `ip[0] + ip[1] = 3`, `1 = ip[0]`, `ip[ip[0]] = 0` | `Err(ParseError)` | Arithmetic is limited to constants applied to one field on the left (#169, #152) |
 //! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
@@ -856,20 +856,62 @@ fn gateway_returns_error() {
     );
 }
 
+// ── inbound / outbound (#178) ─────────────────────────────────────────────────
+
+/// Like libpcap 1.10.3: in the packet data for DLT_LINUX_SLL, and otherwise in
+/// the metadata of a live Linux socket, so an error for a capture file.
 #[test]
-fn inbound_returns_error() {
-    assert!(
-        try_eth("inbound").is_err(),
-        "`inbound` must return an error (requires kernel direction context)"
-    );
+fn inbound_and_outbound_compile_where_the_direction_is_known() {
+    use pktbaffle::codegen::compile_linux_live;
+    for filter in ["inbound", "outbound", "not inbound", "ip and outbound"] {
+        assert!(try_eth(filter).is_err(), "{filter}");
+        for target in [Target::Classic, Target::Extended] {
+            compile(filter, LinkType::LinuxSll, target).unwrap();
+        }
+        let expr = pktbaffle::parse(filter).unwrap();
+        for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+            compile_linux_live(&expr, link).unwrap();
+        }
+    }
 }
 
+/// A live filter is rejected only if it cannot match with the first tag in the
+/// metadata, nor with it in the data.
 #[test]
-fn outbound_returns_error() {
-    assert!(
-        try_eth("outbound").is_err(),
-        "`outbound` must return an error (requires kernel direction context)"
-    );
+fn live_filters_that_never_match_are_rejected() {
+    let live = |filter| {
+        let expr = pktbaffle::parse(filter).unwrap();
+        pktbaffle::codegen::compile_linux_live(&expr, LinkType::Ethernet)
+    };
+    // libpcap 1.10.3 compiles these for a live handle.
+    for filter in [
+        "vlan and not vlan",
+        "vlan 1 and vlan 2",
+        "vlan 1 and not vlan 1",
+        "ip and vlan and ip",
+        "ether proto 0x8100 and vlan",
+        "ether proto 0x0800 and vlan",
+        "not ether proto 0x8100 and vlan",
+        "inbound or outbound",
+        "vlan and (inbound and outbound or tcp)",
+    ] {
+        live(filter).unwrap_or_else(|e| panic!("{filter}: {e}"));
+    }
+    // It rejects these ("expression rejects all packets"), but not the last two.
+    for filter in [
+        "inbound and outbound",
+        "not (inbound or outbound)",
+        "inbound and vlan and outbound",
+        "vlan and ip and ip6",
+        "ip and vlan and ip6",
+        "ether proto 0x0800 and vlan and vlan",
+    ] {
+        let e = live(filter).unwrap_err().to_string();
+        assert!(
+            e.contains("expression rejects all packets"),
+            "{filter}: {e}"
+        );
+    }
 }
 
 // ── Classic programs over BPF_MAXINSNS (4096) are an error (#203) ────────────

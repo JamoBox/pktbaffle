@@ -48,7 +48,7 @@
 //!
 //! # Encapsulation
 //!
-//! `vlan`, `mpls` and `pppoes` move the headers ([`Encap`]) for everything
+//! `vlan`, `mpls` and `pppoes` move the headers (`Encap`) for everything
 //! written after them, across `and`, `or`, `not` and parentheses alike, as in
 //! libpcap. Facts and guards hold for one state and are never used in another.
 
@@ -111,6 +111,15 @@ struct Encap {
 }
 
 impl Encap {
+    fn new(link: LinkType) -> Encap {
+        Encap {
+            link: 0,
+            proto: link.ether_proto_offset(),
+            net: link.net_offset(),
+            mpls: false,
+        }
+    }
+
     fn in_ppp(&self) -> bool {
         self.link > 0
     }
@@ -642,10 +651,17 @@ struct Codegen {
     a_writes: u64,
     /// Where the headers are for the primitives still to be emitted.
     encap: Encap,
+    /// The program can read Linux's packet metadata. See [`compile_linux_live`].
+    live: bool,
+    /// Where the first `vlan` goes if the tag is not in the metadata. `Some`
+    /// once it has looked there: any other tag is in the packet.
+    tag_in_data: Option<Patch>,
+    /// The first instruction of the first `vlan` that reads packet data.
+    first_vlan: Option<usize>,
 }
 
 impl Codegen {
-    fn new(link: LinkType) -> Self {
+    fn new(link: LinkType, live: bool) -> Self {
         Self {
             insns: Vec::new(),
             targets: Vec::new(),
@@ -653,12 +669,10 @@ impl Codegen {
             facts: Facts::none_at(link.net_offset()),
             x_writes: 0,
             a_writes: 0,
-            encap: Encap {
-                link: 0,
-                proto: link.ether_proto_offset(),
-                net: link.net_offset(),
-                mpls: false,
-            },
+            encap: Encap::new(link),
+            live,
+            tag_in_data: None,
+            first_vlan: None,
         }
     }
 
@@ -983,9 +997,8 @@ impl Codegen {
             Primitive::IpProtoChain(n) => self.emit_proto(Proto::Num(*n)),
             Primitive::Ip6ProtoChain(n) => self.emit_proto(Proto::Ip6Proto(*n)),
             Primitive::Len { op, value } => self.emit_len(*op, *value),
-            Primitive::Inbound | Primitive::Outbound => {
-                unsupported("inbound/outbound direction cannot be expressed in BPF")
-            }
+            Primitive::Inbound => self.emit_direction(false),
+            Primitive::Outbound => self.emit_direction(true),
             Primitive::ByteAccess(ba) => self.emit_byte_access(ba),
         }
     }
@@ -1460,6 +1473,30 @@ impl Codegen {
         Ok(p)
     }
 
+    // ── inbound / outbound ────────────────────────────────────────────────────
+
+    /// Compare the packet type with `PACKET_OUTGOING`. It is not part of the
+    /// headers that `vlan`, `mpls` and `pppoes` move past (libpcap 1.10.3 moves
+    /// it after `pppoes`, and reads something else there).
+    fn emit_direction(&mut self, outbound: bool) -> Result<Patches> {
+        self.push(Insn::ldh_abs(match self.link {
+            LinkType::LinuxSll => 0,
+            _ if self.live => SKF_AD_PKTTYPE,
+            _ => {
+                return unsupported(
+                    "inbound and outbound need Linux socket metadata: \
+                     use codegen::compile_linux_live on a live AF_PACKET socket",
+                )
+            }
+        }));
+        let outgoing = self.push(Insn::jeq_k(4, 0, 0));
+        Ok(if outbound {
+            Patch::Jf(outgoing).into()
+        } else {
+            Patch::Jt(outgoing).into()
+        })
+    }
+
     // ── VLAN ──────────────────────────────────────────────────────────────────
 
     fn emit_vlan(&mut self, id: Option<u16>) -> Result<Patches> {
@@ -1473,6 +1510,19 @@ impl Codegen {
         if self.encap.in_ppp() {
             return unsupported("no VLAN support for PPP");
         }
+        if self.live && self.link == LinkType::Ethernet && self.tag_in_data.is_none() {
+            self.push(Insn::ldb_abs(SKF_AD_VLAN_TAG_PRESENT));
+            self.tag_in_data = Some(self.eq(1));
+            let mut p = Patches::default();
+            if let Some(vid) = id {
+                self.push(Insn::ldb_abs(SKF_AD_VLAN_TAG));
+                self.push(Insn::and_k(0x0fff));
+                p.failure.push(self.eq(vid as u32));
+            }
+            // The tag is not in the data, so nothing there moves.
+            return Ok(p);
+        }
+        self.first_vlan.get_or_insert(self.insns.len());
         // 802.1Q, 802.1ad, or the older QinQ tag.
         self.push(Insn::ldh_abs(off));
         let tagged = [0x8100, 0x88a8].map(|et| Patch::Jt(self.push(Insn::jeq_k(et, 0, 0))));
@@ -1661,14 +1711,56 @@ impl Codegen {
 ///
 /// Returns [`Error::CodegenError`] for filter
 /// constructs that are valid syntax but cannot be represented in classic BPF
-/// for the requested link type (e.g. `inbound`/`outbound` direction primitives),
+/// for the requested link type (e.g. `mpls` on [`LinkType::RawIp`]),
+/// for `inbound` and `outbound` unless the link type is [`LinkType::LinuxSll`]
+/// (see [`compile_linux_live`]),
 /// and when the finished program is longer than
 /// [`BPF_MAXINSNS`] (4096) instructions, the most the
 /// kernel accepts for `SO_ATTACH_FILTER`. It can refuse a shorter program too;
 /// see [`BPF_MAXINSNS`].
 pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
-    let insns = generate(expr, link)?;
+    generate(expr, link, false).and_then(program)
+}
 
+/// [`compile`] for a live Linux `AF_PACKET` socket (`SO_ATTACH_FILTER`).
+///
+/// Linux takes the outermost VLAN tag out of a received frame and keeps it in
+/// the packet's metadata, so a program from [`compile`] never sees it: `vlan`
+/// misses the frame and `not vlan` accepts it. Here the first `vlan` of the
+/// filter looks in the metadata and then, for a frame that still has its tag
+/// (such as one being sent), in the data. As in libpcap, what follows it is
+/// shifted by 4 bytes only if that `vlan` was tested and the tag was not in the
+/// metadata. This is for [`LinkType::Ethernet`] only.
+///
+/// `inbound` and `outbound` also need the metadata, except on
+/// [`LinkType::LinuxSll`], whose header has the direction. [`compile`] rejects
+/// them for the other link types. A filter with none of these primitives gives
+/// the same program as [`compile`].
+///
+/// Use the result only on such a socket, with Linux 3.8 or later. Elsewhere
+/// (capture files, [`crate::vm`], macOS, Windows, eBPF) there is no such
+/// metadata, and reading it rejects the packet. From a `vlan` on, the program
+/// holds the filter twice, which counts towards [`BPF_MAXINSNS`].
+///
+/// # Example
+///
+/// ```rust
+/// use pktbaffle::{codegen::compile_linux_live, parse, LinkType};
+///
+/// let filter = parse("vlan 100 and udp port 53")?;
+/// let prog = compile_linux_live(&filter, LinkType::Ethernet)?;
+/// assert!(prog.to_string().contains("[vlanp]")); // as `tcpdump -d` shows it
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`compile`], but `inbound` and `outbound` always compile.
+pub fn compile_linux_live(expr: &Expr, link: LinkType) -> Result<Program> {
+    generate(expr, link, true).and_then(program)
+}
+
+fn program(insns: Vec<Insn>) -> Result<Program> {
     // The kernel rejects longer programs at SO_ATTACH_FILTER (EINVAL); fail
     // here with a reason. libpcap only fails later, at pcap_setfilter.
     if insns.len() > BPF_MAXINSNS {
@@ -1683,10 +1775,25 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
     Ok(Program::new(insns))
 }
 
-/// [`compile`] without the length limit.
-pub(crate) fn generate(expr: &Expr, link: LinkType) -> Result<Vec<Insn>> {
-    let mut cg = Codegen::new(link);
-    let patches = cg.emit_expr(&merge_negations(expr))?;
+/// [`compile`] or, if `live`, [`compile_linux_live`], without the length limit.
+pub(crate) fn generate(expr: &Expr, link: LinkType, live: bool) -> Result<Vec<Insn>> {
+    let expr = merge_negations(expr);
+    let mut cg = Codegen::new(link, live);
+    let mut patches = cg.emit_expr(&expr)?;
+
+    if let Some(tag_in_data) = cg.tag_in_data {
+        // So far nothing is shifted. A packet whose tag is in the data goes on
+        // in a second copy of the filter, which it enters at the first `vlan`;
+        // the optimizer drops what comes before that. No fact proven there is
+        // used later, because they do not outlive the shift.
+        patches.success.push(Patch::Ja(cg.push(Insn::ja(0))));
+        cg.enter(Encap::new(link));
+        cg.first_vlan = None;
+        let shifted = cg.emit_expr(&expr)?;
+        cg.resolve(tag_in_data, cg.first_vlan.expect("same filter"));
+        patches.success.extend(shifted.success);
+        patches.failure.extend(shifted.failure);
+    }
 
     // Emit terminal instructions.
     let accept_idx = cg.insns.len();
