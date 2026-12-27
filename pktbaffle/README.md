@@ -242,7 +242,7 @@ ether proto 0x86dd               # EtherType = IPv6
 ### VLAN and MPLS
 
 ```
-vlan                      # any VLAN-tagged frame (EtherType 0x8100)
+vlan                      # any VLAN-tagged frame (EtherType 0x8100, 0x88a8 or 0x9100)
 vlan 100                  # VLAN ID 100 specifically
 mpls                      # any MPLS-labeled packet (EtherType 0x8847)
 mpls 1000                 # MPLS label 1000 specifically
@@ -250,12 +250,29 @@ pppoed                    # PPPoE Discovery (EtherType 0x8863)
 pppoes                    # PPPoE Session (EtherType 0x8864)
 ```
 
-To match traffic inside a VLAN, combine the VLAN primitive with another expression — the field offsets automatically shift past the VLAN header:
+To match traffic inside a VLAN, an MPLS label stack or a PPPoE session, combine the primitive with another expression. Everything after it is decoded past its header:
 
 ```
 vlan 100 and tcp port 443
-vlan and udp port 53
+vlan 100 and vlan 200     # VLAN 200 inside VLAN 100 (QinQ)
+mpls 100 and mpls 200     # label 100, then label 200 below it
+mpls and host 10.0.0.1
+pppoes 0x27 and tcp port 80
+vlan and pppoes and ip
 ```
+
+As in libpcap, "after it" means the rest of the filter text, not only the operands of the same `and`. Put tests for the outer headers first, and beware of these:
+
+| Filter | Matches |
+|--------|---------|
+| `tcp or (vlan and tcp)` | TCP with or without a tag |
+| `(vlan and tcp) or tcp` | only TCP behind a tag: the second `tcp` is looked for there too |
+| `vlan 100 or vlan 200` | VLAN 100, or VLAN 200 inside another VLAN; for either one write `vlan and (ether[14:2] & 0xfff = 100 or ether[14:2] & 0xfff = 200)` |
+| `not vlan and ip` | nothing useful: `ip` is looked for behind a tag. Write `ip and not vlan` |
+
+After `mpls`, only `ip` and `ip6` and what builds on them can be matched: they need the label to be the last of the stack, and are told apart by the IP version. After `pppoes`, they are the PPP protocols 0x0021 and 0x0057, and `ether[...]` starts at the PPP header. Combinations that cannot occur, such as `mpls and arp`, `mpls and vlan` and `pppoes and vlan`, are a `CodegenError`.
+
+libpcap has no `vlan` or `mpls` for `LinkType::LinuxSll`; pktbaffle accepts them and expects the tag or label in the packet data.
 
 ### Broadcast and multicast
 

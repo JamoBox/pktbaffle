@@ -148,9 +148,18 @@ pub enum Primitive {
     IpMulticast,
     /// Match IPv6 multicast (first byte of destination IPv6 address == 0xff).
     Ip6Multicast,
-    /// Match VLAN-tagged packets (ethertype 0x8100), optionally with a specific VLAN ID.
+    /// Match VLAN-tagged packets (ethertype 0x8100, 0x88a8 or 0x9100),
+    /// optionally with a specific VLAN ID.
+    ///
+    /// As in libpcap, everything after this primitive in the filter is decoded
+    /// behind the tag, whether joined by `and`, `or` or `not`. [`Mpls`] and
+    /// [`PppoeSession`] do the same for their headers.
+    ///
+    /// [`Mpls`]: Primitive::Mpls
+    /// [`PppoeSession`]: Primitive::PppoeSession
     Vlan { id: Option<u16> },
-    /// Match MPLS-labeled packets (ethertype 0x8847), optionally with a specific label.
+    /// Match MPLS-labeled packets (ethertype 0x8847), optionally with a
+    /// specific label. A second one matches the next label of the stack.
     Mpls { label: Option<u32> },
     /// PPPoE Discovery (ethertype 0x8863).
     PppoeDiscovery,
