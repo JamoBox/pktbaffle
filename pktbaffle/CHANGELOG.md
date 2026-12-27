@@ -117,14 +117,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   program, and a jump offset is an `i16`, so a `host ... or host ...` list of
   about 2000 terms failed with "filter expression is too complex: eBPF jump
   offset overflow" (as did 2000 `tcp port N` or 1000 IPv6 `host` terms, and
-  the same lists inside `and` / `not`). Roughly every 16K instructions the
-  generator now emits a short island of `ja` relays and re-points all pending
-  edges at it, so 3000 `host` terms (57K instructions) or more compile and
-  match like a 50-term list. Programs under 16K instructions are unchanged
-  instruction for instruction; past that, the fall-through path executes one
-  extra `ja` per island. Only a single primitive that is itself over 32767
-  instructions can still return `CodegenError`. (The classic-BPF 255-offset
-  limit is separate, #151.)
+  the same lists inside `and` / `not`). The
+  generator now adds `ja` relays where a jump does not fit, so 3000 `host`
+  terms (57K instructions) or more compile and match like a 50-term list.
+  (The classic-BPF 255-offset limit is separate, #151.)
 - **Integer literals follow C syntax, as in libpcap** (#157). A leading `0`
   now makes a literal octal: `tcp port 010` is port 8, `ip[010]` is `ip[8]`,
   `ip proto 017` is protocol 15, `vlan 010` is VLAN 8, `ether proto 0100` is
@@ -224,6 +220,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now. Write the network address (`net 192.168.1.0/24`) or `net 0.0.0.0/0` /
   `net ::/0` for match-all. Nets whose address fits the mask (`net 10.1/24`,
   `net 10.0.0.0 mask 255.0.255.0`, `net fe80::/10`) are unchanged.
+- **eBPF relays are added only where a jump needs one** (follow-up to #200).
+  Programs whose jumps all fit (including 16K-32K instruction ones, which
+  used to carry relays) have none, and a single primitive of over 32767
+  instructions now compiles instead of returning `CodegenError`.
 - **Long classic BPF filters no longer fail with "too complex"** (#151). A
   conditional jump in classic BPF reaches 255 instructions, and any jump past
   that, measured before optimisation, was an error: 52 OR-ed hosts, 8 IPv6
