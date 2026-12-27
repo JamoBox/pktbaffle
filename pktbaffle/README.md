@@ -148,13 +148,13 @@ Match by IP protocol or ethertype:
 
 ```
 tcp                       # TCP (IPv4 or IPv6)
-udp                       # UDP
+udp                       # UDP (IPv4 or IPv6)
 icmp                      # ICMPv4
 icmp6                     # ICMPv6
 arp                       # ARP
 rarp                      # RARP
 igmp                      # IGMP
-sctp                      # SCTP
+sctp                      # SCTP (IPv4 or IPv6)
 ah                        # Authentication Header (IPsec, proto 51)
 esp                       # Encapsulating Security Payload (IPsec, proto 50)
 pim                       # Protocol Independent Multicast (proto 103)
@@ -163,8 +163,12 @@ vrrp                      # Virtual Router Redundancy Protocol (proto 112)
 ip                        # Any IPv4 packet
 ip6                       # Any IPv6 packet
 
-proto 47                  # Raw IP protocol number (47 = GRE)
+proto 47                  # IP protocol number (47 = GRE), IPv4 or IPv6
+ip proto 47               # The same, IPv4 only
+ip6 proto 47              # The same, IPv6 only
 ```
+
+`tcp`, `udp`, `sctp`, `ah`, `esp`, `pim` and `proto N` match IPv4 and IPv6, as in libpcap; `icmp`, `igmp` and `vrrp` are IPv4-only. On IPv6 the protocol is the header's next-header field or, if that is a fragment header, the next header inside it.
 
 ### Direction qualifiers
 
@@ -287,7 +291,7 @@ Access arbitrary bytes within the packet with the `proto[offset:size]` syntax.
 - `op` is one of `==`, `!=`, `<`, `<=`, `>`, `>=`, `&` (`& value != 0`).
 
 ```
-ip[9] == 6                # IP protocol field == TCP (equivalent to "tcp")
+ip[9] == 6                # IP protocol field == TCP (equivalent to "ip proto 6")
 ip[8] < 5                 # IP TTL < 5 (nearly-expired)
 ip[6:2] & 0x1fff != 0    # IP fragment offset non-zero (fragmented)
 tcp[13] == 0x02           # TCP flags byte == SYN only
@@ -296,6 +300,8 @@ tcp[0:2] == 80            # TCP source port == 80 (16-bit halfword)
 udp[4:2] > 20             # UDP payload length > 20 bytes
 icmp[0] == 8              # ICMP type == Echo Request (ping)
 ```
+
+As in libpcap, the header has to be there: `ip[...]` matches only IPv4 packets and `ip6[...]` only IPv6; `tcp[...]`, `udp[...]` and `icmp[...]` match only IPv4 packets of that protocol that are not later fragments.
 
 Use named constants for clarity (see [Named constants](#named-constants)):
 
@@ -621,7 +627,7 @@ The link type tells the compiler which layer-2 framing to expect. It determines 
 | `LinkType`   | Framing | Layer-3 offset | When to use |
 |--------------|---------|---------------|-------------|
 | `Ethernet`   | Ethernet II (14-byte header) | 14 | `AF_PACKET` sockets, Ethernet NICs, most pcap files |
-| `RawIp`      | No link-layer header | 0 | TUN interfaces, raw IP sockets, `DLT_RAW` captures |
+| `RawIp`      | No link-layer header | 0 | TUN interfaces, raw IP sockets, `DLT_RAW` captures (IPv4 and IPv6, told apart by the version nibble) |
 | `LinuxSll`   | Linux cooked (16-byte SLL header) | 16 | `any` pseudo-interface (`tcpdump -i any`) |
 
 ```rust
@@ -645,8 +651,8 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **`inbound` / `outbound`** — these direction primitives cannot be expressed in BPF and produce a `CodegenError`.
 - **`ether multicast`** — parsed but generates a stub that always accepts; use `ip multicast` or `ip6 multicast` instead.
-- **IPv6 fields** — complex IPv6 extension-header traversal is not supported; basic `ip6 and tcp port N` works correctly.
-- **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Inside a byte-access offset (`ip[...]`) the limit is 31 nested parentheses or 127 chained unary `-`, where libpcap accepts thousands. `and` / `or` / `not` chains have no length limit (long ones may still exceed the classic BPF jump range or the 4096-instruction limit and return a `CodegenError`).
+- **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
+- **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Inside a byte-access offset (`ip[...]`) the limit is 31 nested parentheses or 127 chained unary `-`, where libpcap accepts thousands. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 
 ---
 

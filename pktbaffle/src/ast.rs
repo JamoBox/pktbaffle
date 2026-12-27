@@ -101,7 +101,8 @@ pub enum Proto {
     Icmp6,
     Igmp,
     Sctp,
-    /// Raw IPv4 IP-protocol number (0–255).
+    /// IPv4 protocol number (0–255): `ip proto N`. See also
+    /// [`Primitive::AnyIpProto`].
     Num(u8),
     /// IPv6 next-header protocol number.
     Ip6Proto(u8),
@@ -132,6 +133,9 @@ pub enum Primitive {
     Net6 { net: Ipv6Net, dir: Dir },
     /// Match on L4 / L3 protocol.
     Proto(Proto),
+    /// Match on an IP protocol number over IPv4 or IPv6: `proto N`, `esp`,
+    /// `ah`, `pim`.
+    AnyIpProto(u8),
     /// Match on Ethernet MAC address.
     EtherHost { addr: MacAddr, dir: Dir },
     /// Match on Ethernet type field (e.g. 0x0800 for IP).
@@ -239,6 +243,10 @@ pub enum CmpRhs {
 /// The full semantics are: load the value at `(layer, offset, size)`, apply
 /// each `(ArithOp, operand)` in `alu_ops` in sequence to the accumulator,
 /// then compare the result with `op` and `rhs` (a constant or a second load).
+///
+/// This is only the load and the comparison. That the header is there at all
+/// is checked by the primitives the parser puts before it: `tcp[13] = 2` is
+/// `ip proto 6 and ip[6:2] & 0x1fff = 0 and <this>`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ByteAccess {

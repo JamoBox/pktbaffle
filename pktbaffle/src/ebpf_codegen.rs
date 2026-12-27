@@ -25,14 +25,9 @@
 //!
 //! # Long programs
 //!
-//! A jump offset is an `i16`, so a forward jump spans at most 32767
-//! instructions, but every pending success/failure edge targets code that does
-//! not exist yet (the epilogues, or the next operand). Roughly every 16K
-//! instructions, between two primitives, the generator therefore emits a
-//! *relay island* (`ja over; ja ?; ja ?; ...; over:`) and re-points every
-//! pending edge at one of its relays (`Codegen::emit_island`), so a program
-//! can be as long as the kernel allows. Only a single primitive spanning more
-//! than 32767 instructions can still fail, with a `CodegenError`.
+//! The generator records each jump's absolute target; `ebpf::link_jumps` then
+//! fills in the offsets, adding `ja` relays where one does not fit in an `i16`,
+//! so a program can be as long as the kernel allows.
 //!
 //! # Bounds checking
 //!
@@ -46,7 +41,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::ast::*;
-use crate::codegen::{concat, LinkType};
+use crate::codegen::{concat, proto_match, LinkType};
 use crate::ebpf::{self, Insn, Program, R2, R3, R4, R5, R6, XDP_DROP, XDP_PASS};
 use crate::error::{Error, Result};
 
@@ -80,18 +75,13 @@ enum Work<'e> {
     NotDone,
 }
 
-/// Instructions between relay islands (see `Codegen::emit_island`). Half of
-/// `i16::MAX`, so a pending jump is still in range when an island is reached
-/// and re-pointed, however large the primitive that crossed the threshold.
-const ISLAND_SPACING: usize = 16 * 1024;
-
 // ── Compiler state ────────────────────────────────────────────────────────────
 
 struct Codegen {
     insns: Vec<Insn>,
     link: LinkType,
-    /// Index just past the most recent relay island (0 before the first).
-    last_island: usize,
+    /// (jump index, target index) of every jump, for `ebpf::link_jumps`.
+    jumps: Vec<(usize, usize)>,
 }
 
 impl Codegen {
@@ -99,7 +89,7 @@ impl Codegen {
         Self {
             insns: Vec::new(),
             link,
-            last_island: 0,
+            jumps: Vec::new(),
         }
     }
 
@@ -109,17 +99,10 @@ impl Codegen {
         idx
     }
 
-    /// Resolve `patch` to jump forward to `target_idx`.
+    /// Point `patch` forward at `target_idx`.
     fn resolve(&mut self, patch: Patch, target_idx: usize) -> Result<()> {
-        let from = patch.0;
-        debug_assert!(target_idx > from, "eBPF jump target must be forward");
-        let diff = target_idx - from - 1;
-        if diff > i16::MAX as usize {
-            return Err(Error::CodegenError {
-                message: "filter expression is too complex: eBPF jump offset overflow".into(),
-            });
-        }
-        self.insns[from].off = diff as i16;
+        debug_assert!(target_idx > patch.0, "eBPF jump target must be forward");
+        self.jumps.push((patch.0, target_idx));
         Ok(())
     }
 
@@ -127,37 +110,6 @@ impl Codegen {
         for p in patches {
             self.resolve(p, target_idx)?;
         }
-        Ok(())
-    }
-
-    /// Keep pending forward jumps within the 16-bit offset range (#200).
-    ///
-    /// Jumps are patched only once their target exists, so in a long program
-    /// the early ones would be more than `i16::MAX` instructions from it.
-    /// Between two primitives, once `ISLAND_SPACING` instructions have been
-    /// emitted since the last island, this emits `ja <over>` followed by one
-    /// `ja` relay per non-empty pending list, and re-points every patch in the
-    /// list at its relay. The list then holds just the relay (itself still
-    /// unresolved), so a pending jump is never more than about one spacing
-    /// from the next island whatever the program length. The fall-through
-    /// path pays one extra `ja`.
-    ///
-    /// `lists` are every pending patch list: all share one target each, so a
-    /// single relay per list is enough.
-    fn emit_island(&mut self, lists: Vec<&mut Vec<Patch>>) -> Result<()> {
-        if lists.is_empty() {
-            self.last_island = self.insns.len();
-            return Ok(());
-        }
-        let over = self.push(Insn::ja(0));
-        for list in lists {
-            let relay = self.push(Insn::ja(0));
-            let aged = std::mem::replace(list, vec![Patch(relay)]);
-            self.resolve_all(aged, relay)?;
-        }
-        let after = self.insns.len();
-        self.resolve(Patch(over), after)?;
-        self.last_island = after;
         Ok(())
     }
 
@@ -218,17 +170,6 @@ impl Codegen {
 
     // ── Helper: halfword check (ethertype guard style) ────────────────────────
 
-    /// Load a halfword at `offset`, compare to `expected`.
-    /// Returns patches: failure on mismatch, no explicit success.
-    fn check_half(&mut self, offset: u32, expected: u32) -> Patches {
-        let bc = self.emit_load_half(offset);
-        let cmp = Patch(self.push(Insn::jne_imm(R4, expected as i32, 0)));
-        Patches {
-            success: vec![],
-            failure: vec![bc, cmp],
-        }
-    }
-
     fn check_byte(&mut self, offset: u32, expected: u32) -> Patches {
         let bc = self.emit_load_byte(offset);
         let cmp = Patch(self.push(Insn::jne_imm(R4, expected as i32, 0)));
@@ -249,76 +190,77 @@ impl Codegen {
 
     // ── Ethertype guard ───────────────────────────────────────────────────────
 
-    fn emit_ethertype(&mut self, et: u32) -> Result<Patches> {
+    /// Load what tells IPv4 from IPv6 into R4: the ethertype, or the version
+    /// nibble on RawIp. Returns the bounds-check failure patch and the value
+    /// for IPv4 and for IPv6.
+    fn load_ip_version(&mut self) -> (Patch, u32, u32) {
         if let Some(off) = self.link.ether_proto_offset() {
-            Ok(self.check_half(off, et))
-        } else if et == 0x0800 {
-            Ok(Patches::default()) // RawIp: IPv4 is implicit
+            (self.emit_load_half(off), 0x0800, 0x86dd)
         } else {
-            Err(Error::CodegenError {
-                message: format!("ethertype 0x{et:04x} cannot be matched on RawIp captures"),
-            })
+            let bc = self.emit_load_byte(self.link.net_offset());
+            self.push(Insn::and32_imm(R4, 0xf0));
+            (bc, 0x40, 0x60)
         }
+    }
+
+    fn emit_ethertype(&mut self, et: u32) -> Result<Patches> {
+        let (bc, v4, v6) = self.load_ip_version();
+        let expected = match et {
+            0x0800 => v4,
+            0x86dd => v6,
+            _ if self.link == LinkType::RawIp => {
+                return Err(Error::CodegenError {
+                    message: format!("ethertype 0x{et:04x} cannot be matched on RawIp captures"),
+                })
+            }
+            _ => et,
+        };
+        let cmp = Patch(self.push(Insn::jne_imm(R4, expected as i32, 0)));
+        Ok(Patches {
+            success: vec![],
+            failure: vec![bc, cmp],
+        })
     }
 
     fn ip4_guard(&mut self) -> Result<Patches> {
         self.emit_ethertype(0x0800)
     }
 
-    fn emit_ip4_l4(&mut self, proto_num: u8) -> Result<Patches> {
-        let mut p = self.ip4_guard()?;
-        let q = self.check_byte(self.link.net_offset() + 9, proto_num as u32);
-        p.failure.extend(q.failure);
-        Ok(p)
-    }
-
-    fn emit_ip6_l4(&mut self, next_hdr: u8) -> Result<Patches> {
-        let mut p = self.emit_ethertype(0x86dd)?;
-        let q = self.check_byte(self.link.net_offset() + 6, next_hdr as u32);
-        p.failure.extend(q.failure);
-        Ok(p)
-    }
-
-    /// Dual-stack L4 protocol check: accepts packets that are either IPv4 with
-    /// `proto_num` in the protocol byte, or IPv6 with `proto_num` as next-header.
-    ///
-    /// For `RawIp` captures (no ethertype field) this falls back to IPv4-only.
-    fn emit_dual_l4(&mut self, proto_num: u8) -> Result<Patches> {
-        let Some(ether_off) = self.link.ether_proto_offset() else {
-            return self.emit_ip4_l4(proto_num);
-        };
+    /// L4 protocol check: IPv4 with protocol `n`, or IPv6 with next header `n`
+    /// directly or, like libpcap, inside one fragment header (44), whatever the
+    /// fragment offset. `et` restricts it to one IP version.
+    fn emit_l4(&mut self, et: Option<u32>, n: u8) -> Result<Patches> {
         let net_off = self.link.net_offset();
         let mut p = Patches::default();
+        let mut to_v4 = None;
+        if let Some(et) = et {
+            p = self.emit_ethertype(et)?;
+        } else {
+            let (bc, v4, v6) = self.load_ip_version();
+            to_v4 = Some(Patch(self.push(Insn::jeq_imm(R4, v4 as i32, 0))));
+            let not_ip = Patch(self.push(Insn::jne_imm(R4, v6 as i32, 0)));
+            p.failure.extend([bc, not_ip]);
+        }
 
-        // Load ethertype (bounds-check + half into R4).
-        let bc_et = self.emit_load_half(ether_off);
-        p.failure.push(bc_et);
-
-        // jeq 0x0800 → ipv4_path
-        let jmp_to_ipv4 = self.push(Insn::jeq_imm(R4, 0x0800, 0));
-
-        // jne 0x86dd → drop (not IPv4, not IPv6)
-        let not_ipv6 = Patch(self.push(Insn::jne_imm(R4, 0x86dd, 0)));
-        p.failure.push(not_ipv6);
-
-        // IPv6: check next-header at net_off + 6.
-        let q6 = self.check_byte(net_off + 6, proto_num as u32);
-        p.failure.extend(q6.failure);
-
-        // JA past IPv4 block.
-        let ja = self.push(Insn::ja(0));
-
-        // IPv4 path.
-        let ipv4_start = self.insns.len();
-        self.resolve(Patch(jmp_to_ipv4), ipv4_start)?;
-
-        // IPv4: check protocol byte at net_off + 9.
-        let q4 = self.check_byte(net_off + 9, proto_num as u32);
-        p.failure.extend(q4.failure);
-
-        let after = self.insns.len();
-        self.resolve(Patch(ja), after)?;
-
+        // Every path below leaves the protocol number in R4.
+        let mut done = Vec::new();
+        if et != Some(0x0800) {
+            p.failure.push(self.emit_load_byte(net_off + 6));
+            if n != 44 {
+                done.push(Patch(self.push(Insn::jne_imm(R4, 44, 0))));
+                p.failure.push(self.emit_load_byte(net_off + 40));
+            }
+        }
+        if let Some(to_v4) = to_v4 {
+            done.push(Patch(self.push(Insn::ja(0))));
+            self.resolve(to_v4, self.insns.len())?;
+        }
+        if et != Some(0x86dd) {
+            p.failure.push(self.emit_load_byte(net_off + 9));
+        }
+        self.resolve_all(done, self.insns.len())?;
+        p.failure
+            .push(Patch(self.push(Insn::jne_imm(R4, n as i32, 0))));
         Ok(p)
     }
 
@@ -335,24 +277,7 @@ impl Codegen {
         let mut done: Vec<Patches> = Vec::new();
         while let Some(step) = work.pop() {
             match step {
-                Work::Emit(Expr::Primitive(p)) => {
-                    done.push(self.emit_primitive(p)?);
-                    // Between primitives is the only place for an island: an
-                    // operator step records a start index that the very next
-                    // primitive must begin at.
-                    if self.insns.len() - self.last_island >= ISLAND_SPACING {
-                        let pending = done
-                            .iter_mut()
-                            .flat_map(|p| [&mut p.success, &mut p.failure])
-                            .chain(work.iter_mut().filter_map(|w| match w {
-                                Work::AndDone(v) | Work::OrDone(v) => Some(v),
-                                _ => None,
-                            }))
-                            .filter(|v| !v.is_empty())
-                            .collect();
-                        self.emit_island(pending)?;
-                    }
-                }
+                Work::Emit(Expr::Primitive(p)) => done.push(self.emit_primitive(p)?),
                 Work::Emit(Expr::And(left, right)) => {
                     work.push(Work::AndRight(right));
                     work.push(Work::Emit(left));
@@ -422,7 +347,8 @@ impl Codegen {
 
     fn emit_primitive(&mut self, prim: &Primitive) -> Result<Patches> {
         match prim {
-            Primitive::Proto(p) => self.emit_proto(p),
+            Primitive::Proto(p) => self.emit_proto(*p),
+            Primitive::AnyIpProto(n) => self.emit_l4(None, *n),
             Primitive::Host { addr, dir } => self.emit_host(*addr, *dir),
             Primitive::Net { net, dir } => self.emit_net(net, *dir),
             Primitive::Net6 { net, dir } => self.emit_net6(net, *dir),
@@ -440,8 +366,8 @@ impl Codegen {
             Primitive::Mpls { label } => self.emit_mpls(*label),
             Primitive::PppoeDiscovery => self.emit_ethertype(0x8863),
             Primitive::PppoeSession { session_id } => self.emit_pppoe_session(*session_id),
-            Primitive::IpProtoChain(n) => self.emit_ip4_l4(*n),
-            Primitive::Ip6ProtoChain(n) => self.emit_ip6_l4(*n),
+            Primitive::IpProtoChain(n) => self.emit_l4(Some(0x0800), *n),
+            Primitive::Ip6ProtoChain(n) => self.emit_l4(Some(0x86dd), *n),
             Primitive::Len { op, value } => self.emit_len(*op, *value),
             Primitive::ByteAccess(ba) => self.emit_byte_access(ba),
             Primitive::Inbound | Primitive::Outbound => Err(Error::CodegenError {
@@ -452,22 +378,11 @@ impl Codegen {
 
     // ── Protocol ─────────────────────────────────────────────────────────────
 
-    fn emit_proto(&mut self, proto: &Proto) -> Result<Patches> {
-        match proto {
-            Proto::Ip => self.emit_ethertype(0x0800),
-            Proto::Ip6 => self.emit_ethertype(0x86dd),
-            Proto::Arp => self.emit_ethertype(0x0806),
-            Proto::Rarp => self.emit_ethertype(0x8035),
-            // TCP, UDP, and SCTP run over both IPv4 and IPv6 — use dual-stack.
-            Proto::Tcp => self.emit_dual_l4(6),
-            Proto::Udp => self.emit_dual_l4(17),
-            Proto::Sctp => self.emit_dual_l4(132),
-            // ICMP and IGMP are IPv4-only; ICMPv6 and ip6proto are IPv6-only.
-            Proto::Icmp => self.emit_ip4_l4(1),
-            Proto::Igmp => self.emit_ip4_l4(2),
-            Proto::Icmp6 => self.emit_ip6_l4(58),
-            Proto::Num(n) => self.emit_ip4_l4(*n),
-            Proto::Ip6Proto(n) => self.emit_ip6_l4(*n),
+    fn emit_proto(&mut self, proto: Proto) -> Result<Patches> {
+        match proto_match(proto) {
+            (Some(et), None) => self.emit_ethertype(et),
+            (et, Some(n)) => self.emit_l4(et, n),
+            (None, None) => unreachable!("every protocol tests something"),
         }
     }
 
@@ -668,30 +583,22 @@ impl Codegen {
 
     /// Emit protocol prereqs + transport header pointer setup for eBPF.
     ///
-    /// For link types with an ethertype field (Ethernet, LinuxSll) this emits a
-    /// dual-stack IPv4/IPv6 OR path so that both `tcp port 80` and
-    /// `ip6 and tcp port 80` work correctly.  For `RawIp` (no ethertype) the
-    /// IPv4-only path is used unchanged.
+    /// Emits a dual-stack IPv4/IPv6 OR path so that both `tcp port 80` and
+    /// `ip6 and tcp port 80` work correctly.
     ///
     /// On return R6 points to the start of the transport header.
     fn emit_port_prereqs(&mut self, proto: Option<Proto>) -> Result<Patches> {
-        // RawIp carries no ethertype; IPv4 is implicit — keep old path.
-        let Some(ether_off) = self.link.ether_proto_offset() else {
-            return self.emit_port_prereqs_ipv4_only(proto);
-        };
-
         let net_off = self.link.net_offset();
         let mut p = Patches::default();
 
-        // Load ethertype (bounds-check + halfword load into R4).
-        let bc_et = self.emit_load_half(ether_off);
-        p.failure.push(bc_et);
+        let (bc_ver, v4, v6) = self.load_ip_version();
+        p.failure.push(bc_ver);
 
-        // jeq R4, 0x0800 → ipv4_path  (if IPv4, jump forward to IPv4 block)
-        let jmp_to_ipv4 = self.push(Insn::jeq_imm(R4, 0x0800, 0));
+        // IPv4: jump forward to the IPv4 block.
+        let jmp_to_ipv4 = self.push(Insn::jeq_imm(R4, v4 as i32, 0));
 
-        // jne R4, 0x86dd → drop  (neither IPv4 nor IPv6)
-        let not_ipv6 = Patch(self.push(Insn::jne_imm(R4, 0x86dd, 0)));
+        // Neither IPv4 nor IPv6 → drop.
+        let not_ipv6 = Patch(self.push(Insn::jne_imm(R4, v6 as i32, 0)));
         p.failure.push(not_ipv6);
 
         // ── IPv6 path (fall-through) ──────────────────────────────────────────
@@ -736,29 +643,6 @@ impl Codegen {
         // Resolve the IPv6-path JA to the port-comparison start.
         let port_check_start = self.insns.len();
         self.resolve(Patch(ja_skip_v4), port_check_start)?;
-
-        Ok(p)
-    }
-
-    /// IPv4-only prereqs used for `RawIp` captures (no ethertype field).
-    fn emit_port_prereqs_ipv4_only(&mut self, proto: Option<Proto>) -> Result<Patches> {
-        let mut p = self.ip4_guard()?;
-        let net_off = self.link.net_offset();
-        self.emit_l4_proto_check(net_off + 9, proto, &mut p)?;
-
-        // Compute transport header pointer into R6 via IHL.
-        let bc_ihl = self.emit_load_byte(net_off);
-        p.failure.push(bc_ihl);
-        self.push(Insn::and32_imm(R4, 0x0f));
-        self.push(Insn::lsh32_imm(R4, 2));
-        self.push(Insn::mov64_reg(R6, R2));
-        self.push(Insn::add64_imm(R6, net_off as i32));
-        self.push(Insn::add64_reg(R6, R4));
-
-        self.push(Insn::mov64_reg(R5, R6));
-        self.push(Insn::add64_imm(R5, 4));
-        let bc_trans = Patch(self.push(Insn::jgt_reg(R5, R3, 0)));
-        p.failure.push(bc_trans);
 
         Ok(p)
     }
@@ -1195,5 +1079,5 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
     cg.resolve_all(patches.success, accept_idx)?;
     cg.resolve_all(patches.failure, drop_idx)?;
 
-    Ok(Program::new(cg.insns))
+    Ok(Program::new(ebpf::link_jumps(cg.insns, &cg.jumps)?))
 }

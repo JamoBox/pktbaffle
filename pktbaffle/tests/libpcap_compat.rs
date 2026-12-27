@@ -34,7 +34,7 @@
 //! |---------|-----------|-------|
 //! | `gateway host` | `Err(CodegenError)` | Requires ARP/routing table at compile time |
 //! | `inbound` / `outbound` | `Err(CodegenError)` | Requires kernel/interface context |
-//! | IPv6 extension header traversal | Partial | `ip6 protochain` only walks one level |
+//! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
 //! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
@@ -663,6 +663,15 @@ fn rawip_tcp_port() {
     compile("tcp port 443", LinkType::RawIp, Target::Classic).unwrap();
 }
 
+/// The version nibble selects IPv4 or IPv6 on DLT_RAW, as in libpcap 1.10.3.
+#[test]
+fn rawip_ip6() {
+    for f in ["ip6", "ip6 and tcp", "icmp6", "host 2001:db8::1"] {
+        compile(f, LinkType::RawIp, Target::Classic).unwrap();
+        compile(f, LinkType::RawIp, Target::Extended).unwrap();
+    }
+}
+
 #[test]
 fn linuxsll_host() {
     compile("host 10.0.0.1", LinkType::LinuxSll, Target::Classic).unwrap();
@@ -707,9 +716,9 @@ fn outbound_returns_error() {
 // Target::Extended.  pktbaffle now fails earlier, for Classic only: a
 // deliberate divergence from libpcap (hand-derived expectations below).
 
-/// `ip[0]+1+...+1 = value` with `terms` straight-line `+1` terms (no jumps).
+/// `ether[14]+1+...+1 = value` with `terms` straight-line `+1` terms (no jumps).
 fn plus_one_chain(terms: usize, value: u32) -> String {
-    format!("ip[0]{} = {value}", "+1".repeat(terms))
+    format!("ether[14]{} = {value}", "+1".repeat(terms))
 }
 
 #[test]
@@ -747,6 +756,26 @@ fn extended_program_over_4096_insns_still_compiles() {
     assert!(p.len() > 4096, "{} insns", p.len());
 }
 
+// ── Long lists compile, as in libpcap 1.10.3 (#151) ──────────────────────────
+// Jumps over more than 255 instructions used to be "too complex".
+
+#[test]
+fn long_lists_compile() {
+    let hosts = |n: u32| {
+        let host = |i| format!("host 10.0.{}.{}", i >> 8, i & 255);
+        (1..=n).map(host).collect::<Vec<_>>().join(" or ")
+    };
+    eth(&hosts(1000));
+    // libpcap compiles this too; pktbaffle stops at BPF_MAXINSNS (see above).
+    let err = try_eth(&hosts(1100)).unwrap_err().to_string();
+    assert!(err.contains("BPF_MAXINSNS"), "{err}");
+
+    // Arms and jumps the optimizer removes leave nothing behind.
+    let bytes = |f: &str| eth(f).to_le_bytes();
+    assert_eq!(bytes(&vec!["tcp"; 1000].join(" or ")), bytes("tcp"));
+    assert_eq!(bytes(&format!("{}tcp", "!".repeat(5000))), bytes("tcp"));
+}
+
 // ── Optimization budgets ─────────────────────────────────────────────────────
 //
 // Upper bounds on instruction counts for common filter patterns.
@@ -754,8 +783,8 @@ fn extended_program_over_4096_insns_still_compiles() {
 // refactors don't break them, while still catching pathological regressions.
 //
 // Reference counts (Ethernet link type, Classic BPF target, as of 2026-06):
-//   tcp             →  6 insns  (budget: 10)
-//   udp             →  6 insns  (budget: 10)
+//   tcp             → 11 insns  (budget: 12)
+//   udp             → 11 insns  (budget: 12)
 //   host addr       →  8 insns  (budget: 14)
 //   src host addr   →  6 insns  (budget: 10)
 //   net addr/prefix → 10 insns  (budget: 16)
@@ -784,15 +813,15 @@ mod optimization_budgets {
     #[test]
     fn tcp_budget() {
         assert!(
-            insn_count("tcp") <= 10,
-            "`tcp` must compile to ≤ 10 instructions (got {})",
+            insn_count("tcp") <= 12, // libpcap 1.10.3: 12, IPv4 and IPv6 (#130)
+            "`tcp` must compile to ≤ 12 instructions (got {})",
             insn_count("tcp")
         );
     }
 
     #[test]
     fn udp_budget() {
-        assert!(insn_count("udp") <= 10);
+        assert!(insn_count("udp") <= 12); // as `tcp`
     }
 
     #[test]

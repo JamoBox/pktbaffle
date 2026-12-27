@@ -1,8 +1,8 @@
-//! Peephole optimizer for BPF instruction sequences.
+//! Peephole optimizer and jump layout for BPF instruction sequences.
 //!
-//! [`optimize`] runs after code generation **and** jump-patch resolution, so
-//! every jump offset is concrete and instructions can be safely retargeted or
-//! removed. Three passes run in order:
+//! Jump targets are kept as absolute instruction indices while the passes
+//! run, so the 8-bit range of a conditional jump only matters once the final
+//! layout is known. [`optimize`] runs four passes in order:
 //!
 //! 1. **Jump threading** — any jump whose target is an unconditional `ja` is
 //!    retargeted to the `ja`'s final destination, chasing chains. This lifts
@@ -10,29 +10,56 @@
 //! 2. **Redundant-load elimination** — an absolute load is removed when the
 //!    accumulator already holds the same value on every path reaching it.
 //! 3. **Dead-code elimination** — instructions unreachable from the entry
-//!    (typically `ja`s bypassed by pass 1) are removed and all jump offsets
-//!    are recomputed.
+//!    (typically `ja`s bypassed by pass 1) are removed.
+//! 4. **Layout** — jump offsets are computed; a conditional jump whose target
+//!    is more than 255 instructions away goes through a `ja` (32-bit offset).
 
 use crate::bpf::{Insn, BPF_ABS, BPF_JA, BPF_JMP, BPF_LD, BPF_MISC, BPF_RET, BPF_TXA};
 
-/// Run all peephole passes over a fully patched program.
-///
-/// Must only be called once every jump offset is final (after terminal
-/// `ret` instructions are emitted and all patches resolved); the passes
-/// rewrite and renumber jumps based on the offsets they find.
+/// Run all passes over a program whose jump offsets are final.
 pub fn optimize(insns: &mut Vec<Insn>) {
-    thread_jumps(insns);
-    let redundant = redundant_load_marks(insns);
-    let reachable = reachable_marks(insns);
+    let n = insns.len();
+    let targets = insns
+        .iter()
+        .enumerate()
+        .map(|(i, &insn)| targets(i, insn).map(|t| t.min(n)))
+        .collect();
+    *insns = optimize_wide(insns, targets);
+}
+
+/// The indices `insn`, at index `i`, can continue to: `[jt, jf]` for a
+/// conditional jump, the same index twice for anything else.
+pub(crate) fn targets(i: usize, insn: Insn) -> [usize; 2] {
+    if is_ja(insn) {
+        [i + 1 + insn.k as usize; 2]
+    } else if is_cond_jump(insn) {
+        [i + 1 + insn.jt as usize, i + 1 + insn.jf as usize]
+    } else {
+        [i + 1; 2]
+    }
+}
+
+/// [`optimize`] for a program whose jumps go to `targets` (see [`targets()`])
+/// at any distance, whatever offsets the instructions hold. Every target must
+/// be forward.
+pub(crate) fn optimize_wide(insns: &[Insn], mut targets: Vec<[usize; 2]>) -> Vec<Insn> {
+    debug_assert!(
+        (targets.iter().enumerate()).all(|(i, t)| t[0] > i && t[1] > i),
+        "BPF jump target must be forward"
+    );
+    thread_jumps(insns, &mut targets);
+    let redundant = redundant_load_marks(insns, &targets);
+    let reachable = reachable_marks(insns, &targets);
     let keep: Vec<bool> = insns
         .iter()
         .enumerate()
         .map(|(i, &insn)| {
-            // `ja 0` only falls through — a no-op once threading has run.
-            reachable[i] && !redundant[i] && !(is_ja(insn) && insn.k == 0)
+            // A `ja` to the next instruction only falls through — a no-op
+            // once threading has run.
+            reachable[i] && !redundant[i] && !(is_ja(insn) && targets[i][0] == i + 1)
         })
         .collect();
-    remove_unkept(insns, &keep);
+    lay_out(insns, &targets, &keep)
 }
 
 fn is_ja(insn: Insn) -> bool {
@@ -50,7 +77,7 @@ fn is_ld_abs(insn: Insn) -> bool {
 }
 
 /// True if executing `insn` writes the accumulator.
-fn writes_a(insn: Insn) -> bool {
+pub(crate) fn writes_a(insn: Insn) -> bool {
     let class = insn.code & 0x07;
     class == BPF_LD
         || class == crate::bpf::BPF_ALU
@@ -58,36 +85,18 @@ fn writes_a(insn: Insn) -> bool {
 }
 
 /// Retarget every jump that lands on a `ja` to the `ja`'s final destination:
-/// the first non-`ja` instruction (or out-of-range index) its chain reaches.
-///
-/// Conditional offsets are 8-bit; a retarget that would overflow 255 is left
-/// alone (the trampoline stays, which is correct, just slower).
-fn thread_jumps(insns: &mut [Insn]) {
-    let n = insns.len();
+/// the first non-`ja` instruction (or the end) its chain reaches.
+fn thread_jumps(insns: &[Insn], targets: &mut [[usize; 2]]) {
     // fin[i]: the final target of index i, computed back to front: cBPF jumps
     // are strictly forward, so a `ja`'s target is already resolved. Chasing
     // each chain separately was quadratic on long `ja` chains (#202).
-    let mut fin: Vec<usize> = (0..n).collect();
-    for i in (0..n).rev() {
-        if is_ja(insns[i]) {
-            let t = i + 1 + insns[i].k as usize;
-            fin[i] = if t < n { fin[t] } else { t };
+    let mut fin: Vec<usize> = (0..=insns.len()).collect();
+    for i in (0..insns.len()).rev() {
+        if (insns[i].code & 0x07) == BPF_JMP {
+            targets[i] = targets[i].map(|t| fin[t]);
         }
-    }
-    let final_target = |t: usize| if t < n { fin[t] } else { t };
-    for (i, insn) in insns.iter_mut().enumerate() {
-        if is_ja(*insn) {
-            let t = final_target(i + 1 + insn.k as usize);
-            insn.k = (t - i - 1) as u32;
-        } else if is_cond_jump(*insn) {
-            let jt_target = final_target(i + 1 + insn.jt as usize);
-            if let Ok(off) = u8::try_from(jt_target - i - 1) {
-                insn.jt = off;
-            }
-            let jf_target = final_target(i + 1 + insn.jf as usize);
-            if let Ok(off) = u8::try_from(jf_target - i - 1) {
-                insn.jf = off;
-            }
+        if is_ja(insns[i]) {
+            fin[i] = targets[i][0];
         }
     }
 }
@@ -109,14 +118,11 @@ enum AState {
 /// an exact forward dataflow. A load marked here is a no-op on every
 /// reaching path, including its out-of-bounds behaviour: the identical
 /// earlier load on each such path already faulted or succeeded.
-fn redundant_load_marks(insns: &[Insn]) -> Vec<bool> {
+fn redundant_load_marks(insns: &[Insn], targets: &[[usize; 2]]) -> Vec<bool> {
     let mut marks = vec![false; insns.len()];
     // in_state[i] stays `None` until some predecessor edge propagates into
     // it; instructions never reached keep `None` and propagate nothing.
-    let mut in_state: Vec<Option<AState>> = vec![None; insns.len()];
-    if insns.is_empty() {
-        return marks;
-    }
+    let mut in_state: Vec<Option<AState>> = vec![None; insns.len() + 1];
     in_state[0] = Some(AState::Unknown);
 
     fn meet(slot: &mut Option<AState>, incoming: AState) {
@@ -143,19 +149,8 @@ fn redundant_load_marks(insns: &[Insn]) -> Vec<bool> {
         if (insn.code & 0x07) == BPF_RET {
             continue;
         }
-        if is_ja(insn) {
-            let t = i + 1 + insn.k as usize;
-            if t < insns.len() {
-                meet(&mut in_state[t], out);
-            }
-        } else if is_cond_jump(insn) {
-            for t in [i + 1 + insn.jt as usize, i + 1 + insn.jf as usize] {
-                if t < insns.len() {
-                    meet(&mut in_state[t], out);
-                }
-            }
-        } else if i + 1 < insns.len() {
-            meet(&mut in_state[i + 1], out);
+        for t in targets[i] {
+            meet(&mut in_state[t], out);
         }
     }
     marks
@@ -163,7 +158,7 @@ fn redundant_load_marks(insns: &[Insn]) -> Vec<bool> {
 
 /// Compute reachability from instruction 0. Loads never alter control flow,
 /// so the result is unaffected by which loads pass 2 marked for removal.
-fn reachable_marks(insns: &[Insn]) -> Vec<bool> {
+fn reachable_marks(insns: &[Insn], targets: &[[usize; 2]]) -> Vec<bool> {
     let mut reachable = vec![false; insns.len()];
     let mut stack = vec![0usize];
     while let Some(i) = stack.pop() {
@@ -171,59 +166,58 @@ fn reachable_marks(insns: &[Insn]) -> Vec<bool> {
         if std::mem::replace(&mut reachable[i], true) {
             continue;
         }
-        if (insn.code & 0x07) == BPF_RET {
-            continue;
-        }
-        if is_ja(insn) {
-            stack.push(i + 1 + insn.k as usize);
-        } else if is_cond_jump(insn) {
-            stack.push(i + 1 + insn.jt as usize);
-            stack.push(i + 1 + insn.jf as usize);
-        } else {
-            stack.push(i + 1);
+        if (insn.code & 0x07) != BPF_RET {
+            stack.extend(targets[i]);
         }
     }
     reachable
 }
 
-/// Drop instructions not marked `keep`, recomputing every jump offset.
+/// Drop instructions not marked `keep` and compute every jump offset.
 ///
 /// A jump edge that pointed at a dropped instruction is redirected to the
 /// next kept instruction after it. Dropped instructions are either
-/// unreachable (no live edge points at them) or redundant loads, which are
-/// never at a jump target and act as no-ops on their fall-through path.
-fn remove_unkept(insns: &mut Vec<Insn>, keep: &[bool]) {
-    if keep.iter().all(|&k| k) {
-        return;
-    }
-    // new_index[i] = number of kept instructions before old index i; for a
-    // dropped index this is the new position of the next kept instruction.
-    let mut new_index = Vec::with_capacity(insns.len() + 1);
-    let mut count = 0usize;
-    for &k in keep {
-        new_index.push(count);
-        count += k as usize;
-    }
-    new_index.push(count);
+/// unreachable (no live edge points at them) or no-ops on every path.
+///
+/// A conditional jump that cannot reach its target in 8 bits goes through a
+/// `ja` to that target, as in libpcap: one already within range, or a new
+/// one right after the jump, where nothing falls through into it. The walk is
+/// back to front, so everything a jump can reach is already placed.
+fn lay_out(insns: &[Insn], targets: &[[usize; 2]], keep: &[bool]) -> Vec<Insn> {
+    let n = insns.len();
+    let mut out: Vec<Insn> = Vec::with_capacity(n); // last instruction first
 
-    let old = std::mem::take(insns);
-    for (i, mut insn) in old.into_iter().enumerate() {
-        if !keep[i] {
-            continue;
+    // Where a jump to old index i can land: at the instruction itself, or at
+    // the closest `ja` to it. Both as the program length from there on.
+    let mut land = vec![[0usize; 2]; n + 1];
+    let offset = |len: usize, land: [usize; 2]| {
+        let mut offsets = land.iter().map(|at| u8::try_from(len - at));
+        offsets.find_map(|off| off.ok())
+    };
+    for i in (0..n).rev() {
+        if keep[i] {
+            let mut insn = insns[i];
+            let [t, f] = targets[i];
+            if is_cond_jump(insn) {
+                // `t` twice: a `ja` added for `f` pushes `t` one further away.
+                for x in [t, f, t] {
+                    if offset(out.len(), land[x]).is_none() {
+                        out.push(Insn::ja((out.len() - land[x][0]) as u32));
+                        land[x][1] = out.len();
+                    }
+                }
+                insn.jt = offset(out.len(), land[t]).expect("bridged above");
+                insn.jf = offset(out.len(), land[f]).expect("bridged above");
+            } else if is_ja(insn) {
+                insn.k = (out.len() - land[t][0]) as u32;
+                land[t][1] = out.len() + 1;
+            }
+            out.push(insn);
         }
-        if is_ja(insn) {
-            let t = (i + 1 + insn.k as usize).min(new_index.len() - 1);
-            insn.k = (new_index[t] - new_index[i] - 1) as u32;
-        } else if is_cond_jump(insn) {
-            let jt = (i + 1 + insn.jt as usize).min(new_index.len() - 1);
-            let jf = (i + 1 + insn.jf as usize).min(new_index.len() - 1);
-            // Offsets only shrink when instructions are removed, so the u8
-            // narrowing cannot overflow.
-            insn.jt = (new_index[jt] - new_index[i] - 1) as u8;
-            insn.jf = (new_index[jf] - new_index[i] - 1) as u8;
-        }
-        insns.push(insn);
+        land[i] = [out.len(); 2];
     }
+    out.reverse();
+    out
 }
 
 /// Remove consecutive identical absolute loads (ldw/ldh/ldb A ← `P[k]`).
@@ -533,5 +527,39 @@ mod tests {
                 ret_drop(),
             ]
         );
+    }
+
+    /// A jump at [1] to ACCEPT and DROP across `n` live loads.
+    fn jump_over(n: usize) -> Vec<Insn> {
+        let mut insns = vec![
+            Insn::jeq_k(1, 0, 0), // jt → [1], jf → [2]
+            Insn::jeq_k(2, 0, 0), // jt → accept, jf → drop
+        ];
+        insns.extend((0..n).map(|k| Insn::ldw_abs(k as u32)));
+        insns.extend([ret_accept(), ret_drop()]);
+        let mut targets: Vec<_> = (0..n + 4).map(|i| [i + 1; 2]).collect();
+        targets[0] = [1, 2];
+        targets[1] = [n + 2, n + 3];
+        optimize_wide(&insns, targets)
+    }
+
+    #[test]
+    fn far_jump_targets_go_through_a_ja() {
+        // DROP is exactly 255 away: no `ja`.
+        let insns = jump_over(254);
+        assert_eq!(insns[..2], [Insn::jeq_k(1, 0, 1), Insn::jeq_k(2, 254, 255)]);
+        // DROP is out of range, and its `ja` pushes ACCEPT from 255 to 256.
+        let insns = jump_over(255);
+        assert_eq!(
+            insns[..4],
+            [
+                Insn::jeq_k(1, 0, 3), // [1]'s `ja`s are not on this path
+                Insn::jeq_k(2, 0, 1),
+                Insn::ja(256),
+                Insn::ja(256),
+            ]
+        );
+        assert_eq!(insns[2 + 1 + 256], ret_accept());
+        assert_eq!(insns[3 + 1 + 256], ret_drop());
     }
 }

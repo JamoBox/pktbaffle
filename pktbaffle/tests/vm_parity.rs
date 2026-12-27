@@ -448,6 +448,44 @@ fn tcp_rst_flag() {
     assert!(!run_filter("tcp[13] & 0x04 != 0", &syn));
 }
 
+/// Byte accesses need their header to be there, as in libpcap (#131): `ip` /
+/// `ip6` the IP version; `tcp`, `udp` and `icmp` IPv4, the protocol and not a
+/// later fragment. Otherwise `tcp[13]` reads IPv6 address bytes as TCP flags.
+/// Verdicts are from libpcap 1.10.3.
+#[test]
+fn byte_access_requires_its_header() {
+    // An ACK whose source address has 0x02 where `tcp[13]` lands if X is 0.
+    let src = [0x20, 0x01, 0x0d, 0xb8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_ack = eth_ipv6_tcp(src, IPV6_B, 1234, 80, 0x10);
+    let syn = tcp(IP_A, IP_B, 1234, 80);
+    let mut later_frag = syn.clone();
+    later_frag[21] = 1;
+    let mut udp_syn = syn.clone();
+    udp_syn[23] = IPPROTO_UDP;
+    let arp = eth_arp(IP_A, IP_B);
+    // Which of [v6_ack, syn, later_frag, udp_syn, arp] each filter matches.
+    let pkts = [&v6_ack, &syn, &later_frag, &udp_syn, &arp];
+    for (filter, want) in [
+        ("tcp and tcp[13] & 2 != 0", [0, 1, 0, 0, 0]),
+        ("tcp[13] & 2 != 0", [0, 1, 0, 0, 0]),
+        ("not tcp[13] & 2 != 0", [1, 0, 1, 1, 1]),
+        ("udp[13] & 2 != 0", [0, 0, 0, 1, 0]),
+        ("icmp[13] & 2 != 0", [0, 0, 0, 0, 0]),
+        ("tcp and ip[8] = 32", [0, 0, 0, 0, 0]),
+        ("proto 6 and ip[8] = 64", [0, 1, 1, 0, 0]),
+        ("ip[0] >= 0", [0, 1, 1, 1, 0]),
+        ("ip6[0] >= 0", [1, 0, 0, 0, 0]),
+        ("tcp and ip6[6] = 6", [1, 0, 0, 0, 0]),
+        ("tcp[0:2] < tcp[2:2]", [0, 0, 0, 0, 0]),
+        ("tcp[0:2] > tcp[2:2]", [0, 1, 0, 0, 0]),
+        ("tcp[13] < ip[8]", [0, 1, 0, 0, 0]),
+        ("ether[12] < ip[8]", [0, 1, 1, 1, 0]),
+    ] {
+        let got = pkts.map(|p| run_filter(filter, p) as i32);
+        assert_eq!(got, want, "{filter}");
+    }
+}
+
 // ── Named flag constants ──────────────────────────────────────────────────────
 
 #[test]
@@ -1661,19 +1699,19 @@ fn compiled_programs_contain_only_valid_opcodes() {
 
 // ── Classic programs are capped at BPF_MAXINSNS (4096) insns (#203) ─────────
 // A filter that compiles to exactly 4096 insns still runs correctly in the VM.
-// Hand-derived: `ip[0]` of the test frames is 0x45, so `ip[0] + 1 * n` equals
+// Hand-derived: `ether[14]` of the test frames is 0x45, so `n` times `+1` gives
 // `0x45 + n` and (via the 8-bit `ldb`) never wraps.
 
 #[test]
 fn program_of_exactly_4096_insns_runs() {
     use pktbaffle::bpf::BPF_MAXINSNS;
 
-    let overhead = compile("ip[0]+1 = 0", LinkType::Ethernet, Target::Classic)
+    let overhead = compile("ether[14]+1 = 0", LinkType::Ethernet, Target::Classic)
         .unwrap()
         .len()
         - 1;
     let n = BPF_MAXINSNS - overhead;
-    let f = format!("ip[0]{} = {}", "+1".repeat(n), 0x45 + n);
+    let f = format!("ether[14]{} = {}", "+1".repeat(n), 0x45 + n);
     let prog = compile(&f, LinkType::Ethernet, Target::Classic).unwrap();
     assert_eq!(prog.len(), BPF_MAXINSNS);
     let hit = tcp(IP_A, IP_B, 1234, 80);
@@ -1686,4 +1724,282 @@ fn program_of_exactly_4096_insns_runs() {
         prog.instructions(),
         &udp(IP_A, IP_B, 1234, 53)[..14]
     ));
+}
+
+// ── Dual-stack protocol checks (#130) ────────────────────────────────────────
+
+/// `(filter, IP protocol, verdicts)`. Verdicts are from libpcap 1.10.3
+/// (`pcap_compile` + `bpf_filter`, the same on DLT_EN10MB, DLT_RAW and
+/// DLT_LINUX_SLL) for packets carrying that protocol in: IPv4, IPv6, an IPv6
+/// first fragment, an IPv6 later fragment, IPv6 behind a hop-by-hop header.
+const PROTO_VERDICTS: &[(&str, u8, [bool; 5])] = &[
+    ("tcp", 6, [true, true, true, true, false]),
+    ("udp", 17, [true, true, true, true, false]),
+    ("sctp", 132, [true, true, true, true, false]),
+    ("esp", 50, [true, true, true, true, false]),
+    ("ah", 51, [true, true, true, true, false]),
+    ("pim", 103, [true, true, true, true, false]),
+    ("proto 6", 6, [true, true, true, true, false]),
+    ("proto 47", 47, [true, true, true, true, false]),
+    // `proto N` is dual-stack even where the keyword is IPv4-only.
+    ("proto 1", 1, [true, true, true, true, false]),
+    ("tcp or udp", 6, [true, true, true, true, false]),
+    ("tcp or udp", 17, [true, true, true, true, false]),
+    ("icmp or tcp", 6, [true, true, true, true, false]),
+    ("ip and tcp", 6, [true, false, false, false, false]),
+    ("tcp and ip", 6, [true, false, false, false, false]),
+    (
+        "tcp and host 10.0.0.1",
+        6,
+        [true, false, false, false, false],
+    ),
+    ("ip6 and tcp", 6, [false, true, true, true, false]),
+    ("tcp and ip6", 6, [false, true, true, true, false]),
+    ("ip6 and udp", 17, [false, true, true, true, false]),
+    ("ip proto 6", 6, [true, false, false, false, false]),
+    ("icmp", 1, [true, false, false, false, false]),
+    ("igmp", 2, [true, false, false, false, false]),
+    ("vrrp", 112, [true, false, false, false, false]),
+    ("igrp", 9, [true, false, false, false, false]),
+    ("ip6 proto 6", 6, [false, true, true, true, false]),
+    ("icmp6", 58, [false, true, true, true, false]),
+    // Port checks do not look through the fragment header.
+    ("tcp port 80", 6, [true, true, false, false, false]),
+    ("tcp and port 80", 6, [true, true, false, false, false]),
+    (
+        "(tcp or udp) and port 80",
+        17,
+        [true, true, false, false, false],
+    ),
+    ("tcp and not port 22", 6, [true, true, true, true, false]),
+];
+
+/// Both backends match libpcap on every link type, and none of the filters
+/// accepts the same packets carrying an unrelated protocol (89, OSPF).
+#[test]
+fn protocol_checks_are_dual_stack_like_libpcap() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+
+    let shapes = [
+        (false, None),
+        (true, None),
+        (true, Some((44, 0x0001))),
+        (true, Some((44, 0x0028))),
+        (true, Some((0, 0))),
+    ];
+    let mut bad = Vec::new();
+    for &(filter, proto, want) in PROTO_VERDICTS {
+        for (link, header) in [
+            (LinkType::Ethernet, 12),
+            (LinkType::RawIp, 0),
+            (LinkType::LinuxSll, 14),
+        ] {
+            let cbpf = compile(filter, link, Target::Classic).unwrap();
+            let ebpf = compile(filter, link, Target::Extended).unwrap();
+            for ((v6, ext), want) in shapes.into_iter().zip(want) {
+                for (proto, want) in [(proto, want), (89, false)] {
+                    let mut pkt = vec![0; header];
+                    if header != 0 {
+                        pkt.extend(if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 }.to_be_bytes());
+                    }
+                    pkt.extend(ip_packet(v6, ext, proto));
+                    let c = pktbaffle::vm::run(cbpf.instructions(), &pkt);
+                    let insns = ebpf.as_extended().unwrap().instructions();
+                    let e = run_ebpf(insns, &pkt, Endian::Little) == Ok(Verdict::Match);
+                    if (c, e) != (want, want) {
+                        bad.push(format!(
+                            "{filter:?} {link:?} v6={v6} ext={ext:?} proto={proto}: \
+                             want {want}, cBPF {c}, eBPF {e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// `proto 44` is the fragment header itself, so it must not share the
+/// looked-through protocol number with `tcp` (verdicts from libpcap 1.10.3).
+#[test]
+fn proto_44_matches_the_fragment_header() {
+    for filter in ["proto 44", "proto 44 or tcp", "tcp or proto 44"] {
+        for (inner, ext, want) in [(17, Some((44, 0)), true), (17, None, false)] {
+            let mut pkt = vec![0; 12];
+            pkt.extend(ETHERTYPE_IPV6.to_be_bytes());
+            pkt.extend(ip_packet(true, ext, inner));
+            assert_eq!(run_filter(filter, &pkt), want, "{filter:?} {ext:?}");
+        }
+    }
+}
+// ── Filters longer than a conditional jump reaches (#151) ────────────────────
+// jt / jf are 8 bits, so far targets go through a `ja`; these filters used to
+// fail with "too complex". Verdicts are libpcap 1.10.3's (pcap_compile +
+// bpf_filter on the same bytes; DLT_EN10MB, DLT_RAW, DLT_LINUX_SLL).
+
+const ALL_LINKS: &[LinkType] = &[LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll];
+
+/// `term(1) op term(2) op ... op term(n)`.
+fn list(n: u32, op: &str, term: impl Fn(u32) -> String) -> String {
+    let terms: Vec<_> = (1..=n).map(term).collect();
+    terms.join(&format!(" {op} "))
+}
+
+/// Every jump of `filter` stays inside the program, and it gives each Ethernet
+/// frame, re-framed for the link type, the stated verdict.
+fn check_list(links: &[LinkType], filter: &str, frames: &[(Vec<u8>, bool)]) {
+    for &link in links {
+        let prog = compile(filter, link, Target::Classic)
+            .unwrap_or_else(|e| panic!("{link:?} {filter:.60}: {e}"));
+        let insns = prog.instructions();
+        for (i, insn) in insns.iter().enumerate() {
+            let far = match insn.code {
+                0x05 => 1 + insn.k as usize,
+                c if c & 0x07 == 0x05 => 1 + insn.jt.max(insn.jf) as usize,
+                _ => 0,
+            };
+            assert!(i + far < insns.len(), "insn {i}");
+        }
+        for (n, (frame, want)) in frames.iter().enumerate() {
+            let pkt = match link {
+                LinkType::Ethernet => frame.clone(),
+                LinkType::RawIp => frame[14..].to_vec(),
+                LinkType::LinuxSll => [&[0; 14], &frame[12..]].concat(),
+            };
+            let got = pktbaffle::vm::run(insns, &pkt);
+            assert_eq!(got, *want, "{link:?} frame {n}: {filter:.60}");
+        }
+    }
+}
+
+#[test]
+fn long_host_lists() {
+    let ip = |i: u32| [10, 0, (i >> 8) as u8, i as u8];
+    for n in [52, 100, 1000] {
+        let f = list(n, "or", |i| format!("host 10.0.{}.{}", i >> 8, i & 255));
+        let frames = [
+            (tcp(ip(1), IP_A, 1, 2), true),
+            (tcp(IP_A, ip(1), 1, 2), true),
+            (tcp(IP_A, ip(n / 2), 1, 2), true),
+            (udp(ip(n), IP_A, 1, 2), true),
+            (tcp(IP_A, ip(n), 1, 2), true),
+            (tcp(ip(n + 1), IP_A, 1, 2), false),
+            (tcp(IP_A, IP_C, 1, 2), false),
+        ];
+        check_list(ALL_LINKS, &f, &frames);
+        // The same list behind `not`, and as one operand of an `and`.
+        let inverted = frames.clone().map(|(p, want)| (p, !want));
+        check_list(ALL_LINKS, &format!("not ({f})"), &inverted);
+        let and = frames.map(|(p, want)| (p.clone(), want && p[23] == IPPROTO_UDP));
+        check_list(ALL_LINKS, &format!("udp and ({f})"), &and);
+    }
+}
+
+#[test]
+fn long_port_and_net_lists() {
+    let frame = |port| tcp(IP_A, IP_C, 5000, port);
+    let ports = list(100, "or", |i| format!("port {i}"));
+    check_list(
+        ALL_LINKS,
+        &ports,
+        &[
+            (frame(1), true),
+            (udp(IP_A, IP_C, 50, 5000), true),
+            (frame(100), true),
+            (frame(101), false),
+            (eth_ipv4_icmp(IP_A, IP_C, 8, 0), false),
+        ],
+    );
+    let not_ports = list(30, "and", |i| format!("not port {}", 1000 + i));
+    check_list(
+        ALL_LINKS,
+        &not_ports,
+        &[
+            (frame(1001), false),
+            (udp(IP_A, IP_C, 1015, 5000), false),
+            (frame(1030), false),
+            (frame(1031), true),
+            (eth_ipv4_icmp(IP_A, IP_C, 8, 0), true),
+        ],
+    );
+    let nets = list(37, "or", |i| format!("net 10.{i}.0.0/16"));
+    check_list(
+        ALL_LINKS,
+        &nets,
+        &[
+            (tcp([10, 1, 2, 3], IP_A, 1, 2), true),
+            (tcp(IP_A, [10, 18, 2, 3], 1, 2), true),
+            (tcp(IP_A, [10, 37, 2, 3], 1, 2), true),
+            (tcp(IP_A, [10, 38, 2, 3], 1, 2), false),
+        ],
+    );
+}
+
+#[test]
+fn long_ipv6_host_list() {
+    let ip = |i: u8| {
+        let mut a = IPV6_A;
+        a[15] = i;
+        a
+    };
+    let f = list(16, "or", |i| format!("host 2001:db8::{i:x}"));
+    let frames = [
+        (eth_ipv6_tcp(ip(1), ip(99), 1, 2, 0), true),
+        (eth_ipv6_tcp(ip(99), ip(8), 1, 2, 0), true),
+        (eth_ipv6_tcp(ip(99), ip(16), 1, 2, 0), true),
+        (eth_ipv6_tcp(ip(99), ip(17), 1, 2, 0), false),
+        (tcp(IP_A, IP_C, 1, 2), false),
+    ];
+    check_list(ALL_LINKS, &f, &frames);
+}
+
+#[test]
+fn long_lists_that_only_overflow_before_optimization() {
+    let eth = &[LinkType::Ethernet];
+
+    let src_hosts = |n| list(n, "or", |i| format!("src host 10.0.0.{i}"));
+    let from = |i| tcp([10, 0, 0, i], IP_A, 1, 2);
+    let frames = [
+        (from(1), true),
+        (from(60), true),
+        (from(120), true),
+        (from(121), false),
+    ];
+    check_list(eth, &src_hosts(120), &frames);
+    let prog = compile(&src_hosts(86), LinkType::Ethernet, Target::Classic).unwrap();
+    assert!(prog.len() < 100, "{} insns", prog.len());
+
+    let proto = |n| {
+        let mut p = from(1);
+        p[23] = n;
+        p
+    };
+    let frames = [
+        (proto(1), true),
+        (proto(60), true),
+        (proto(120), true),
+        (proto(121), false),
+    ];
+    check_list(eth, &list(120, "or", |i| format!("ip proto {i}")), &frames);
+
+    let mac = |i| eth_ipv4_tcp(MAC_B, [2, 0, 0, 0, 0, i], IP_A, IP_C, 1, 2, 0, 0);
+    let frames = [
+        (mac(1), true),
+        (mac(100), true),
+        (mac(200), true),
+        (mac(201), false),
+    ];
+    let f = list(200, "or", |i| format!("ether src 02:00:00:00:00:{i:02x}"));
+    check_list(eth, &f, &frames);
+
+    // Thresholds 999 down to 800: longer packets match earlier arms.
+    let len = |n: usize| eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_C, 1, 2, 0, n - 54);
+    let frames = [
+        (len(1000), true),
+        (len(900), true),
+        (len(801), true),
+        (len(800), false),
+    ];
+    let f = list(200, "or", |i| format!("len > {}", 1000 - i));
+    check_list(eth, &f, &frames);
 }

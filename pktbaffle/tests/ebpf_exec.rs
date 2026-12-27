@@ -482,9 +482,15 @@ mod parity {
         "ip",
         "ip6",
         "icmp6",
+        "sctp",
+        "proto 6",
+        "esp",
+        "ip and tcp",
+        "ip6 and tcp",
         "ip proto 6",
         "ip proto 021", // octal 17 (#157)
         "ip proto 17",
+        "ip6 proto 6",
         "ip6 proto 17",
         "ether proto 0x0800",
         "ether proto 0x86dd",
@@ -563,6 +569,9 @@ mod parity {
         "udp[2:2] = 53",
         "icmp[0] = 8",
         "tcp[0:2] > tcp[2:2]",
+        "tcp and tcp[13] & 2 != 0",
+        "proto 6 and ip[8] = 64",
+        "ip6[6] = 6",
         // ── combinators
         "tcp and port 80",
         "tcp or udp",
@@ -617,6 +626,13 @@ mod parity {
         p
     }
 
+    /// Ethernet / IPv6 with `proto`, optionally behind an extension header.
+    fn ipv6(ext: Option<(u8, u16)>, proto: u8) -> Vec<u8> {
+        let mut p = [&MAC_B[..], &MAC_A, &ETHERTYPE_IPV6.to_be_bytes()].concat();
+        p.extend(ip_packet(true, ext, proto));
+        p
+    }
+
     /// A TCP packet whose IPv4 header says "fragment offset 16": L4 is absent.
     fn ipv4_non_first_fragment() -> Vec<u8> {
         let mut p = tcp(IP_A, IP_B, 1234, 80);
@@ -665,6 +681,10 @@ mod parity {
                 eth_ipv6_udp(IPV6_A, IPV6_MCAST, 1234, 5353),
             ),
             ("ipv6_icmp6", ipv6_icmp6()),
+            ("ipv6_esp", ipv6(None, 50)),
+            ("ipv6_sctp", ipv6(None, 132)),
+            ("ipv6_frag_tcp", ipv6(Some((44, 1)), 6)),
+            ("ipv6_later_frag_udp", ipv6(Some((44, 0x28)), 17)),
             (
                 "ipv4_bcast_tcp",
                 eth_ipv4_tcp(MAC_BCAST, MAC_A, IP_A, [255; 4], 1234, 80, 0x02, 0),
@@ -714,14 +734,6 @@ mod parity {
     /// delete the row. Where the cBPF oracle (not eBPF) is the buggy side the
     /// issue is noted as such.
     const KNOWN: &[Known] = &[
-        // ── #130: the cBPF *oracle* is wrong. tcp/udp/sctp/proto match IPv4
-        // only, while eBPF (correctly, like libpcap) is dual-stack.
-        known("tcp", "ipv6_tcp_80", "#130"),
-        known("udp", ANY, "#130"),
-        known("tcp or udp", ANY, "#130"),
-        known("tcp and port 80", "ipv6_tcp_80", "#130"),
-        known("not tcp", "ipv6_tcp_80", "#130"),
-        known("(tcp or udp) and port 53", "ipv6_udp_53", "#130"),
         // ── #132: 64-bit JMP against a sign-extended imm32 breaks every
         // constant with bit 31 set (192.x.x.x, 255.255.255.255, aa:bb:cc:dd, ...).
         known("host 192.168.1.1", ANY, "#132"),
@@ -1442,9 +1454,28 @@ mod long_programs {
         );
     }
 
+    // ── One primitive over 32K instructions ──────────────────────────────────
+
+    #[test]
+    fn a_single_oversized_primitive_gets_relays_inside_it() {
+        use Verdict::{Match, NoMatch};
+        // `ip[0]` is 0x45; its own bounds check has to jump over every `+1`.
+        check(
+            "ip[0]+1+1...",
+            40_000,
+            |n| format!("ip[0]{} = {}", "+1".repeat(n), 0x45 + n),
+            |_| {
+                vec![
+                    ("ipv4", tcp(IP_A, IP_B, 1, 2), Match),
+                    ("truncated", vec![0; 14], NoMatch),
+                ]
+            },
+        );
+    }
+
     // ── Fall-through across relay islands ────────────────────────────────────
 
-    /// A relay island sits on the fall-through path (`ja over; relays...`), so
+    /// A group of relays sits on the fall-through path (`ja over; relays...`), so
     /// a bug in its skip distance only shows for a packet whose path falls
     /// through one. Sweeping every term finds the one next to each island.
     #[test]
