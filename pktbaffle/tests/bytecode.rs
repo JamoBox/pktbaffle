@@ -222,6 +222,7 @@ fn mpls_with_label_uses_rsh_12() {
     // [0] ldh[12], [1] jeq 0x8847, [2] jeq 0x8848
     // [3] ldw[14], [4] rsh 12, [5] jeq 12345
     // [6] ACCEPT, [7] DROP
+    assert_eq!(prog[1].jt, 1); // unicast goes to the label check too (#147)
     assert_eq!(prog[3], insn(LDW_ABS, 0, 0, 14));
     assert_eq!(prog[4], insn(RSH_K, 0, 0, 12));
     assert_eq!(prog[5].code, JEQ_K);

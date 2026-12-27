@@ -56,13 +56,15 @@
 //!
 //! 1. **Lex** — tokenise the input string into a stream of spanned tokens.
 //! 2. **Parse** — build an [`ast::Expr`] tree.
-//! 3. **Codegen** ([`codegen::compile`] or [`ebpf_codegen::compile`]) — emit
-//!    BPF instructions with a two-pass jump-patch strategy. The classic
-//!    backend tracks facts proven on the fall-through path (ethertype,
-//!    protocol, transport offset) so compound filters check each guard once.
-//! 4. **Optimize** ([`optimizer::optimize`], classic BPF only) — thread
+//! 3. **Codegen** ([`codegen::compile`]) — emit classic BPF instructions with a
+//!    two-pass jump-patch strategy, tracking facts proven on the fall-through
+//!    path (ethertype, protocol, transport offset) so compound filters check
+//!    each guard once.
+//! 4. **Optimize** ([`optimizer::optimize`]) — thread
 //!    jumps through `ja` trampolines, drop redundant loads, remove
 //!    unreachable instructions, and lay out the final jump offsets.
+//! 5. **Translate** ([`ebpf_codegen::compile`], extended BPF only) — turn each
+//!    classic instruction into eBPF, adding the bounds checks XDP needs.
 //!
 //! You can stop after any stage if you only need the intermediate
 //! representation. [`parse`] is a convenience wrapper for steps 1–2.
