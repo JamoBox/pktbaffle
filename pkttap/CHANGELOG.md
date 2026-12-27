@@ -13,6 +13,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   function table), and `Capture::next` returns `Ok(None)` when no packet is
   ready, matching Linux and macOS. Previously `open()` returned an error on
   Windows when non-blocking mode was requested.
+- **`inbound` and `outbound` in filter strings**, for Linux live captures and
+  cooked (`LINKTYPE_LINUX_SLL`) pcap files (#178).
+
+### Fixed
+
+- **`vlan` filters on Linux live captures match received tagged frames**, and
+  `not vlan` rejects them (#143). The kernel moves the tag out of the packet
+  data, where the filter looked for it. Callers of `filter_program` need
+  `pktbaffle::codegen::compile_linux_live` for this.
+- Filter strings follow the changes in pktbaffle, several of which change what
+  an existing filter matches; see its changelog.
 
 ## [0.4.0] - 2026-10-02
 

@@ -44,17 +44,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Parser no longer panics on overflowing byte-access offsets** (#134).
   `ip[(1<<63)/-1]` (`i64::MIN / -1`) aborted `compile()` / `parse()` with
   "attempt to divide with overflow", and `ip[1<<63]` was silently compiled as
-  `ip[0]`. Division and `<<` inside `[...]` are now overflow-checked, and an
-  offset outside `i32` is rejected instead of truncated; all of these return
-  `Err(ParseError)`. In-range offset expressions are unchanged.
+  `ip[0]`. Both now return `Err(ParseError)`. Offsets fold in unsigned 32-bit
+  arithmetic (#186, below).
 - **Parser no longer overflows the stack on deeply nested byte-access
   offsets** (#135). `(` and unary `-` inside `[...]` (`ip[((((...1))))]`,
   `ip[-----...1]`) recursed without a limit, so a few KB of filter text
-  aborted the process with an uncatchable stack overflow. Offset nesting now
-  draws on the same depth budget as parenthesised expressions and returns
-  `Err(ParseError)` past 31 nested `(` (or 127 chained unary `-`); libpcap
-  accepts thousands (#199 tracks raising limits). Shallower nesting is
-  unchanged. Chains of `not` / `!` are not covered by this fix.
+  aborted the process with an uncatchable stack overflow. Offsets are now
+  parsed without recursion and may nest up to 9995 levels, about what libpcap
+  accepts; past that, `Err(ParseError)`.
 - **No stack overflow on long `and` / `or` / `not` chains** (#149).
   `a or b or ...`, `a and b and ...` and `!!!...x` build an AST one level
   deep per term, and dropping it, emitting cBPF or eBPF, and (for `!`)
@@ -72,9 +69,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in a debug build. Parentheses are now parsed with an explicit stack instead
   of recursion, and the limit matches libpcap 1.10.3, which accepts 9995
   around a primitive and rejects 9996; past it, `Err(ParseError)` names the
-  limit. Offset expressions inside `[...]` keep their own unchanged limits
-  (31 nested `(`, 127 unary `-`), now independent of the surrounding
-  parentheses.
+  limit.
 - **Compile time is linear in the length of `and` / `or` / `not` chains**
   (#202). Several codegen steps re-walked or re-copied everything before
   them: cBPF recomputed guard sets at every `or` and rescanned for a leading
@@ -199,7 +194,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `net 16777216` 1.0.0.0/32. `net 1` to `net 255` are still /8.
   **Behaviour change:** `net 0` is now 0.0.0.0/32 (an exact address, as in
   libpcap) instead of 0.0.0.0/8. Values above 32 bits are still rejected.
-  (`host`/`net` programs still omit libpcap's ARP/RARP legs, see #140.)
 - **Dotted IPv4 `host` / `net` take their mask from the octets written, as
   libpcap** (#158). The lexer zero-padded `10.0` and `10.0.0` and forgot how
   many octets there were, so `net` guessed the prefix from trailing zero
@@ -212,8 +206,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   change:** filters that relied on `net a.b.c.0` meaning the whole /24 (or
   `a.0.0.0` the /8) now match one address; write the prefix. A bare short
   address with no `host` or `net` (`10.1`) is now an error instead of the
-  host 10.1.0.0. (An unqualified full address such as `10.0.0.1` is still
-  taken as `host`.)
+  host 10.1.0.0.
 - **IPv6 literals that start with a digit accept an embedded IPv4 tail**
   (#192). `host 64:ff9b::192.0.2.1` (NAT64), `host 2001:db8::1.2.3.4`,
   `host 1:2:3:4:5:6:1.2.3.4` and `host 1::1.2.3.4` failed with
@@ -265,7 +258,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   matched UDP, ARP, IPv6 and later fragments whose bytes happened to fit. `ip[...]`
   now requires IPv4 and `ip6[...]` IPv6; `tcp[...]`, `udp[...]` and `icmp[...]`
   require IPv4, that protocol and not a later fragment. They parse as those
-  checks `and` the `Primitive::ByteAccess`. `icmp6[...]` is unchanged (#146).
+  checks `and` the `Primitive::ByteAccess`.
 - **eBPF programs match exactly what the classic ones do.** `Target::Extended`
   now translates the optimised classic program instead of generating its own
   code, which also makes programs about 30% smaller. This is a **behaviour
@@ -311,6 +304,59 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `not host` terms attach with the default `net.core.optmem_max` of Linux 6.6.
   Verdicts are unchanged. `src and dst` terms, IPv6 addresses and lists mixing
   hosts and ports, or `tcp port` and `udp port`, still load fields per term.
+- **`==` is accepted** as a spelling of `=`, as in libpcap (`len == 60`, `ip[9]
+  == 6`, `tcp[13] == 2`) (#150).
+- **Docs: eBPF output is XDP-only.** README and rustdoc no longer claim TC or
+  cgroup support (#183).
+- **Docs: `less N` is `len <= N` and `greater N` is `len >= N`** (#213).
+- **`vlan`, `mpls` and `pppoes` shift everything written after them** (#138,
+  #139, #142), as in libpcap 1.10.3, whether joined by `and`, `or` or `not`.
+  Only a leading `vlan` did, and only for its own `and`. `mpls and ip`, `pppoes
+  and tcp`, `ether src M and vlan and ip` and `port 80 or (vlan and port 80)`
+  never matched the encapsulated packets; `vlan and vlan` accepted a single
+  tag. Label stacks (`mpls 100 and mpls 200`), PPP protocol numbers and mixes
+  such as `vlan and pppoes and ip` work on both targets. This is a **behaviour
+  change** where something follows `vlan` in an `or` or after `not`: `vlan 100
+  or vlan 200` looks for 200 in a second tag, and `not vlan and ip` no longer
+  matches untagged IPv4 (write `ip and not vlan`). See the README's "VLAN and
+  MPLS" section.
+- **Impossible encapsulations are a `CodegenError`** (#142): `mpls and vlan`,
+  `mpls and arp`, `pppoes and vlan`, `pppoes and ether host ...`. They compiled
+  to programs that never match.
+- **`vlan` also matches EtherTypes 0x88a8 (802.1ad) and 0x9100** (#155), as in
+  libpcap.
+- **Byte-access arithmetic follows libpcap's operator precedence** (#141)
+  instead of running left to right. This is a **behaviour change**: `ip[0] &
+  0xf << 2` is `ip[0] & (0xf << 2)`. As in libpcap, `^` and `%` take everything
+  to their right as their operand.
+- **`arp[]`, `rarp[]`, `igmp[]`, `sctp[]`, `pim[]`, `vrrp[]` and `igrp[]` read
+  that protocol's header** (#145). They used to parse as `<proto> and ether[]`.
+  `ah[]`, `esp[]` and `[N]` without a protocol, which did the same, are now a
+  `ParseError`.
+- **`icmp6[]` reads the ICMPv6 header** (#146). It used the IPv4 header length
+  and never reached it.
+- **Constant byte-access offsets fold in unsigned 32-bit arithmetic** (#186),
+  as in libpcap: `ip[0 - 1]` is the byte before the IP header, and `ip[16 + ((0
+  - 1) >> 28)]` is `ip[31]`. The interpreter fails an indirect load whose
+  offset wraps past 32 bits.
+- **Addresses and numbers inherit the qualifiers before them** (#137). In `src
+  host A or B`, B was matched as source *or* destination, and `port 80 or 443`,
+  `net 10.0.0.0/8 or 192.168.0.0/16` and `ether src A or B` were syntax errors.
+  As in libpcap, an address or number after `and`, `or` or `not` now takes the
+  protocol, direction and type of the primitive before it. **Behaviour
+  change**: one with nothing to inherit (`10.0.0.1`, `tcp or 10.0.0.1`) is a
+  `ParseError`; write `host 10.0.0.1`.
+- **IPv4 `host` and `net` also match ARP and RARP** (#140, #158, #190), by
+  sender (`src`) and target (`dst`) address, as in libpcap. `arp host X`, `rarp
+  net N` and the like, which never matched, now work. **Behaviour change**: use
+  `ip host X` for IPv4 only. `ip net` also makes long `net` lists about half as
+  long.
+- **`net 0.0.0.0/0` matches ARP, RARP and truncated IPv4 packets** (#208). An
+  all-zero mask no longer reads the address.
+- **Filters that no packet can match are an error** (#137). `src host A and B`
+  or `tcp and udp` return a `CodegenError`, "expression rejects all packets",
+  as in libpcap. On `RawIp`, `arp` in a larger filter is false instead of an
+  error.
 
 ### Added
 
@@ -319,6 +365,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Execution-based tests for the eBPF backend: a test-only reference interpreter
   (selectable host endianness) and a parity table checking eBPF verdicts
   against the cBPF VM. No change to the crate's dependencies. (#219)
+- **Parenthesised lists after a qualifier** (#167): `host (A or B)`, `tcp dst
+  port (80 or 443)`, `ip proto (6 or 17)`, `host (not A)`. `portrange` also
+  accepts a single port.
+- **Parentheses and constant expressions on both sides of a byte-access
+  comparison** (#141): `(tcp[12] & 0xf0) >> 2 = 20`, `tcp[tcpflags] &
+  (tcp-syn|tcp-ack) = tcp-syn`.
+- **`codegen::compile_linux_live`**, for filters attached to a Linux
+  `AF_PACKET` socket: `vlan` also finds the tag that the kernel moved to the
+  packet metadata (#143), and `inbound` and `outbound` work (#178). The
+  disassembly names those loads `[type]`, `[vlanp]` and `[vlan_tci]`.
+- **`inbound` and `outbound` on `LinkType::LinuxSll`**, for both targets
+  (#178). For other link types the error names `compile_linux_live`.
 
 ## [0.2.0] - 2026-07-30
 
