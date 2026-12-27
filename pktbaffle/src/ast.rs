@@ -112,7 +112,7 @@ pub enum Proto {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Primitive {
-    /// Match a host IP address.
+    /// Match a host IP address; IPv4 ones in ARP and RARP packets too.
     Host { addr: IpAddr, dir: Dir },
     /// Match packets on a transport-layer port.
     Port {
@@ -127,7 +127,7 @@ pub enum Primitive {
         dir: Dir,
         proto: Option<Proto>,
     },
-    /// Match an IPv4 network.
+    /// Match an IPv4 network, in ARP and RARP packets too.
     Net { net: IpNet, dir: Dir },
     /// Match an IPv6 network prefix.
     Net6 { net: Ipv6Net, dir: Dir },

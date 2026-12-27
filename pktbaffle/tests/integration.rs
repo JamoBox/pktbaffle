@@ -590,6 +590,209 @@ fn not_negates_a_whole_qualified_primitive() {
     );
 }
 
+/// An id takes the qualifier of the operand before it (#137), and one before a
+/// parenthesised list applies to all of it (#167). libpcap 1.10.3 accepts each
+/// of these, with the same verdicts for both spellings.
+#[test]
+fn ids_inherit_the_qualifier_before_them() {
+    let m1 = "aa:bb:cc:dd:ee:ff";
+    let m2 = "11:22:33:44:55:66";
+    for (short, long) in [
+        (
+            "src host 1.1.1.1 or 2.2.2.2",
+            "src host 1.1.1.1 or src host 2.2.2.2",
+        ),
+        (
+            "ip dst 1.1.1.1 or 2.2.2.2",
+            "ip dst host 1.1.1.1 or ip dst host 2.2.2.2",
+        ),
+        (
+            "arp host 1.1.1.1 or 2.2.2.2",
+            "arp host 1.1.1.1 or arp host 2.2.2.2",
+        ),
+        (
+            "host 1.1.1.1 or ::1 or 10",
+            "host 1.1.1.1 or host ::1 or host 0.0.0.10",
+        ),
+        ("host 1.1.1.1 or 10.1", "host 1.1.1.1 or net 10.1"),
+        (
+            "src host 1.1.1.1 and not 2.2.2.2",
+            "src host 1.1.1.1 and not src host 2.2.2.2",
+        ),
+        (
+            "not src host 1.1.1.1 or 2.2.2.2",
+            "(not src host 1.1.1.1) or src host 2.2.2.2",
+        ),
+        (
+            "net 10.0 or 192.168",
+            "net 10.0.0.0/16 or net 192.168.0.0/16",
+        ),
+        (
+            "net 10.0.0.0/8 or 11.0.0.0 mask 255.0.0.0",
+            "net 10 or net 11",
+        ),
+        ("port 80 or 443 or 22", "port 80 or port 443 or port 22"),
+        (
+            "udp dst port 53 or 5353",
+            "udp dst port 53 or udp dst port 5353",
+        ),
+        ("portrange 1-5 or 10-20", "portrange 1-5 or portrange 10-20"),
+        ("portrange 1-5 or 80", "portrange 1-5 or portrange 80-80"),
+        ("ip proto 6 or 17", "ip proto 6 or ip proto 17"),
+        (
+            "ether proto 0x800 or 0x806",
+            "ether proto 0x800 or ether proto 0x806",
+        ),
+        (
+            &format!("ether src {m1} or {m2}"),
+            &format!("ether src {m1} or ether src {m2}"),
+        ),
+        // Lists.
+        ("host (1.1.1.1 or 2.2.2.2)", "host 1.1.1.1 or host 2.2.2.2"),
+        (
+            "src (1.1.1.1 or 2.2.2.2)",
+            "src host 1.1.1.1 or src host 2.2.2.2",
+        ),
+        ("host (1.1.1.1)", "host 1.1.1.1"),
+        ("host (not 1.1.1.1)", "not host 1.1.1.1"),
+        ("host not 1.1.1.1", "not host 1.1.1.1"),
+        ("not host (not (1.1.1.1))", "not not host 1.1.1.1"),
+        (
+            "tcp dst port (80 or 443)",
+            "tcp dst port 80 or tcp dst port 443",
+        ),
+        ("port ((80))", "port 80"),
+        ("port ((80) or 443)", "port 80 or port 443"),
+        (
+            "net (10.0.0.0/8 or 192.168.0.0/16)",
+            "net 10 or net 192.168",
+        ),
+        ("ip proto (6 or 17)", "ip proto 6 or ip proto 17"),
+        ("ip protochain (6)", "ip protochain 6"),
+        ("ether proto (0x800)", "ether proto 0x800"),
+        (
+            "portrange (80-90 or 100-110)",
+            "portrange 80-90 or portrange 100-110",
+        ),
+        (
+            &format!("ether host ({m1} or {m2})"),
+            &format!("ether host {m1} or ether host {m2}"),
+        ),
+        (
+            "host (1.1.1.1 or (2.2.2.2 or not 3.3.3.3))",
+            "host 1.1.1.1 or (host 2.2.2.2 or not host 3.3.3.3)",
+        ),
+        // Parentheses pass the qualifier in, and restore it after them.
+        ("port 80 or (443 or 22)", "port 80 or (port 443 or port 22)"),
+        (
+            "port 80 or not (443 or 22)",
+            "port 80 or not (port 443 or port 22)",
+        ),
+        (
+            "port 80 or (udp port 53 or 81) or 443",
+            "port 80 or (udp port 53 or udp port 81) or port 443",
+        ),
+        ("port 80 or (tcp) or 443", "port 80 or tcp or port 443"),
+        (
+            "port 80 or (ip[9] = 6) or 443",
+            "port 80 or (ip[9] = 6) or port 443",
+        ),
+    ] {
+        assert_eq!(ast(short), ast(long), "{short:?} vs {long:?}");
+    }
+}
+
+/// libpcap 1.10.3 rejects all of these.
+#[test]
+fn ids_without_a_qualifier_are_errors() {
+    for f in [
+        "10.0.0.1",
+        "::1",
+        "80",
+        "(10.0.0.1)",
+        "not 10.0.0.1",
+        "tcp or 80",
+        "port 80 or tcp or 443",
+        "(port 80) or 443",
+        "not (port 80) or 443",
+        "port 80 or (tcp or 443)",
+        "len > 5 or 6",
+        // A byte access has none to pass on, and does not take one.
+        "port 80 or ip[9] = 6 or 443",
+        "port 80 or (ip[9]) = 6 or 443",
+        "port ip[9] = 6",
+        "port (ip[9]) = 6",
+        "vlan 5 or 6",
+        "vlan (5 or 6)",
+        // No operator between them.
+        "host 1.1.1.1 2.2.2.2",
+        "port 80 443",
+        "port 80 (443)",
+        "arp 1.1.1.1",
+        // Lists hold ids only, and do not start with another list.
+        "host ((1.1.1.1))",
+        "host ((1.1.1.1) or 2.2.2.2)",
+        "host (host 1.1.1.1)",
+        "port (tcp)",
+        "port 80 or (443 or tcp)",
+        "port 80 or ((443 or 22) or 23)",
+        "portrange (80)-(90)",
+        "portrange ((80-90))",
+        "ip protochain (1+5)",
+        "host ()",
+        "host (1.1.1.1",
+        // The id must suit the inherited qualifier.
+        "host 1.1.1.1 or 10.0.0.0/8",
+        "host 1.1.1.1 or aa:bb:cc:dd:ee:ff",
+        "ether host aa:bb:cc:dd:ee:ff or 1.1.1.1",
+        "port 80 or 1.1.1.1",
+        "ip host 1.1.1.1 or ::1",
+        "arp host ::1",
+        "ip6 host 1.1.1.1",
+    ] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be a parse error");
+    }
+}
+
+/// A value cannot equal two constants. libpcap 1.10.3 fails with the same
+/// message for all of these.
+#[test]
+fn filters_that_reject_all_packets_are_errors() {
+    for f in [
+        "src host 1.1.1.1 and 2.2.2.2",
+        "src host (1.1.1.1 and 2.2.2.2)",
+        "src host 1.1.1.1 and not 1.1.1.1",
+        "src and dst host 1.1.1.1 and 2.2.2.2",
+        "host 1.1.1.1 and 2.2.2.2 and 3.3.3.3",
+        "ether src aa:bb:cc:dd:ee:ff and aa:bb:cc:dd:ee:00",
+        "src net 10.0.0.0/8 and 11.0.0.0/8",
+        "dst port 80 and 443",
+        "port 80 and 443 and 22",
+        "ip proto 6 and 17",
+        "tcp and udp",
+        "ip and tcp and ip6",
+        "arp host 1.1.1.1 and tcp",
+    ] {
+        for target in [Target::Classic, Target::Extended] {
+            for link in [LinkType::Ethernet, LinkType::LinuxSll] {
+                if f.starts_with("ether") && link == LinkType::LinuxSll {
+                    continue;
+                }
+                let e = compile(f, link, target).expect_err(f).to_string();
+                assert!(e.contains("rejects all packets"), "{f:?}: {e}");
+            }
+        }
+    }
+    // Satisfiable, if only just.
+    for f in [
+        "port 80 and 443",
+        "host 1.1.1.1 and 2.2.2.2",
+        "src net 10.0.0.0/8 and 10.1",
+    ] {
+        compile(f, LinkType::Ethernet, Target::Classic).unwrap();
+    }
+}
+
 #[test]
 fn or_then_and_is_not_the_old_tree_shape() {
     use pktbaffle::ast::Expr;
@@ -1058,12 +1261,12 @@ fn byte_access_chained_alu_ops() {
 
 #[test]
 fn deeply_nested_not_compiles() {
-    // Minimised fuzz crash input: a chain of NOTs whose jumps span more than
-    // the 8 bits of jt / jf. It panicked, then was an Err; far targets now go
-    // through a `ja` (#151), as libpcap 1.10.3 does for long filters. (It rejects
-    // this one: `::!::` is a syntax error there.)
+    // From a fuzz crash input: a chain of NOTs whose jumps span more than the 8
+    // bits of jt / jf. It panicked, then was an Err; far targets now go through
+    // a `ja` (#151), as libpcap 1.10.3 does for long filters. (The input was
+    // `::!::!::...`; an address with no qualifier is an error since #137.)
     compile(
-        "::!::!::!::!::!::!::!::",
+        "host 1::1 or not 1::2 or not 1::3 or not 1::4 or not 1::5 or not 1::6 or not 1::7",
         LinkType::Ethernet,
         Target::Classic,
     )
@@ -1075,7 +1278,7 @@ fn deeply_nested_not_extended_does_not_panic() {
     // The eBPF target uses i16 jump offsets so the same input may not trigger
     // an overflow — either Ok or Err is acceptable; a panic is not.
     let result = compile(
-        "::!::!::!::!::!::!::!::",
+        "host 1::1 or not 1::2 or not 1::3 or not 1::4 or not 1::5 or not 1::6 or not 1::7",
         LinkType::Ethernet,
         Target::Extended,
     );
@@ -1855,6 +2058,15 @@ fn optimizer_time_is_linear_in_ja_chain_length() {
         insns.push(Insn::ret_k(0xffff_ffff));
         pktbaffle::optimizer::optimize(&mut insns);
         // The first `ja` now jumps straight to the `ret`; the rest are dead.
+        assert_eq!(insns, [Insn::ja(0), Insn::ret_k(0xffff_ffff)]);
+    });
+
+    // `ja 1` over a `ret`, which leaves a long run of dead instructions behind
+    // the `ret`s: each `ret` used to scan all of it (#202, again after #265).
+    assert_linear("optimize ja/ret chain", 4_000, |n| {
+        let mut insns = [Insn::ja(1), Insn::ret_k(0)].repeat(n);
+        insns.push(Insn::ret_k(0xffff_ffff));
+        pktbaffle::optimizer::optimize(&mut insns);
         assert_eq!(insns, [Insn::ja(0), Insn::ret_k(0xffff_ffff)]);
     });
 }
@@ -2719,5 +2931,52 @@ fn oversized_shift_in_an_edited_ast_is_a_codegen_error() {
             codegen::compile(&expr, LinkType::Ethernet),
             Err(Error::CodegenError { .. })
         ));
+    }
+}
+
+// ── Byte accesses carry their header checks (#131) ───────────────────────────
+// What libpcap 1.10.3 checks before the load (`tcpdump -d`).
+
+/// The terms of an `and` chain.
+fn and_terms(e: &pktbaffle::ast::Expr) -> Vec<&pktbaffle::ast::Primitive> {
+    use pktbaffle::ast::Expr;
+    match e {
+        Expr::And(a, b) => [and_terms(a), and_terms(b)].concat(),
+        Expr::Primitive(p) => vec![p],
+        other => panic!("not an `and` chain: {other:?}"),
+    }
+}
+
+#[test]
+fn byte_access_parses_as_header_checks_and_access() {
+    use pktbaffle::ast::{Layer, Primitive, Proto};
+
+    for (filter, proto, layer) in [
+        ("ip[8] = 64", Proto::Ip, Layer::Net),
+        ("ip6[6] = 6", Proto::Ip6, Layer::Net),
+        ("tcp[13] = 2", Proto::Num(6), Layer::Trans),
+        ("udp[0:2] = 53", Proto::Num(17), Layer::Trans),
+        ("icmp[0] = 8", Proto::Icmp, Layer::Trans),
+    ] {
+        let expr = ast(filter);
+        let terms = and_terms(&expr);
+        assert_eq!(terms[0], &Primitive::Proto(proto), "{filter}");
+        let Some(Primitive::ByteAccess(access)) = terms.last() else {
+            panic!("{filter}: {terms:?}");
+        };
+        assert_eq!(access.layer, layer, "{filter}");
+        // Transport accesses also require "not a later fragment":
+        // ip[6:2] & 0x1fff = 0.
+        if layer == Layer::Trans {
+            assert_eq!(terms.len(), 3, "{filter}");
+            let fragment_check = ast("ip[6:2] & 0x1fff = 0");
+            assert_eq!(terms[1], and_terms(&fragment_check)[1], "{filter}");
+        } else {
+            assert_eq!(terms.len(), 2, "{filter}");
+        }
+    }
+
+    for filter in ["tcp[0:3] = 0", "ip[0:0] = 0", "udp[] = 0", "tcp[13] &"] {
+        assert!(pktbaffle::parse(filter).is_err(), "{filter}");
     }
 }

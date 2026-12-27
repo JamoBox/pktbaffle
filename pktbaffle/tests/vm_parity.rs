@@ -2281,8 +2281,9 @@ fn long_lists_that_only_overflow_before_optimization() {
         (from(121), false),
     ];
     check_list(eth, &src_hosts(120), &frames);
+    // Once for IPv4 and once for ARP and RARP (#140).
     let prog = compile(&src_hosts(86), LinkType::Ethernet, Target::Classic).unwrap();
-    assert!(prog.len() < 100, "{} insns", prog.len());
+    assert_eq!(prog.len(), 2 * 86 + 8);
 
     let proto = |n| {
         let mut p = from(1);
@@ -2336,8 +2337,10 @@ fn check_verdicts<const N: usize>(
         let prog = compile(filter, LinkType::Ethernet, Target::Extended).unwrap();
         let insns = prog.as_extended().unwrap().instructions();
         for (n, (frame, want)) in frames.iter().enumerate() {
-            let got = run_ebpf(insns, frame, Endian::Little) == Ok(Verdict::Match);
-            assert_eq!(got, *want, "eBPF frame {n}: {filter}");
+            for host in [Endian::Little, Endian::Big] {
+                let got = run_ebpf(insns, frame, host) == Ok(Verdict::Match);
+                assert_eq!(got, *want, "eBPF {host:?} frame {n}: {filter}");
+            }
         }
     }
 }
@@ -2382,6 +2385,201 @@ fn qualified_primitives_match_like_libpcap() {
         sctp,
     ];
     check_verdicts(ALL_LINKS, QUALIFIED_VERDICTS, &frames);
+}
+
+// ── Inherited qualifiers (#137) and ARP / RARP addresses (#140) ───────────────
+
+/// The frames of the two tables below. The last is cut before the addresses.
+fn address_frames() -> [Vec<u8>; 11] {
+    let (a, b, x) = ([10, 0, 0, 1], [10, 0, 0, 2], [9, 9, 9, 9]);
+    let rarp = |spa, tpa| {
+        let mut p = eth_arp(spa, tpa);
+        p[12..14].copy_from_slice(&0x8035u16.to_be_bytes());
+        p
+    };
+    let mut loopback6 = [0; 16];
+    loopback6[15] = 1;
+    [
+        tcp(a, x, 1234, 80),
+        tcp(x, b, 443, 1234),
+        tcp(a, b, 1, 2),
+        udp(b, x, 53, 81),
+        tcp([0, 0, 0, 10], [192, 168, 3, 4], 80, 443),
+        eth_arp(a, x),
+        eth_arp(x, b),
+        rarp(b, a),
+        eth_arp([10, 1, 2, 3], [1, 0, 7, 7]),
+        eth_ipv6_tcp(loopback6, IPV6_B, 1234, 80, 0x02),
+        tcp(a, x, 1, 2)[..24].to_vec(),
+    ]
+}
+
+/// libpcap 1.10.3's verdicts (`pcap_compile` + `pcap_offline_filter`, the same
+/// on DLT_EN10MB and DLT_LINUX_SLL) for [`address_frames`].
+#[rustfmt::skip]
+const INHERITED_VERDICTS: &[(&str, [u8; 11])] = &[
+    ("src host 10.0.0.1 or 10.0.0.2", [1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0]),
+    ("dst host 10.0.0.1 or 10.0.0.2", [0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0]),
+    ("ip src host 10.0.0.1 or 10.0.0.2", [1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0]),
+    ("src host 10.0.0.1 or 10.0.0.2 or 9.9.9.9", [1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0]),
+    ("src host ::1 or ::2", [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+    ("src host 10.0.0.1 and not 10.0.0.2", [1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0]),
+    ("not src host 10.0.0.1 or 10.0.0.2", [0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0]),
+    ("src net 10.0.0.0/8 or 192.168.0.0", [1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0]),
+    ("port 80 or 443", [1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0]),
+    ("tcp dst port 80 or 443", [1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]),
+    ("udp port 53 or 5353", [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+    ("port 80 or not 443", [1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0]),
+    ("port 80 and 443", [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+    ("net 9.0.0.0/8 or 192.168.0.0/16", [1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0]),
+    ("net 9.9 or 192.168", [1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0]),
+    ("host 9.9.9.9 or 10.1", [1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 0]),
+    ("host (0.0.0.10 or 10.0.0.2)", [0, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0]),
+    ("host (not 10.0.0.1)", [0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0]),
+    ("port (80 or 443)", [1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0]),
+    ("port 80 or (udp port 53 or 81) or 443", [1, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0]),
+    ("ip proto (6 or 17)", [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1]),
+    ("proto 6 or 1", [1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 1]),
+    ("ether proto 0x800 or 0x806", [1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1]),
+    ("portrange 80-90 or 440-450", [1, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0]),
+    ("portrange (1-5 or 81)", [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0]),
+    ("tcp port 80 or 443 and host 9.9.9.9 or 10.0.0.2", [1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0]),
+];
+
+/// As [`INHERITED_VERDICTS`]. Includes the masks of #158 and #190, and those
+/// of #208, where an empty one reads no address.
+#[rustfmt::skip]
+const ADDRESS_VERDICTS: &[(&str, [u8; 11])] = &[
+    ("host 10.0.0.1", [1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0]),
+    ("src host 10.0.0.1", [1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0]),
+    ("dst host 10.0.0.2", [0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("src and dst host 10.0.0.1", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("net 10.0.0.0/8", [1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0]),
+    ("src net 10.0.0.0/8", [1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0]),
+    ("dst net 10.0.0.0/24", [0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0]),
+    ("not host 10.0.0.1", [0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0]),
+    ("ip host 10.0.0.1", [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("ip net 10.0.0.0/8", [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]),
+    ("arp host 10.0.0.2", [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("arp src net 10.0.0.0/8", [0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0]),
+    ("arp dst host 10.0.0.1 or 10.0.0.2", [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("rarp host 10.0.0.1", [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+    ("rarp net 10", [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+    ("arp and host 10.0.0.1", [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+    ("host 10.0.0.1 and tcp", [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("tcp and not host 10.0.0.1", [0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0]),
+    ("host 10.0.0.1 and 10.0.0.2", [0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0]),
+    ("src host 10.0.0.1 and dst host 10.0.0.2", [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("host 10.0.0.2 and not 10.0.0.1", [0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0]),
+    ("host 10.0.0.1 or 10.0.0.2 or 10.1.2", [1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0]),
+    ("port 80 or host 10.0.0.2 or 9.9.9.9", [1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0]),
+    ("net 10.0", [1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0]),
+    ("net 10.1.2", [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ("net 10.1.0", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("host 10.1", [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ("host 10.1.2", [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ("net 10", [1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0]),
+    ("net 10.0.0.0", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("host 10", [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+    ("src host 10", [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+    ("net 256", [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ("net 65536", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("net 0.0.0.0/0", [1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1]),
+    ("src net 0.0.0.0/0", [1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1]),
+    ("arp net 0.0.0.0/0", [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0]),
+    ("not net 0.0.0.0/0", [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+    ("net ::/0", [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+    ("net 10.1/24", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("net 10.0.0.0 mask 255.0.255.0", [1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0]),
+];
+
+const FRAMED: &[LinkType] = &[LinkType::Ethernet, LinkType::LinuxSll];
+
+#[test]
+fn inherited_qualifiers_match_like_libpcap() {
+    check_verdicts(FRAMED, INHERITED_VERDICTS, &address_frames());
+}
+
+#[test]
+fn hosts_and_nets_match_arp_and_rarp_like_libpcap() {
+    check_verdicts(FRAMED, ADDRESS_VERDICTS, &address_frames());
+}
+
+/// ARP behind a tag or in a PPPoE session, but not in MPLS, which has no
+/// ethertype. Verdicts from libpcap 1.10.3 on DLT_EN10MB.
+#[test]
+fn hosts_match_arp_behind_encapsulations_like_libpcap() {
+    let [ip, _, _, _, _, arp, _, rarp, ..] = address_frames();
+    let tag = |f: &[u8]| [&f[..12], &[0x81, 0, 0, 5], &f[12..]].concat();
+    let label = [0x88, 0x47, 0, 0, 0x51, 0x40];
+    let ppp = |proto: [u8; 2]| [&[0x88, 0x64, 0x11, 0, 0, 5, 0, 0x2a], &proto[..]].concat();
+    let frames = [
+        tag(&ip),
+        tag(&arp),
+        tag(&rarp),
+        arp.clone(),
+        [&ip[..12], &label, &ip[14..]].concat(),
+        [&ip[..12], &ppp([0, 0x21]), &ip[14..]].concat(),
+        tag(&tag(&arp)),
+        [&arp[..12], &ppp([8, 6]), &arp[14..]].concat(),
+    ];
+    #[rustfmt::skip]
+    let table = [
+        ("vlan and host 10.0.0.1", [1, 1, 1, 0, 0, 0, 0, 0]),
+        ("vlan and host 10.0.0.2 or 9.9.9.9", [1, 1, 1, 0, 0, 0, 0, 0]),
+        ("vlan 5 and arp host 10.0.0.1", [0, 1, 0, 0, 0, 0, 0, 0]),
+        ("vlan and not host 10.0.0.1", [0, 0, 0, 0, 0, 0, 1, 0]),
+        ("vlan and vlan and host 10.0.0.1", [0, 0, 0, 0, 0, 0, 1, 0]),
+        ("host 10.0.0.1 or (vlan and host 10.0.0.1)", [1, 1, 1, 1, 0, 0, 0, 0]),
+        ("mpls and host 10.0.0.1", [0, 0, 0, 0, 1, 0, 0, 0]),
+        ("mpls and net 10 or 11", [0, 0, 0, 0, 1, 0, 0, 0]),
+        ("pppoes and host 10.0.0.1", [0, 0, 0, 0, 0, 1, 0, 1]),
+        ("pppoes and arp host 10.0.0.1", [0, 0, 0, 0, 0, 0, 0, 1]),
+    ];
+    check_verdicts(&[LinkType::Ethernet], &table, &frames);
+}
+
+/// #208: with an empty mask nothing is read past the ethertype. libpcap 1.10.3
+/// matches all of these, cut right after the ethertype and in the header.
+#[test]
+fn empty_masks_match_truncated_packets() {
+    for (f, frame) in [
+        ("net 0.0.0.0/0", tcp([1; 4], [2; 4], 1, 2)),
+        ("net 0.0.0.0/0", eth_arp([1; 4], [2; 4])),
+        ("net ::/0", eth_ipv6_tcp(IPV6_A, IPV6_B, 1, 2, 0x02)),
+    ] {
+        let short = [14, 20].map(|n| frame[..n].to_vec());
+        check_verdicts(&[LinkType::Ethernet], &[(f, [1, 1])], &short);
+    }
+}
+
+/// libpcap 1.10.3 on DLT_RAW: `arp` is never true, so a filter that needs it
+/// is an error and any other goes on without it.
+#[test]
+fn arp_is_never_true_on_rawip() {
+    let (a, x) = ([10, 0, 0, 1], [9, 9, 9, 9]);
+    let frames = [tcp(a, x, 1, 2), udp(x, a, 1, 2)].map(|f| f[14..].to_vec());
+    for (f, want) in [
+        ("host 10.0.0.1", [true, true]),
+        ("src host 10.0.0.1", [true, false]),
+        ("not arp host 10.0.0.1", [true, true]),
+        (
+            "ip src host 10.0.0.1 or arp dst host 10.0.0.1",
+            [true, false],
+        ),
+        ("arp host 10.0.0.1 or tcp", [true, false]),
+    ] {
+        let prog = compile(f, LinkType::RawIp, Target::Classic).unwrap();
+        let got = frames
+            .clone()
+            .map(|p| prog.as_classic().unwrap().matches(&p));
+        assert_eq!(got, want, "{f}");
+    }
+    for f in ["arp", "arp host 10.0.0.1", "rarp net 10 or 11"] {
+        for target in [Target::Classic, Target::Extended] {
+            assert!(compile(f, LinkType::RawIp, target).is_err(), "{f}");
+        }
+    }
 }
 
 // ── The protocol goes before the direction (#204) ────────────────────────────
@@ -2641,6 +2839,153 @@ fn double_equals_and_inclusive_lengths() {
                 let got = pktbaffle::vm::run(p.instructions(), &frame);
                 assert_eq!(got, want, "{filter} on {link:?}");
             }
+        }
+    }
+}
+
+// ── Every and / or / not combination of three primitives (#128) ──────────────
+
+/// Verdicts of libpcap 1.10.3 for each filter the loops below build with `and`
+/// / `or`, in loop order: two hex digits per filter, bit `i` set if packet `i`
+/// matched. Made once with `pcap_compile` (optimize = 1) and
+/// `pcap_offline_filter` on these eight packets; DLT_EN10MB, DLT_RAW and
+/// DLT_LINUX_SLL gave the same string. CI has no libpcap, so it is pinned here.
+const AND_OR_NOT_VERDICTS: &str = concat!(
+    "8020401008020401f8f2f4f18f2f4f1fe0b0d0700e0b0d07fefbfdf7efbfdf7f",
+    "8020080240100401eabaaeabd5755d57a8a28a2a54514515fefbefbffdf7df7f",
+    "8040201008040201f8f4f2f18f4f2f1fe0d0b0700e0d0b07fefdfbf7efdfbf7f",
+    "8040080420100201ecdccecdb3733b37c8c48c4c32312313fefdefdffbf7bf7f",
+    "8008200240041001eaaebaabd55d7557a88aa22a54455115feeffbbffddff77f",
+    "8008400420021001eccedccdb33b7337c88cc44c32233113feeffddffbbff77f",
+);
+
+/// All 3! orders of three independent primitives, every `and` / `or` /
+/// juxtaposition between them and every placing of `not`, on the eight packets
+/// that give the primitives every combination of truth values.
+///
+/// libpcap rejects juxtaposed primitives as a syntax error, so it has no
+/// verdict for them: where pktbaffle accepts one (#179) it must mean `and`.
+#[test]
+fn and_or_juxtaposition_not_combinations_match_libpcap() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+
+    // Packet `i`: bit 2 = IPv6, bit 1 = UDP (else TCP), bit 0 = port 80.
+    let packets: Vec<Vec<u8>> = (0..8)
+        .map(|i| {
+            let port = if i & 1 != 0 { 80 } else { 22 };
+            match (i & 4 != 0, i & 2 != 0) {
+                (false, false) => tcp(IP_A, IP_B, 1234, port),
+                (false, true) => udp(IP_A, IP_B, 1234, port),
+                (true, false) => eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, port, 0x02),
+                (true, true) => eth_ipv6_udp(IPV6_A, IPV6_B, 1234, port),
+            }
+        })
+        .collect();
+    let links: Vec<(LinkType, Vec<Vec<u8>>)> = vec![
+        (LinkType::Ethernet, packets.clone()),
+        (
+            LinkType::RawIp,
+            packets.iter().map(|p| p[14..].to_vec()).collect(),
+        ),
+        (
+            LinkType::LinuxSll,
+            packets
+                .iter()
+                .map(|p| {
+                    let mut sll = vec![0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0];
+                    sll.extend_from_slice(&p[12..]);
+                    sll
+                })
+                .collect(),
+        ),
+    ];
+
+    const PRIMITIVES: [&str; 3] = ["udp", "port 80", "ip6"];
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    // `""` is juxtaposition.
+    const OPERATORS: [&str; 3] = ["and", "or", ""];
+
+    let mut bad = Vec::new();
+    let mut checked = 0;
+    for (order_index, order) in ORDERS.into_iter().enumerate() {
+        for (first, op1) in OPERATORS.into_iter().enumerate() {
+            for (second, op2) in OPERATORS.into_iter().enumerate() {
+                for nots in 0..8 {
+                    let [a, b, c] = std::array::from_fn(|i| {
+                        let not = if nots >> i & 1 != 0 { "not " } else { "" };
+                        format!("{not}{}", PRIMITIVES[order[i]])
+                    });
+                    // `udp port 80` side by side is one qualified primitive,
+                    // not juxtaposition, and libpcap rejects `ip6 port 80`.
+                    let qualifies = |left: &str, op: &str, right: &str| {
+                        op.is_empty()
+                            && (left.ends_with("udp") || left.ends_with("ip6"))
+                            && right == "port 80"
+                    };
+                    if qualifies(&a, op1, &b) || qualifies(&b, op2, &c) {
+                        continue;
+                    }
+                    let filter = format!("{a} {op1} {b} {op2} {c}");
+                    // Juxtaposition reads the table's `and` entry.
+                    let (first, second) = (usize::from(first == 1), usize::from(second == 1));
+                    let at = 2 * (((order_index * 2 + first) * 2 + second) * 8 + nots);
+                    let want = u8::from_str_radix(&AND_OR_NOT_VERDICTS[at..at + 2], 16).unwrap();
+                    for (link, packets) in &links {
+                        let (cbpf, ebpf) = match (
+                            compile(&filter, *link, Target::Classic),
+                            compile(&filter, *link, Target::Extended),
+                        ) {
+                            (Ok(c), Ok(e)) => (c, e),
+                            _ if op1.is_empty() || op2.is_empty() => continue,
+                            (c, e) => panic!("{filter:?} {link:?}: {:?} {:?}", c.err(), e.err()),
+                        };
+                        checked += 1;
+                        let insns = ebpf.as_extended().unwrap().instructions();
+                        let mut got = (0u8, 0u8);
+                        for (i, packet) in packets.iter().enumerate() {
+                            got.0 |= u8::from(pktbaffle::vm::run(cbpf.instructions(), packet)) << i;
+                            let e = run_ebpf(insns, packet, Endian::Little) == Ok(Verdict::Match);
+                            got.1 |= u8::from(e) << i;
+                        }
+                        if got != (want, want) {
+                            bad.push(format!(
+                                "{filter:?} {link:?}: want {want:02x}, cBPF {:02x}, eBPF {:02x}",
+                                got.0, got.1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked >= 6 * 4 * 8 * 3, "only {checked} checked");
+    assert!(
+        bad.is_empty(),
+        "{} differ:\n{}",
+        bad.len(),
+        bad[..bad.len().min(20)].join("\n")
+    );
+}
+
+// ── `!` / `not` chains around the old depth limit (#135) ─────────────────────
+
+/// libpcap 1.10.3 gives an even chain the verdicts of `tcp` and an odd one
+/// those of `not tcp`.
+#[test]
+fn not_chains_keep_their_parity() {
+    let packets = [tcp(IP_A, IP_B, 1234, 80), udp(IP_A, IP_B, 1234, 53)];
+    for n in [2, 3, 255, 256, 257] {
+        for not in ["!", "not "] {
+            let filter = format!("{}tcp", not.repeat(n));
+            let got = packets.each_ref().map(|p| run_filter(&filter, p));
+            assert_eq!(got, [n % 2 == 0, n % 2 != 0], "{not:?} x {n}");
         }
     }
 }

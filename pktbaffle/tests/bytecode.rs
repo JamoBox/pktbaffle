@@ -770,3 +770,170 @@ fn display_program_ja_is_absolute() {
     let s = prog.as_classic().unwrap().to_string();
     assert!(s.contains("(008) ja       12"), "got: {s}");
 }
+
+/// `tcp[13] & 2 != 0` and friends on RawIp and LinuxSll (#131): the version or
+/// EtherType, the protocol and the fragment offset are all checked before the
+/// load. libpcap 1.10.3 emits the same checks and loads (`tcpdump -d`); it uses
+/// `jset` for some `and` + `jeq` pairs.
+#[test]
+fn byte_access_guards_on_raw_ip_and_linux_sll() {
+    let prog = |f, link| {
+        compile(f, link, Target::Classic)
+            .unwrap()
+            .instructions()
+            .to_vec()
+    };
+    assert_eq!(
+        prog("ip[8] = 64", LinkType::RawIp),
+        vec![
+            insn(LDB_ABS, 0, 0, 0),
+            insn(AND_K, 0, 0, 0xf0),
+            insn(JEQ_K, 0, 3, 0x40),
+            insn(LDB_ABS, 0, 0, 8),
+            insn(JEQ_K, 0, 1, 0x40),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("ip6[6] = 6", LinkType::RawIp),
+        vec![
+            insn(LDB_ABS, 0, 0, 0),
+            insn(AND_K, 0, 0, 0xf0),
+            insn(JEQ_K, 0, 3, 0x60),
+            insn(LDB_ABS, 0, 0, 6),
+            insn(JEQ_K, 0, 1, 6),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("tcp[13] & 2 != 0", LinkType::RawIp),
+        vec![
+            insn(LDB_ABS, 0, 0, 0),
+            insn(AND_K, 0, 0, 0xf0),
+            insn(JEQ_K, 0, 10, 0x40),
+            insn(LDB_ABS, 0, 0, 9),
+            insn(JEQ_K, 0, 8, 6),
+            insn(LDH_ABS, 0, 0, 6),
+            insn(AND_K, 0, 0, 0x1fff),
+            insn(JEQ_K, 0, 5, 0),
+            insn(LDX_MSH, 0, 0, 0),
+            insn(LDB_IND, 0, 0, 13),
+            insn(AND_K, 0, 0, 2),
+            insn(JEQ_K, 1, 0, 0),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("udp[0:2] = 53", LinkType::RawIp),
+        vec![
+            insn(LDB_ABS, 0, 0, 0),
+            insn(AND_K, 0, 0, 0xf0),
+            insn(JEQ_K, 0, 9, 0x40),
+            insn(LDB_ABS, 0, 0, 9),
+            insn(JEQ_K, 0, 7, 17),
+            insn(LDH_ABS, 0, 0, 6),
+            insn(AND_K, 0, 0, 0x1fff),
+            insn(JEQ_K, 0, 4, 0),
+            insn(LDX_MSH, 0, 0, 0),
+            insn(LDH_IND, 0, 0, 0),
+            insn(JEQ_K, 0, 1, 53),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("icmp[0] = 8", LinkType::RawIp),
+        vec![
+            insn(LDB_ABS, 0, 0, 0),
+            insn(AND_K, 0, 0, 0xf0),
+            insn(JEQ_K, 0, 9, 0x40),
+            insn(LDB_ABS, 0, 0, 9),
+            insn(JEQ_K, 0, 7, 1),
+            insn(LDH_ABS, 0, 0, 6),
+            insn(AND_K, 0, 0, 0x1fff),
+            insn(JEQ_K, 0, 4, 0),
+            insn(LDX_MSH, 0, 0, 0),
+            insn(LDB_IND, 0, 0, 0),
+            insn(JEQ_K, 0, 1, 8),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("ip[8] = 64", LinkType::LinuxSll),
+        vec![
+            insn(LDH_ABS, 0, 0, 14),
+            insn(JEQ_K, 0, 3, 0x0800),
+            insn(LDB_ABS, 0, 0, 24),
+            insn(JEQ_K, 0, 1, 0x40),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("ip6[6] = 6", LinkType::LinuxSll),
+        vec![
+            insn(LDH_ABS, 0, 0, 14),
+            insn(JEQ_K, 0, 3, 0x86dd),
+            insn(LDB_ABS, 0, 0, 22),
+            insn(JEQ_K, 0, 1, 6),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("tcp[13] & 2 != 0", LinkType::LinuxSll),
+        vec![
+            insn(LDH_ABS, 0, 0, 14),
+            insn(JEQ_K, 0, 10, 0x0800),
+            insn(LDB_ABS, 0, 0, 25),
+            insn(JEQ_K, 0, 8, 6),
+            insn(LDH_ABS, 0, 0, 22),
+            insn(AND_K, 0, 0, 0x1fff),
+            insn(JEQ_K, 0, 5, 0),
+            insn(LDX_MSH, 0, 0, 16),
+            insn(LDB_IND, 0, 0, 29),
+            insn(AND_K, 0, 0, 2),
+            insn(JEQ_K, 1, 0, 0),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("udp[0:2] = 53", LinkType::LinuxSll),
+        vec![
+            insn(LDH_ABS, 0, 0, 14),
+            insn(JEQ_K, 0, 9, 0x0800),
+            insn(LDB_ABS, 0, 0, 25),
+            insn(JEQ_K, 0, 7, 17),
+            insn(LDH_ABS, 0, 0, 22),
+            insn(AND_K, 0, 0, 0x1fff),
+            insn(JEQ_K, 0, 4, 0),
+            insn(LDX_MSH, 0, 0, 16),
+            insn(LDH_IND, 0, 0, 16),
+            insn(JEQ_K, 0, 1, 53),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+    assert_eq!(
+        prog("icmp[0] = 8", LinkType::LinuxSll),
+        vec![
+            insn(LDH_ABS, 0, 0, 14),
+            insn(JEQ_K, 0, 9, 0x0800),
+            insn(LDB_ABS, 0, 0, 25),
+            insn(JEQ_K, 0, 7, 1),
+            insn(LDH_ABS, 0, 0, 22),
+            insn(AND_K, 0, 0, 0x1fff),
+            insn(JEQ_K, 0, 4, 0),
+            insn(LDX_MSH, 0, 0, 16),
+            insn(LDB_IND, 0, 0, 16),
+            insn(JEQ_K, 0, 1, 8),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
+}
