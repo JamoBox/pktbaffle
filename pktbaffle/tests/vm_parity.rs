@@ -2162,3 +2162,53 @@ fn dst_first_qualifiers_have_libpcap_verdicts() {
         .map(|(dst, src)| eth_ipv4_tcp(dst, src, IP_A, IP_B, 1234, 80, 0x02, 0));
     check_verdicts(&[LinkType::Ethernet], ETHER_DST_FIRST_VERDICTS, &frames);
 }
+
+// ── Numeric field bounds (#161) ──────────────────────────────────────────────
+// The largest values that fit; tests/integration.rs has the rejected ones.
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`].
+const MAX_PROTO_VERDICTS: &[(&str, [u8; 5])] = &[
+    ("proto 255", [1, 1, 0, 0, 0]),
+    ("ip proto 255", [1, 0, 0, 0, 0]),
+    ("proto 6", [0, 0, 1, 1, 0]),
+    ("proto 0", [0, 0, 0, 0, 1]),
+];
+
+/// The same on DLT_EN10MB only.
+const MAX_LINK_VERDICTS: &[(&str, [u8; 6])] = &[
+    ("vlan 4095", [1, 0, 0, 0, 0, 0]),
+    ("vlan 100", [0, 1, 0, 0, 0, 0]),
+    ("mpls 1048575", [0, 0, 1, 0, 0, 0]),
+    ("mpls 100", [0, 0, 0, 1, 0, 0]),
+    ("ether proto 65535", [0, 0, 0, 0, 1, 0]),
+    ("ether proto 0x800", [0, 0, 0, 0, 0, 1]),
+];
+
+#[test]
+fn largest_numeric_fields_match_like_libpcap() {
+    let frame = |ethertype: u16, payload: Vec<u8>| {
+        [vec![0; 12], ethertype.to_be_bytes().to_vec(), payload].concat()
+    };
+    let frames = [
+        frame(ETHERTYPE_IPV4, ip_packet(false, None, 255)),
+        frame(ETHERTYPE_IPV6, ip_packet(true, None, 255)),
+        frame(ETHERTYPE_IPV4, ip_packet(false, None, 6)),
+        frame(ETHERTYPE_IPV6, ip_packet(true, None, 6)),
+        frame(ETHERTYPE_IPV4, ip_packet(false, None, 0)),
+    ];
+    check_verdicts(ALL_LINKS, MAX_PROTO_VERDICTS, &frames);
+
+    let mpls = |label: u32| {
+        let entry = (label << 12 | 0x100 | 64).to_be_bytes().to_vec();
+        frame(0x8847, [entry, ip_packet(false, None, 6)].concat())
+    };
+    let frames = [
+        eth_vlan_ipv4_tcp(4095, IP_A, IP_B, 1234, 80, 0x02),
+        eth_vlan_ipv4_tcp(100, IP_A, IP_B, 1234, 80, 0x02),
+        mpls(0xfffff),
+        mpls(100),
+        frame(0xffff, vec![0; 40]),
+        tcp(IP_A, IP_B, 1234, 80),
+    ];
+    check_verdicts(&[LinkType::Ethernet], MAX_LINK_VERDICTS, &frames);
+}
