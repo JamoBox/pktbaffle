@@ -17,9 +17,10 @@ pub enum Error {
     /// it was malformed (`08`, `0x`, over 32 bits, `10.0.0.256`); the message
     /// names the literal and where it starts.
     ParseError { message: String },
-    /// The filter is grammatically valid but cannot be expressed in BPF —
-    /// for example, `inbound`/`outbound` direction primitives are not
-    /// representable in standard BPF bytecode.
+    /// The filter is grammatically valid but there is no program for it with
+    /// this link type and target: for example `mpls` on
+    /// [`LinkType::RawIp`](crate::LinkType::RawIp), or a classic program over
+    /// [`BPF_MAXINSNS`](crate::bpf::BPF_MAXINSNS).
     CodegenError { message: String },
 }
 

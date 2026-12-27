@@ -239,7 +239,7 @@ let mut cap = Capture::live("eth0")
     .open()?;
 ```
 
-On Linux, compile a live filter that contains `vlan` with `pktbaffle::codegen::compile_linux_live`, as `.filter()` does: the kernel removes the VLAN tag from the frames it receives, and only that program looks for it in the packet metadata.
+On Linux, compile a live filter that contains `vlan`, `inbound` or `outbound` with `pktbaffle::codegen::compile_linux_live`, as `.filter()` does: the kernel keeps the direction and the VLAN tag of received frames in packet metadata, and only that program looks there.
 
 This is useful when you want to compile the filter once and reuse it across multiple captures, or when you build the `bpf::Program` by hand.
 
@@ -910,6 +910,7 @@ tcp and port 22                    # SSH
 not port 22                        # everything except SSH
 (port 80 or port 443) and tcp      # web traffic
 vlan 100                           # VLAN 100
+inbound and tcp                    # TCP not sent by this host (live on Linux only)
 tcp[tcpflags] & tcp-syn != 0       # SYN packets (new connections)
 len > 1200                         # large packets
 ether host aa:bb:cc:dd:ee:ff       # specific MAC address

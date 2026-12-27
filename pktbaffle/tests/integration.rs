@@ -479,18 +479,21 @@ fn sctp_port() {
     last_two_are_ret(&p);
 }
 
-// ── inbound / outbound error ─────────────────────────────────────────────────
+// ── inbound / outbound (#178) ────────────────────────────────────────────────
 
 #[test]
-fn inbound_is_codegen_error() {
-    let r = compile("inbound", LinkType::Ethernet, Target::Classic);
-    assert!(r.is_err());
-}
-
-#[test]
-fn outbound_is_codegen_error() {
-    let r = compile("outbound", LinkType::Ethernet, Target::Classic);
-    assert!(r.is_err());
+fn inbound_and_outbound_parse() {
+    for (filter, tree) in [
+        ("inbound", "Primitive(Inbound)"),
+        ("not inbound", "Not(Primitive(Inbound))"),
+        (
+            "ip and outbound",
+            "And(Primitive(Proto(Ip)), Primitive(Outbound))",
+        ),
+    ] {
+        let expr = pktbaffle::parse(filter).unwrap();
+        assert_eq!(format!("{expr:?}"), tree);
+    }
 }
 
 // ── and/or precedence (#128) ──────────────────────────────────────────────────

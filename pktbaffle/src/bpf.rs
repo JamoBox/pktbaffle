@@ -73,6 +73,9 @@ pub const BPF_DROP: u32 = 0;
 /// (`net.core.optmem_max`).
 pub const BPF_MAXINSNS: usize = 4096;
 
+/// `SKF_AD_OFF + SKF_AD_PKTTYPE`: a load here gives the `PACKET_*` type of the
+/// packet, which Linux keeps in its metadata.
+pub(crate) const SKF_AD_PKTTYPE: u32 = 0xffff_f000 + 4;
 /// `SKF_AD_OFF + SKF_AD_VLAN_TAG`: a load here gives the VLAN tag that Linux
 /// moved from the packet to its metadata.
 pub(crate) const SKF_AD_VLAN_TAG: u32 = 0xffff_f000 + 44;
@@ -365,6 +368,7 @@ fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> 
             };
             match mode {
                 // `tcpdump -d` has these names too.
+                BPF_ABS if k == SKF_AD_PKTTYPE => write!(f, "{:<8} [type]", mnem),
                 BPF_ABS if k == SKF_AD_VLAN_TAG => write!(f, "{:<8} [vlan_tci]", mnem),
                 BPF_ABS if k == SKF_AD_VLAN_TAG_PRESENT => write!(f, "{:<8} [vlanp]", mnem),
                 BPF_ABS => write!(f, "{:<8} [{}]", mnem, k),

@@ -171,9 +171,12 @@ pub enum Primitive {
     Ip6ProtoChain(u8),
     /// Packet length comparison: `len relop value`; also used for `less` and `greater`.
     Len { op: CmpOp, value: u32 },
-    /// Inbound direction — not expressible in standard BPF; codegen returns an error.
+    /// Not sent by this host. The direction is in the
+    /// [`LinkType::LinuxSll`](crate::LinkType::LinuxSll) header; for the other
+    /// link types it is only in the metadata of a Linux socket, which
+    /// [`compile_linux_live`](crate::codegen::compile_linux_live) can read.
     Inbound,
-    /// Outbound direction — not expressible in standard BPF; codegen returns an error.
+    /// Sent by this host. As [`Inbound`](Self::Inbound).
     Outbound,
     /// Raw byte access comparison: `proto[offset:size] op value`.
     ByteAccess(ByteAccess),

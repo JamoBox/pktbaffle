@@ -1,4 +1,5 @@
-//! `vlan` filters on live Linux sockets (issue #143).
+//! Filters on live Linux sockets that need packet metadata: `vlan`, `inbound`
+//! and `outbound` (issues #143 and #178).
 //!
 //! A tagged frame sent on `lo` is captured twice: as sent, with the tag in the
 //! data, and as received, after the kernel moved the tag to the metadata.
@@ -29,7 +30,7 @@ fn frame(vid: Option<u8>) -> Vec<u8> {
 
 fn injector() -> Option<Injector> {
     Injector::on_interface("lo")
-        .map_err(|e| eprintln!("skipping live vlan test: cannot inject on lo ({e})"))
+        .map_err(|e| eprintln!("skipping live metadata test: cannot inject on lo ({e})"))
         .ok()
 }
 
@@ -43,7 +44,7 @@ fn ring() -> RingConfig {
 /// Copies delivered of a frame in VLAN 100, one in VLAN 200 and an untagged
 /// one, as libpcap 1.10.3 delivers them for the same filter.
 #[test]
-fn vlan_filters_match_sent_and_received_frames() {
+fn filters_match_sent_and_received_frames() {
     let _lo = LO.lock().unwrap_or_else(|e| e.into_inner());
     let Some(tx) = injector() else { return };
     for (filter, want) in [
@@ -54,6 +55,10 @@ fn vlan_filters_match_sent_and_received_frames() {
         ("vlan 100 and udp port 45873", [2, 0, 0]),
         ("vlan and udp[0:2] = 45873", [2, 2, 0]),
         ("vlan and ip[9] = 6", [0, 0, 0]),
+        ("inbound", [1, 1, 1]),
+        ("outbound and udp", [0, 0, 1]),
+        ("vlan 100 and inbound", [1, 0, 0]),
+        ("not (outbound or vlan)", [0, 0, 1]),
     ] {
         for ring in [None, Some(ring())] {
             let mmap = ring.is_some();

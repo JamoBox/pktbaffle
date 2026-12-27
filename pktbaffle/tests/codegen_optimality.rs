@@ -1189,14 +1189,19 @@ fn ebpf_instruction_count_baselines() {
 // §11 Error Paths
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Only the cooked header has the direction in the packet data. The error says
+/// where else to find it. libpcap 1.10.3 rejects these for a capture file too.
 #[test]
-fn inbound_returns_error() {
-    compile_err("inbound", LinkType::Ethernet);
-}
-
-#[test]
-fn outbound_returns_error() {
-    compile_err("outbound", LinkType::Ethernet);
+fn direction_without_metadata_returns_error() {
+    for filter in ["inbound", "outbound", "tcp and not inbound"] {
+        for link in [LinkType::Ethernet, LinkType::RawIp] {
+            for target in [Target::Classic, Target::Extended] {
+                let e = compile(filter, link, target).unwrap_err().to_string();
+                assert!(e.contains("Linux socket metadata"), "{e}");
+                assert!(e.contains("compile_linux_live"), "{e}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2242,13 +2247,6 @@ fn src_host_leading_double_colon_ipv6_compiles() {
         "src host ::1 should compile: {:?}",
         result.err()
     );
-}
-
-/// `inbound` and `outbound` are unsupported in cBPF; must return Err.
-#[test]
-fn inbound_outbound_return_errors() {
-    assert!(compile("inbound", LinkType::Ethernet, Target::Classic).is_err());
-    assert!(compile("outbound", LinkType::Ethernet, Target::Classic).is_err());
 }
 
 /// `ether port` is invalid (Ethernet has no ports) — must return Err.

@@ -84,9 +84,10 @@ impl CaptureBuilder {
 
     /// Attach a pre-compiled cBPF program.
     ///
-    /// For a live capture on Linux whose filter contains `vlan`, compile it
-    /// with [`pktbaffle::codegen::compile_linux_live`], as [`filter`](Self::filter)
-    /// does; for anything else, with [`pktbaffle::compile`].
+    /// For a live capture on Linux whose filter contains `vlan`, `inbound` or
+    /// `outbound`, compile it with [`pktbaffle::codegen::compile_linux_live`],
+    /// as [`filter`](Self::filter) does; for anything else, with
+    /// [`pktbaffle::compile`].
     pub fn filter_program(mut self, program: pktbaffle::bpf::Program) -> Self {
         self.filter = Some(FilterSpec::Program(program));
         self
@@ -306,9 +307,10 @@ impl Capture {
 
 /// The program for `spec`, to attach to a live capture or to run on a file.
 ///
-/// Live on Linux, `vlan` has to look in the kernel's packet metadata, which is
-/// where a received frame's outermost tag is. Other kernels have no such
-/// metadata for a filter to read, and neither do files.
+/// Live on Linux, `vlan`, `inbound` and `outbound` have to look in the kernel's
+/// packet metadata, which is where the direction and a received frame's
+/// outermost tag are. Other kernels have no such metadata for a filter to read,
+/// and neither do files.
 pub(crate) fn compile_filter(
     spec: Option<FilterSpec>,
     link: LinkType,
