@@ -285,6 +285,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The parser now accepts both qualifier orders like libpcap and rejects the
   dangling forms `src and host ...` and `src or port ...`, which it previously
   treated as plain `src`.
+- **Out-of-range `vlan`, `mpls`, `proto` and `ether proto` numbers are rejected**
+  (#161). The parser narrowed these numbers with unchecked casts, so
+  `vlan 65636` became `vlan 100` and `proto 262` became `proto 6`. Values above
+  the field maximum now return a parse error, for `proto N` as for `ip proto N`.
 
 ### Added
 
