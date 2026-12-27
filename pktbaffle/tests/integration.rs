@@ -1153,6 +1153,10 @@ const OFFSET_OVERFLOW_FILTERS: &[&str] = &[
     "ip[1<<62<<1] = 0",
     // RHS byte-load goes through the same folder.
     "ip[0] = ip[(1<<63)/-1]",
+    // The same with shifts of at most 31, which reach the folder (#205).
+    "ip[1<<31<<31<<1] = 0",
+    "ip[(-(1<<31<<31)*2)/-1] = 0",
+    "ip[0-(1<<20<<20)] = 0",
     // Out of i32 range and negative: `v as i32` used to truncate this to 0.
     "ip[0-(1<<40)] = 0",
     "ip[-(1<<40)] = 0",
@@ -1189,7 +1193,8 @@ fn offset_expr_valid_forms_unchanged_by_overflow_checks() {
         ("ip[8/2] = 0", "ip[4] = 0"),
         ("ip[-4/-2+2] = 0", "ip[4] = 0"),
         ("ip[(1<<30)/(1<<29)] = 0", "ip[2] = 0"),
-        ("ip[-(1<<62)/-(1<<61)] = 0", "ip[2] = 0"),
+        // Unsigned in libpcap 1.10.3, which reads `ip[0]` (#186).
+        ("ip[-(1<<30)/-(1<<29)] = 0", "ip[2] = 0"),
     ] {
         assert_eq!(
             eth_prog(expr).instructions(),
@@ -2540,5 +2545,85 @@ fn numeric_field_boundaries_still_compile() {
 fn bare_proto_rejects_protocol_names() {
     for f in ["proto tcp", "proto udp", "proto icmp", "proto ah"] {
         assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
+    }
+}
+
+/// Every numeric field accepts its maximum and names the field, the value and
+/// the maximum when rejecting more. (The lexer rejects numbers over 32 bits.)
+#[test]
+fn every_numeric_field_is_bounded() {
+    for (prefix, what, max) in [
+        ("vlan", "VLAN tag", 4095u64),
+        ("mpls", "MPLS label", 0xf_ffff),
+        ("pppoes", "PPPoE session number", 0xffff),
+        ("proto", "IP protocol number", 0xff),
+        ("ip proto", "IP protocol number", 0xff),
+        ("ip6 proto", "IP protocol number", 0xff),
+        ("ip protochain", "IP protocol number", 0xff),
+        ("ether proto", "EtherType", 0xffff),
+        ("port", "port number", 0xffff),
+        ("tcp dst port", "port number", 0xffff),
+        ("portrange 1-", "port number", 0xffff),
+        ("net 0.0.0.0/", "IPv4 prefix length", 32),
+        ("net ::/", "IPv6 prefix length", 128),
+    ] {
+        let f = format!("{prefix} {max}");
+        assert!(pktbaffle::parse(&f).is_ok(), "{f:?} must parse");
+        for n in [max + 1, 0xffff_ffff] {
+            let f = format!("{prefix} {n}");
+            let err = pktbaffle::parse(&f).expect_err(&f).to_string();
+            let want = format!("{what} {n} greater than maximum {max}");
+            assert!(err.contains(&want), "{f:?}: {err}");
+        }
+    }
+}
+
+// ── Reversed portrange bounds (#153) ──────────────────────────────────────────
+// libpcap 1.10.3 swaps `portrange LO-HI` when LO > HI; every spelling shares
+// `parse_portrange`.
+
+#[test]
+fn reversed_portrange_bounds_are_swapped() {
+    for (reversed, sorted) in [
+        ("portrange 100-50", "portrange 50-100"),
+        ("src portrange 100-50", "src portrange 50-100"),
+        ("dst portrange 2032-1000", "dst portrange 1000-2032"),
+        ("tcp portrange 90-60", "tcp portrange 60-90"),
+        ("udp src portrange 2000-1000", "udp src portrange 1000-2000"),
+        ("tcp dst portrange 65535-0", "tcp dst portrange 0-65535"),
+    ] {
+        assert_eq!(ast(reversed), ast(sorted), "{reversed:?} vs {sorted:?}");
+        let classic_rev = compile(reversed, LinkType::Ethernet, Target::Classic).unwrap();
+        let classic_sorted = compile(sorted, LinkType::Ethernet, Target::Classic).unwrap();
+        assert_eq!(
+            classic_rev.instructions(),
+            classic_sorted.instructions(),
+            "{reversed:?} vs {sorted:?} on Classic"
+        );
+        let extended_rev = compile(reversed, LinkType::Ethernet, Target::Extended).unwrap();
+        let extended_sorted = compile(sorted, LinkType::Ethernet, Target::Extended).unwrap();
+        assert_eq!(
+            extended_rev.as_extended().unwrap().instructions(),
+            extended_sorted.as_extended().unwrap().instructions(),
+            "{reversed:?} vs {sorted:?} on Extended"
+        );
+    }
+}
+
+#[test]
+fn oversized_shift_in_an_edited_ast_is_a_codegen_error() {
+    use pktbaffle::{ast, codegen, Error};
+
+    for op in ["<<", ">>"] {
+        let mut expr = pktbaffle::parse(&format!("ether[0] {op} 31 = 0")).unwrap();
+        assert!(codegen::compile(&expr, LinkType::Ethernet).is_ok());
+        let ast::Expr::Primitive(ast::Primitive::ByteAccess(access)) = &mut expr else {
+            panic!("not a byte access: {expr:?}");
+        };
+        access.alu_ops[0].1 = 32;
+        assert!(matches!(
+            codegen::compile(&expr, LinkType::Ethernet),
+            Err(Error::CodegenError { .. })
+        ));
     }
 }

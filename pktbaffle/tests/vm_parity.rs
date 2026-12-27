@@ -227,6 +227,27 @@ fn portrange_rejects_when_both_ports_below_range() {
     assert!(!run_filter("portrange 1024-65535", &pkt));
 }
 
+#[test]
+fn reversed_portrange_bounds_match_like_libpcap() {
+    // libpcap 1.10.3 treats `portrange 100-50` as `portrange 50-100`.
+    let pkt50 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 50, 0x02, 0);
+    let pkt85 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 85, 0x02, 0);
+    let pkt100 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 100, 0x02, 0);
+    let pkt101 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 101, 0x02, 0);
+    let pkt49 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 49, 0x02, 0);
+    assert!(run_filter("portrange 100-50", &pkt50));
+    assert!(run_filter("portrange 100-50", &pkt85));
+    assert!(run_filter("portrange 100-50", &pkt100));
+    assert!(!run_filter("portrange 100-50", &pkt101));
+    assert!(!run_filter("portrange 100-50", &pkt49));
+
+    let udp1500 = eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1500, 53);
+    assert!(run_filter("udp src portrange 2000-1000", &udp1500));
+    let v6tcp85 = eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 85, 0x02);
+    assert!(run_filter("dst portrange 90-80", &v6tcp85));
+    assert!(run_filter("tcp dst portrange 90-80", &pkt85));
+}
+
 // ── Logical operators ─────────────────────────────────────────────────────────
 
 #[test]
@@ -1393,6 +1414,20 @@ fn accepted_ipv6_nets_still_match() {
     assert!(!hit("net 2001:db8::/128", v6(&[0x20, 0x01, 0x0d, 0xb8], 1)));
 }
 
+// ── MPLS ethertype and label (#185, #147) ─────────────────────────────────────
+// libpcap 1.10.3 matches only EtherType 0x8847 and checks the label for it.
+
+#[test]
+fn mpls_matches_unicast_and_checks_label() {
+    let unicast_100 = eth_mpls(0x8847, 100);
+    let multicast_100 = eth_mpls(0x8848, 100);
+    assert!(run_filter("mpls", &unicast_100));
+    assert!(run_filter("mpls 100", &unicast_100));
+    assert!(!run_filter("mpls 200", &unicast_100));
+    assert!(!run_filter("mpls", &multicast_100));
+    assert!(!run_filter("mpls 100", &multicast_100));
+}
+
 // ── IpNet::from_prefix above /32 clamps instead of wrapping (#187) ──────────
 // Before the fix a release build returned mask 0x80000000 for /33, so the
 // program tested only the top address bit: 1.1.1.1 -> 200.9.9.9 matched
@@ -2211,4 +2246,79 @@ fn largest_numeric_fields_match_like_libpcap() {
         tcp(IP_A, IP_B, 1234, 80),
     ];
     check_verdicts(&[LinkType::Ethernet], MAX_LINK_VERDICTS, &frames);
+}
+
+// ── Reversed `portrange` on every link type and target (#153) ────────────────
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`].
+const REVERSED_PORTRANGE_VERDICTS: &[(&str, [u8; 6])] = &[
+    ("tcp portrange 90-80", [0, 1, 1, 0, 1, 0]),
+    ("dst portrange 90-81", [0, 0, 1, 0, 0, 0]),
+    ("src portrange 90-80", [0, 0, 0, 0, 1, 0]),
+    ("not tcp portrange 90-80", [1, 0, 0, 1, 0, 1]),
+    ("sctp portrange 90-80", [0, 0, 0, 0, 0, 1]),
+    ("sctp dst portrange 90-80", [0, 0, 0, 0, 0, 1]),
+    ("sctp src portrange 90-80", [0, 0, 0, 0, 0, 0]),
+];
+
+#[test]
+fn reversed_portrange_has_libpcap_verdicts() {
+    let mut sctp = vec![0; 12];
+    sctp.extend(ETHERTYPE_IPV4.to_be_bytes());
+    sctp.extend(ip_packet(false, None, 132)); // 1234 -> 80
+    let frames = [
+        tcp(IP_A, IP_B, 1234, 79),
+        tcp(IP_A, IP_B, 1234, 80),
+        eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 90, 0x02),
+        tcp(IP_A, IP_B, 91, 1234),
+        tcp(IP_A, IP_B, 85, 1234),
+        sctp,
+    ];
+    check_verdicts(ALL_LINKS, REVERSED_PORTRANGE_VERDICTS, &frames);
+}
+
+#[test]
+fn hand_built_reversed_portrange_is_swapped() {
+    use pktbaffle::{ast, codegen};
+
+    let range = |lo, hi| {
+        let range = ast::Primitive::PortRange {
+            lo,
+            hi,
+            dir: ast::Dir::Dst,
+            proto: None,
+        };
+        codegen::compile(&ast::Expr::Primitive(range), LinkType::Ethernet).unwrap()
+    };
+    assert_eq!(range(90, 80).instructions(), range(80, 90).instructions());
+}
+
+// ── Tab, CR and LF separate like a space (#209) ──────────────────────────────
+// libpcap 1.10.3 skips only these; libpcap_compat.rs has the rejected ones.
+
+#[test]
+fn accepted_separators_match_like_space() {
+    let tcp80 = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 80, 0x02, 0);
+    let udp53 = eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1234, 53);
+    for f in ["tcp\tport 80", "tcp\rport 80", "tcp\nport 80"] {
+        assert!(run_filter(f, &tcp80), "{f:?}");
+        assert!(!run_filter(f, &udp53), "{f:?}");
+    }
+}
+
+#[test]
+fn shift_boundary_31_matches_packet_bits() {
+    // libpcap 1.10.3 accepts both filters. The loaded word is the IPv4
+    // identification/fragment field; the expected bits are hand-derived.
+    for (filter, yes, no) in [
+        ("ip[4:4] << 31 = 0x80000000", 1u32, 2u32),
+        ("ip[4:4] >> 31 = 1", 0x80000000u32, 1u32),
+    ] {
+        let mut positive = tcp(IP_A, IP_B, 1234, 80);
+        let mut negative = positive.clone();
+        positive[18..22].copy_from_slice(&yes.to_be_bytes());
+        negative[18..22].copy_from_slice(&no.to_be_bytes());
+        assert!(run_filter(filter, &positive), "{filter}");
+        assert!(!run_filter(filter, &negative), "{filter}");
+    }
 }

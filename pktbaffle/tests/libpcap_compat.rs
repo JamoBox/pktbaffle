@@ -251,6 +251,24 @@ fn tcp_dst_portrange() {
     eth("tcp dst portrange 1024-65535");
 }
 
+#[test]
+fn reversed_portrange_bounds() {
+    // libpcap 1.10.3 swaps LO and HI when LO > HI.
+    for (reversed, sorted) in [
+        ("portrange 100-50", "portrange 50-100"),
+        ("src portrange 100-50", "src portrange 50-100"),
+        ("dst portrange 65535-0", "dst portrange 0-65535"),
+        ("tcp portrange 90-60", "tcp portrange 60-90"),
+        ("udp src portrange 2000-1000", "udp src portrange 1000-2000"),
+    ] {
+        assert_eq!(
+            eth(reversed).instructions(),
+            eth(sorted).instructions(),
+            "{reversed:?} vs {sorted:?}"
+        );
+    }
+}
+
 // ── Syntax parity: protocol keywords ─────────────────────────────────────────
 // pcap-filter(7): ip, ip6, arp, rarp, tcp, udp, icmp, icmp6, ah, esp,
 //                 pim, igrp, vrrp, igmp, sctp
@@ -714,6 +732,25 @@ fn linuxsll_host() {
 #[test]
 fn linuxsll_tcp_port() {
     compile("tcp port 443", LinkType::LinuxSll, Target::Classic).unwrap();
+}
+
+#[test]
+fn form_feed_is_not_filter_whitespace() {
+    // libpcap 1.10.3 accepts only space, tab, CR and LF as separators.
+    for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+        for target in [Target::Classic, Target::Extended] {
+            for f in ["tcp\x0cport 80", "\x0ctcp", "tcp\x0c"] {
+                assert!(
+                    compile(f, link, target).is_err(),
+                    "{f:?} must be rejected ({link:?}, {target:?})"
+                );
+            }
+        }
+    }
+    for f in ["tcp\rport 80", "\ttcp\n"] {
+        eth(f);
+    }
+    assert!(try_eth("tcp\x0bport 80").is_err());
 }
 
 // ── Unsupported features: must return Err, never panic ───────────────────────
@@ -1217,5 +1254,40 @@ fn numeric_field_boundaries() {
         "ether proto 65536",
     ] {
         assert!(try_eth(f).is_err(), "{f:?} must be rejected");
+    }
+}
+
+// libpcap 1.10.3 rejects constant shifts above 31 bits, including folded
+// offsets. Such ALU instructions are also rejected by BPF verifiers (#205).
+#[test]
+fn oversized_constant_shifts_are_rejected() {
+    for filter in [
+        "ip[0] << 32 = 0",
+        "ip[0] >> 40 = 0",
+        "tcp[0] << 0xffffffff = 0",
+        "ip[1<<32] = 0",
+        "ip[1>>32] = 0",
+        "ip[0] = ip[1>>40]",
+    ] {
+        for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+            for target in [Target::Classic, Target::Extended] {
+                let error = compile(filter, link, target).expect_err(filter);
+                assert!(
+                    error.to_string().contains("shift by more than 31 bits"),
+                    "{filter}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_shifts_at_31_bits_remain_supported() {
+    for filter in ["ip[0] << 31 = 0", "ip[0] >> 31 = 0", "ip[1>>31] = 0"] {
+        for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+            for target in [Target::Classic, Target::Extended] {
+                compile(filter, link, target).unwrap_or_else(|e| panic!("{filter}: {e}"));
+            }
+        }
     }
 }

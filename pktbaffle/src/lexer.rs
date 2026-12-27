@@ -161,7 +161,7 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
     }
 
     while pos < len {
-        if bytes[pos].is_ascii_whitespace() {
+        if matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
             pos += 1;
             continue;
         }
@@ -646,6 +646,24 @@ fn keyword_or_ident(s: &str) -> Token {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_feed_is_not_whitespace() {
+        // libpcap 1.10.3 skips only space, tab, CR and LF.
+        for src in ["tcp\x0cport 80", "\x0ctcp", "tcp\x0c"] {
+            assert!(
+                matches!(lex(src), Err(Error::LexError { ch: '\x0c', .. })),
+                "{src:?}"
+            );
+        }
+        for src in ["tcp\rport 80", "\ttcp\n"] {
+            assert!(lex(src).is_ok(), "{src:?}");
+        }
+        assert!(matches!(
+            lex("tcp\x0bport 80"),
+            Err(Error::LexError { ch: '\x0b', .. })
+        ));
+    }
 
     #[test]
     fn ipv6_digit_first_double_colon() {

@@ -394,13 +394,13 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         }
         Primitive::EtherProto(et) => g.ethertype = Some(*et as u32),
         Primitive::Vlan { .. } => g.ethertype = Some(0x8100),
+        Primitive::Mpls { .. } => g.ethertype = Some(0x8847),
         Primitive::PppoeDiscovery => g.ethertype = Some(0x8863),
         Primitive::PppoeSession { .. } => g.ethertype = Some(0x8864),
         Primitive::IpProtoChain(n) => (g.ethertype, g.l4) = (Some(0x0800), Some(*n)),
         Primitive::Ip6ProtoChain(n) => (g.ethertype, g.l4) = (Some(0x86dd), Some(*n)),
-        // MPLS matches two ethertypes; the rest imply no hoistable guard.
-        Primitive::Mpls { .. }
-        | Primitive::EtherHost { .. }
+        // The rest imply no hoistable guard.
+        Primitive::EtherHost { .. }
         | Primitive::EtherMulticast
         | Primitive::Len { .. }
         | Primitive::ByteAccess(_)
@@ -942,6 +942,8 @@ impl Codegen {
         dir: Dir,
         proto: Option<Proto>,
     ) -> Result<Patches> {
+        // The parser already swaps reversed bounds; a hand-built AST may not.
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
         let p = self.emit_port_prereqs(proto)?;
         let net = self.net_offset();
         Ok(self.check_dir(p, (net, net + 2), dir, |cg, off| {
@@ -1112,11 +1114,8 @@ impl Codegen {
         let Some(off) = self.ether_proto_offset() else {
             return unsupported("mpls cannot be matched on RawIp captures");
         };
-        // MPLS unicast ethertype is 0x8847; multicast is 0x8848.
-        self.push(Insn::ldh_abs(off));
-        let is_unicast = Patch::Jt(self.push(Insn::jeq_k(0x8847, 0, 0)));
-        let mut p = Patches::from(self.eq(0x8848));
-        self.resolve(is_unicast, self.insns.len());
+        // Unicast only, as libpcap 1.10.3 (#185).
+        let mut p = self.emit_ethertype(0x8847)?;
         if let Some(label) = label {
             // The label is the top 20 bits of the 32-bit label stack entry,
             // which follows the ethertype.
@@ -1204,6 +1203,10 @@ impl Codegen {
                 ArithOp::Div => BPF_DIV,
                 ArithOp::Mod => {
                     return unsupported("modulo (%) is not supported in byte-access expressions")
+                }
+                // The parser rejects these too, but `alu_ops` is public.
+                ArithOp::Shl | ArithOp::Shr if operand > 31 => {
+                    return unsupported("shift by more than 31 bits")
                 }
                 ArithOp::Shl => BPF_LSH,
                 ArithOp::Shr => BPF_RSH,
