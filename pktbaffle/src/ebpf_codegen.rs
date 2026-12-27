@@ -13,7 +13,7 @@
 //! | R4  | Classic accumulator `A`, zero-extended |
 //! | R5  | Scratch: end of the bytes being loaded |
 //! | R6  | Classic index register `X`, zero-extended |
-//! | R7  | Classic scratch slot `M[0]`, the only one the generator uses |
+//! | R7-R9 | Classic scratch slots `M[0]` to `M[2]`, all the generator uses |
 //!
 //! # Packet loads
 //!
@@ -31,6 +31,7 @@ use crate::bpf;
 use crate::codegen::{self, LinkType};
 use crate::ebpf::*;
 use crate::error::{Error, Result};
+use crate::optimizer::CACHE_SLOTS;
 
 /// The verifier rejects packet accesses that end beyond this offset.
 const MAX_PACKET_OFF: u32 = 0xffff;
@@ -47,6 +48,14 @@ const MAX_PACKET_OFF: u32 = 0xffff;
 /// cannot address.
 pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
     translate(&codegen::generate(expr, link)?).map(Program::new)
+}
+
+/// Copy a 32-bit value. The verifier applies what it learns about a register
+/// to plain copies of it too, so a long `portrange` list would have it follow
+/// every combination of source and destination ranges. An ALU operation makes
+/// the copy a value of its own.
+fn copy(dst: u8, src: u8) -> [Insn; 2] {
+    [Insn::mov64_reg(dst, src), Insn::or32_imm(dst, 0)]
 }
 
 fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
@@ -101,8 +110,13 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
                 }
             }
             (bpf::BPF_LDX, bpf::BPF_IMM) => out.push(Insn::mov64_imm(R6, k)),
-            (bpf::BPF_LDX, bpf::BPF_MEM) if k == 0 => out.push(Insn::mov64_reg(R6, R7)),
-            (bpf::BPF_ST, _) if k == 0 => out.push(Insn::mov64_reg(R7, R4)),
+            (bpf::BPF_LD, bpf::BPF_MEM) if insn.k < CACHE_SLOTS => {
+                out.extend(copy(R4, R7 + insn.k as u8))
+            }
+            (bpf::BPF_LDX, bpf::BPF_MEM) if insn.k < CACHE_SLOTS => {
+                out.push(Insn::mov64_reg(R6, R7 + insn.k as u8))
+            }
+            (bpf::BPF_ST, _) if insn.k < CACHE_SLOTS => out.extend(copy(R7 + insn.k as u8, R4)),
             (bpf::BPF_MISC, bpf::BPF_TAX) => out.push(Insn::mov64_reg(R6, R4)),
             (bpf::BPF_ALU, _) => out.push(Insn::new(code, R4, src, 0, imm)),
             (bpf::BPF_JMP, _) if code & 0xf0 == BPF_JA => {

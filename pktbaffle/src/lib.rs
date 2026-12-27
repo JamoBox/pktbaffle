@@ -61,7 +61,7 @@
 //!    path (ethertype, protocol, transport offset) so compound filters check
 //!    each guard once.
 //! 4. **Optimize** ([`optimizer::optimize`]) — thread
-//!    jumps through `ja` trampolines, drop redundant loads, remove
+//!    jumps through `ja` trampolines, drop or cache repeated loads, remove
 //!    unreachable instructions, and lay out the final jump offsets.
 //! 5. **Translate** ([`ebpf_codegen::compile`], extended BPF only) — turn each
 //!    classic instruction into eBPF, adding the bounds checks XDP needs.
@@ -110,7 +110,7 @@ pub enum Target {
     ///
     /// The kernel accepts at most [`bpf::BPF_MAXINSNS`] (4096) instructions,
     /// so [`compile`] returns [`Error::CodegenError`] instead of a longer
-    /// program.
+    /// program. It can refuse a shorter one with `ENOMEM`; see there.
     Classic,
     /// Extended BPF (eBPF) — for XDP, TC, and other modern hooks.
     Extended,
@@ -215,7 +215,8 @@ impl Program {
 /// [`Error::CodegenError`] for constructs that cannot be represented in
 /// the chosen target for the chosen link type, and for a [`Target::Classic`]
 /// program longer than [`bpf::BPF_MAXINSNS`] (4096) instructions, which the
-/// kernel would reject at `SO_ATTACH_FILTER`.
+/// kernel would reject at `SO_ATTACH_FILTER`. A program under that length can
+/// still be refused there with `ENOMEM`; see [`bpf::BPF_MAXINSNS`].
 pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> {
     let tokens = lexer::lex(filter)?;
     let ast = parser::parse(&tokens)?;

@@ -15,6 +15,7 @@ use pktbaffle::{compile, LinkType, Target};
 const LDH_ABS: u16 = 0x28;
 const LDB_ABS: u16 = 0x30;
 const LDH_IND: u16 = 0x48;
+const LD_MEM: u16 = 0x60;
 const LDX_MSH: u16 = 0xb1;
 const JA: u16 = 0x05;
 const AND_K: u16 = 0x54;
@@ -138,11 +139,12 @@ fn or_of_ports_shares_one_prologue() {
 }
 
 /// `tcp and (port 80 or port 443)` runs every guard once and then only the
-/// four port comparisons (libpcap 1.10.3: 23 instructions).
+/// four port comparisons (libpcap 1.10.3: 23 instructions, in an order
+/// that changes the verdict on some truncated packets).
 #[test]
-fn tcp_and_port_or_port_is_22_instructions() {
+fn tcp_and_port_or_port_is_24_instructions() {
     let prog = eth("tcp and (port 80 or port 443)");
-    assert_eq!(prog.len(), 22);
+    assert_eq!(prog.len(), 24);
     // One guard each: ethertype, protocol, fragment, MSH.
     assert_eq!(prog.iter().filter(|i| i.code == LDX_MSH).count(), 1);
     assert_eq!(prog.iter().filter(|i| i.code == JSET_K).count(), 1);
@@ -152,11 +154,82 @@ fn tcp_and_port_or_port_is_22_instructions() {
             .count(),
         1
     );
-    // Four port comparisons: src/dst × 80/443.
+    // Four port comparisons, src/dst × 80/443, of two loads.
+    let count = |code| prog.iter().filter(|i| i.code == code).count();
+    assert_eq!((count(LDH_IND), count(LD_MEM)), (2, 2));
+}
+
+/// Loads from the packet, the instructions Linux expands most.
+fn packet_loads(prog: &[Insn]) -> usize {
+    let is_load = |i: &&Insn| matches!(i.code & 0xe7, 0x20 | 0x40) || i.code == LDX_MSH;
+    prog.iter().filter(is_load).count()
+}
+
+/// A list loads each field once, however long it is, and 250 terms fit the
+/// default `net.core.optmem_max` of Linux 6.6, which refuses a filter over
+/// about 2546 instructions once expanded: up to 19 for a load, 2 for others
+/// (#265).
+#[test]
+fn list_length_does_not_add_packet_loads() {
+    let port = |i: usize| (i + 1).to_string();
+    let host = |i: usize| format!("10.0.{}.{}", i / 250, i % 250);
+    let range = |i: usize| format!("{}-{}", 10 * i + 1, 10 * i + 5);
+    type Arg<'a> = &'a dyn Fn(usize) -> String;
+    // (operator, term, its argument, loads on Ethernet and RawIp)
+    let lists: [(&str, &str, Arg, usize); 10] = [
+        ("or", "port", &port, 7),
+        ("and", "not port", &port, 7),
+        ("or", "tcp dst port", &port, 6),
+        ("and", "not tcp dst port", &port, 6),
+        ("or", "host", &host, 3),
+        ("and", "not host", &host, 3),
+        ("or", "src host", &host, 2),
+        ("or", "portrange", &range, 7),
+        ("and", "not portrange", &range, 7),
+        ("and", "not udp dst portrange", &range, 6),
+    ];
+    for link in [LinkType::Ethernet, LinkType::RawIp] {
+        for (op, term, arg, loads) in lists {
+            for n in [3, 50, 250] {
+                let terms: Vec<_> = (0..n).map(|i| format!("{term} {}", arg(i))).collect();
+                let prog = compile(&terms.join(&format!(" {op} ")), link, Target::Classic)
+                    .unwrap_or_else(|e| panic!("{n} x {term:?}: {e}"));
+                let prog = prog.as_classic().unwrap().instructions();
+                assert_eq!(packet_loads(prog), loads, "{n} x {term:?} on {link:?}");
+                if !term.contains("range") {
+                    let expanded = 19 * loads + 2 * (prog.len() - loads);
+                    assert!(expanded < 2546, "{n} x {term:?}: {expanded}");
+                }
+            }
+        }
+    }
+}
+
+/// Fields only some terms read must not cost a store per term.
+#[test]
+fn long_src_and_dst_list_still_fits() {
+    let pair = |i: usize| {
+        format!(
+            "(src host 10.0.{0}.{1} and dst host 10.1.{0}.{1})",
+            i / 250,
+            i % 250
+        )
+    };
+    let pairs: Vec<_> = (0..1000).map(pair).collect();
+    eth(&format!(
+        "{} or host 1.1.1.1 or host 2.2.2.2",
+        pairs.join(" or ")
+    ));
+}
+
+/// The guards in front of a `not` chain stay shared.
+#[test]
+fn not_port_chain_after_a_protocol_shares_one_prologue() {
+    let prog = eth("tcp and not port 1 and not port 2 and not port 3");
+    assert_eq!(prog.iter().filter(|i| i.code == LDX_MSH).count(), 1);
     assert_eq!(
-        prog.iter().filter(|i| i.code == LDH_IND).count(),
-        4,
-        "expected four indirect port loads"
+        eth("not port 1 and not port 2 and not port 3"),
+        eth("not (port 1 or port 2 or port 3)")
     );
 }
 
@@ -653,6 +726,33 @@ mod semantics {
                     );
                 }
             }
+        }
+    }
+
+    /// Sharing loads must not change which packets are too short to judge:
+    /// each term is evaluated in order, and one that reads past the end of the
+    /// packet rejects it.
+    #[test]
+    fn negated_terms_judge_truncated_packets_in_order() {
+        // `src net` reads past the end before `ip` is known not to match.
+        let f = "not (len > 60 or src net fe80::/64 and udp[0:2] = 1) and not ip";
+        assert!(matches(f, &tcp6(1, 2)[..54]));
+        assert!(!matches(f, &tcp6(1, 2)[..14]));
+        // UDP passes `port 1`, whose port is missing; `tcp portrange` alone
+        // would have let the packet through.
+        let f = "not (port 1 and tcp[0:2] = tcp[2:2]) and not tcp portrange 1-443";
+        assert!(matches(f, &udp4(1, 2)));
+        assert!(!matches(f, &udp4(1, 2)[..34]));
+        // The cheap test decides, so the missing ethertype is never read.
+        let f = "not (len > 60 and port 1) and not (len > 60 and port 2)";
+        assert!(matches(f, &[0; 10]));
+        // Source ports decide before the missing destination port is read.
+        for (f, want) in [
+            ("port 1 or port 2", false),
+            ("src port 1 or src port 2", true),
+        ] {
+            assert!(matches(f, &tcp4(1, 9)[..36]), "{f}");
+            assert_eq!(matches(f, &tcp4(2, 9)[..36]), want, "{f}");
         }
     }
 

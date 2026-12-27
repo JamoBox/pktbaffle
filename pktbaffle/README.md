@@ -420,6 +420,8 @@ Produces a `bpf::Program` — the original Berkeley Packet Filter format. This i
 
 The kernel accepts at most 4096 instructions (`BPF_MAXINSNS`, also exported as `pktbaffle::bpf::BPF_MAXINSNS`) and rejects a longer program at `SO_ATTACH_FILTER` with `EINVAL`. `compile` returns a `CodegenError` instead of a classic program over that length.
 
+Linux also limits a filter by its size once expanded: about 1-2 instructions for most, but 9-19 for each load from the packet. Over `net.core.optmem_max`, `SO_ATTACH_FILTER` fails with `ENOMEM`, which `compile` cannot foresee. With the 20 KB default of Linux 6.6 the limit is about 2500 expanded instructions. A list of one kind of term (`port`, `tcp dst port`, `portrange`, `host` or `net`), or of its negations, loads each field once however long it is. These lists still load fields for each term, because a term can only rely on a load that every packet has gone through by then: `src and dst` terms, which read the destination only if the source matches; IPv6 addresses, for the same reason; and lists that mix hosts with ports, or `tcp port` with `udp port`, which check the protocol again for each term.
+
 ```rust
 use pktbaffle::{compile, LinkType, Target};
 
@@ -650,9 +652,10 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 
 ## Limitations
 
-- **No optimizer** — redundant protocol checks across `and` operands are not eliminated. The generated programs are correct but not minimal.
+- **Repeated checks** — most repeated protocol checks and packet loads are eliminated, but generated programs are not always minimal.
+- **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
-- **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of about 2000 IPv4 hosts and rejects one of 2300.
+- **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
 - **`inbound` / `outbound`** — these direction primitives cannot be expressed in BPF and produce a `CodegenError`.
 - **`ether multicast`** — parsed but generates a stub that always accepts; use `ip multicast` or `ip6 multicast` instead.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.

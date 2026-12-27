@@ -413,6 +413,67 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
     g
 }
 
+// ── Negation chains ─────────────────────────────────────────────────────────
+
+/// Rewrite `x and not a and not b` to `x and not (a or b)`, so that `a` and
+/// `b` share their guards like the arms of any OR instead of each checking
+/// them again (#265). Both forms test the same things in the same order.
+///
+/// Neither `a` nor `b` may contain an `and`. What they share is then what
+/// every term in them tests first, so testing it up front loads the same
+/// fields. In `len > 60 and port 1` the port guards may never be reached, and
+/// whether they are decides the verdict on a truncated packet.
+///
+/// Works bottom-up without recursion, like `emit_expr` (#149).
+fn merge_negations(expr: &Expr) -> Expr {
+    // Reversed, this has every operand before its operator, left before right.
+    let mut nodes = Vec::new();
+    let mut todo = vec![expr];
+    while let Some(e) = todo.pop() {
+        nodes.push(e);
+        match e {
+            Expr::And(l, r) | Expr::Or(l, r) => todo.extend([&**l, &**r]),
+            Expr::Not(inner) => todo.push(inner),
+            Expr::Primitive(_) => {}
+        }
+    }
+
+    let take = |e: &mut Expr| Box::new(std::mem::replace(e, placeholder()));
+    // Finished operands, whether they contain an `and`, and whether the last
+    // operand of their outermost `and` (or else they themselves) does.
+    let mut done: Vec<(Expr, bool, bool)> = Vec::new();
+    for e in nodes.into_iter().rev() {
+        if let Expr::Primitive(_) = e {
+            done.push((e.clone(), false, false));
+            continue;
+        }
+        let (mut r, r_and, _) = done.pop().expect("operand");
+        if let Expr::Not(_) = e {
+            done.push((Expr::Not(Box::new(r)), r_and, r_and));
+            continue;
+        }
+        let (mut l, l_and, l_last_and) = done.pop().expect("left operand");
+        if let Expr::Or(..) = e {
+            let has_and = l_and || r_and;
+            done.push((Expr::Or(Box::new(l), Box::new(r)), has_and, has_and));
+            continue;
+        }
+        let last = match &mut l {
+            Expr::And(_, last) => &mut **last,
+            only => only,
+        };
+        let merged = match (last, &mut r) {
+            (Expr::Not(a), Expr::Not(b)) if !l_last_and && !r_and => {
+                **a = Expr::Or(take(a), take(b));
+                l
+            }
+            _ => Expr::And(Box::new(l), Box::new(r)),
+        };
+        done.push((merged, true, r_and));
+    }
+    done.pop().expect("one result").0
+}
+
 // ── Compiler state ────────────────────────────────────────────────────────────
 
 struct Codegen {
@@ -1267,7 +1328,8 @@ impl Codegen {
 /// for the requested link type (e.g. `inbound`/`outbound` direction primitives),
 /// and when the finished program is longer than
 /// [`BPF_MAXINSNS`] (4096) instructions, the most the
-/// kernel accepts for `SO_ATTACH_FILTER`.
+/// kernel accepts for `SO_ATTACH_FILTER`. It can refuse a shorter program too;
+/// see [`BPF_MAXINSNS`].
 pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
     let insns = generate(expr, link)?;
 
@@ -1288,7 +1350,7 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
 /// [`compile`] without the length limit.
 pub(crate) fn generate(expr: &Expr, link: LinkType) -> Result<Vec<Insn>> {
     let mut cg = Codegen::new(link);
-    let patches = cg.emit_expr(expr)?;
+    let patches = cg.emit_expr(&merge_negations(expr))?;
 
     // Emit terminal instructions.
     let accept_idx = cg.insns.len();

@@ -302,6 +302,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (#161). The parser narrowed these numbers with unchecked casts, so
   `vlan 65636` became `vlan 100` and `proto 262` became `proto 6`. Values above
   the field maximum now return a parse error, for `proto N` as for `ip proto N`.
+- **Long lists of ports or IPv4 hosts load each field once, not per term**
+  (#265). Linux expands each packet load to 9-19 instructions and charges them
+  to the socket, so `SO_ATTACH_FILTER` failed with `ENOMEM` from 25
+  `not port N` terms. Repeated loads are now removed or read from scratch
+  memory (`M[0]` to `M[2]`), and `not a and not b` shares its guards like
+  `not (a or b)`. Lists of 250 `port`, `not port`, `tcp dst port`, `host` or
+  `not host` terms attach with the default `net.core.optmem_max` of Linux 6.6.
+  Verdicts are unchanged. `src and dst` terms, IPv6 addresses and lists mixing
+  hosts and ports, or `tcp port` and `udp port`, still load fields per term.
 
 ### Added
 

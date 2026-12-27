@@ -1220,8 +1220,8 @@ mod long_programs {
     }
 
     #[test]
-    fn host_or_chain_of_3000_matches_like_50() {
-        check("3000 hosts", 3000, host_list, host_cases);
+    fn host_or_chain_of_9000_matches_like_50() {
+        check("9000 hosts", 9000, host_list, host_cases);
     }
 
     #[test]
@@ -1244,7 +1244,7 @@ mod long_programs {
         use Verdict::{Match, NoMatch};
         check(
             "(hosts) and port 80",
-            3000,
+            9000,
             |n| format!("({}) and port 80", host_list(n)),
             |n| {
                 vec![
@@ -1262,7 +1262,7 @@ mod long_programs {
         use Verdict::{Match, NoMatch};
         check(
             "not (hosts)",
-            3000,
+            9000,
             |n| format!("not ({})", host_list(n)),
             |n| {
                 vec![
@@ -1281,7 +1281,7 @@ mod long_programs {
         // drop epilogue.
         check(
             "not host chain",
-            3000,
+            9000,
             |n| {
                 let terms: Vec<_> = (0..n)
                     .map(|i| format!("not host {}", std::net::Ipv4Addr::from(host4(i))))
@@ -1304,7 +1304,7 @@ mod long_programs {
         use Verdict::{Match, NoMatch};
         check(
             "port 443 or (hosts) or port 8443",
-            3000,
+            9000,
             |n| format!("port 443 or ({}) or port 8443", host_list(n)),
             |n| {
                 vec![
@@ -1321,11 +1321,11 @@ mod long_programs {
     // ── `tcp port N` list ────────────────────────────────────────────────────
 
     #[test]
-    fn tcp_port_or_chain_of_2500_matches_like_50() {
+    fn tcp_port_or_chain_of_9000_matches_like_50() {
         use Verdict::{Match, NoMatch};
         check(
-            "2500 tcp ports",
-            2500,
+            "9000 tcp ports",
+            9000,
             |n| {
                 let terms: Vec<_> = (0..n).map(|i| format!("tcp port {}", 1000 + i)).collect();
                 terms.join(" or ")
@@ -1351,38 +1351,37 @@ mod long_programs {
         a
     }
 
+    fn host6_list(n: usize) -> String {
+        let terms: Vec<_> = (0..n)
+            .map(|i| format!("host {}", std::net::Ipv6Addr::from(host6(i))))
+            .collect();
+        terms.join(" or ")
+    }
+
+    /// 2001:db8:1::1 is never listed.
+    const UNLISTED6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
     #[test]
     fn ipv6_host_or_chain_of_1000_matches_like_50() {
         use Verdict::{Match, NoMatch};
-        // 2001:db8:1::1 is never listed.
-        let other = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        check(
-            "1000 ipv6 hosts",
-            1000,
-            |n| {
-                let terms: Vec<_> = (0..n)
-                    .map(|i| format!("host {}", std::net::Ipv6Addr::from(host6(i))))
-                    .collect();
-                terms.join(" or ")
-            },
-            |n| {
-                vec![
-                    ("first dst", eth_ipv6_tcp(other, host6(0), 1, 2, 2), Match),
-                    (
-                        "last dst",
-                        eth_ipv6_tcp(other, host6(n - 1), 1, 2, 2),
-                        Match,
-                    ),
-                    (
-                        "last src",
-                        eth_ipv6_tcp(host6(n - 1), other, 1, 2, 2),
-                        Match,
-                    ),
-                    ("unlisted", eth_ipv6_tcp(other, host6(n), 1, 2, 2), NoMatch),
-                    ("ipv4", tcp(IP_C, IP_B, 1234, 80), NoMatch),
-                ]
-            },
-        );
+        let other = UNLISTED6;
+        check("1000 ipv6 hosts", 1000, host6_list, |n| {
+            vec![
+                ("first dst", eth_ipv6_tcp(other, host6(0), 1, 2, 2), Match),
+                (
+                    "last dst",
+                    eth_ipv6_tcp(other, host6(n - 1), 1, 2, 2),
+                    Match,
+                ),
+                (
+                    "last src",
+                    eth_ipv6_tcp(host6(n - 1), other, 1, 2, 2),
+                    Match,
+                ),
+                ("unlisted", eth_ipv6_tcp(other, host6(n), 1, 2, 2), NoMatch),
+                ("ipv4", tcp(IP_C, IP_B, 1234, 80), NoMatch),
+            ]
+        });
     }
 
     // ── One primitive over 32K instructions ──────────────────────────────────
@@ -1411,11 +1410,12 @@ mod long_programs {
     /// through one. Sweeping every term finds the one next to each island.
     #[test]
     fn every_term_of_a_long_host_list_matches() {
-        let n = 2800;
-        let insns = ebpf(&host_list(n));
+        // IPv6, for the most instructions per term.
+        let n = 1000;
+        let insns = ebpf(&host6_list(n));
         assert!(insns.len() > i16::MAX as usize);
         for i in 0..n {
-            let pkt = tcp(IP_C, host4(i), 1234, 80);
+            let pkt = eth_ipv6_tcp(UNLISTED6, host6(i), 1, 2, 2);
             assert_eq!(
                 run_ebpf(&insns, &pkt, Little),
                 Ok(Verdict::Match),
@@ -1432,7 +1432,7 @@ mod long_programs {
         // fails the last, with thousands of failure edges pending.
         check(
             "len > 0 chain",
-            12_000,
+            33_000,
             |n| format!("{} and len > 60", vec!["len > 0"; n].join(" and ")),
             |_| {
                 let long = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1, 2, 2, 20);

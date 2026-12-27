@@ -2,19 +2,35 @@
 //!
 //! Jump targets are kept as absolute instruction indices while the passes
 //! run, so the 8-bit range of a conditional jump only matters once the final
-//! layout is known. [`optimize`] runs four passes in order:
+//! layout is known. [`optimize`] runs five passes in order:
 //!
 //! 1. **Jump threading** — any jump whose target is an unconditional `ja` is
 //!    retargeted to the `ja`'s final destination, chasing chains. This lifts
 //!    the `ja` trampolines that OR / NOT emission places on hot paths.
-//! 2. **Redundant-load elimination** — an absolute load is removed when the
-//!    accumulator already holds the same value on every path reaching it.
+//! 2. **Redundant-load elimination** — a load is removed when its register
+//!    already holds the same value on every path reaching it.
 //! 3. **Dead-code elimination** — instructions unreachable from the entry
 //!    (typically `ja`s bypassed by pass 1) are removed.
-//! 4. **Layout** — jump offsets are computed; a conditional jump whose target
+//! 4. **Load caching** — a packet field that was loaded before on every path,
+//!    but is no longer in the accumulator, is read from scratch memory.
+//! 5. **Layout** — jump offsets are computed; a conditional jump whose target
 //!    is more than 255 instructions away goes through a `ja` (32-bit offset).
 
-use crate::bpf::{Insn, BPF_ABS, BPF_JA, BPF_JMP, BPF_LD, BPF_MISC, BPF_RET, BPF_TXA};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use crate::bpf::{
+    Insn, BPF_ABS, BPF_IND, BPF_JA, BPF_JMP, BPF_LD, BPF_LDX, BPF_MEM, BPF_MISC, BPF_RET, BPF_ST,
+    BPF_STX, BPF_TXA,
+};
+
+/// How many scratch slots, from `M[0]` up, programs may use: the eBPF backend
+/// keeps them in registers and has no more to spare. Classic BPF has 16.
+pub(crate) const CACHE_SLOTS: u32 = 3;
+
+/// Absolute loads from here up (`SKF_AD_OFF`) are Linux ancillary data, not
+/// packet fields: some depend on A and X, or differ each time.
+const ANCILLARY: u32 = 0xffff_f000;
 
 /// Run all passes over a program whose jump offsets are final.
 pub fn optimize(insns: &mut Vec<Insn>) {
@@ -48,7 +64,7 @@ pub(crate) fn optimize_wide(insns: &[Insn], mut targets: Vec<[usize; 2]>) -> Vec
         "BPF jump target must be forward"
     );
     thread_jumps(insns, &mut targets);
-    let redundant = redundant_load_marks(insns, &targets);
+    let (numbers, redundant) = number_values(insns, &targets);
     let reachable = reachable_marks(insns, &targets);
     let keep: Vec<bool> = insns
         .iter()
@@ -59,7 +75,9 @@ pub(crate) fn optimize_wide(insns: &[Insn], mut targets: Vec<[usize; 2]>) -> Vec
             reachable[i] && !redundant[i] && !(is_ja(insn) && targets[i][0] == i + 1)
         })
         .collect();
-    lay_out(insns, &targets, &keep)
+    let mut insns = insns.to_vec();
+    let stores = cache_loads(&mut insns, &targets, &numbers, &keep);
+    lay_out(&insns, &targets, &keep, &stores)
 }
 
 fn is_ja(insn: Insn) -> bool {
@@ -74,6 +92,11 @@ fn is_ld_abs(insn: Insn) -> bool {
     // Mask 0xe7 keeps class + mode and clears the size bits, so ldw/ldh/ldb
     // absolute loads are all recognised.
     (insn.code & 0xe7) == (BPF_LD | BPF_ABS)
+}
+
+/// True for a load of a packet field into A.
+fn is_packet_load(insn: Insn) -> bool {
+    insn.code & 0x07 == BPF_LD && matches!(insn.code & 0xe0, BPF_ABS | BPF_IND)
 }
 
 /// True if executing `insn` writes the accumulator.
@@ -101,59 +124,162 @@ fn thread_jumps(insns: &[Insn], targets: &mut [[usize; 2]]) {
     }
 }
 
-/// What the accumulator is known to hold at a program point.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum AState {
-    /// Unanalysed or conflicting across joining paths.
-    Unknown,
-    /// A holds the result of the absolute load with this `(code, k)`.
-    Load(u16, u32),
-}
-
-/// Mark absolute loads whose value is already in the accumulator on every
-/// path that reaches them.
+/// Number the value each instruction leaves in A or X, and mark the loads
+/// that leave the register as it was. Returns `(numbers, redundant)`.
+///
+/// Two equal numbers stand for the same value, whichever path led to them. A
+/// load is identified by its opcode, its offset and, if indirect, the number
+/// of the X it adds. Where paths with different values join, the register
+/// gets a new number.
 ///
 /// cBPF jumps are strictly forward, so a single in-order sweep that meets
 /// the out-states of all predecessor edges (fall-through and jump alike) is
-/// an exact forward dataflow. A load marked here is a no-op on every
-/// reaching path, including its out-of-bounds behaviour: the identical
-/// earlier load on each such path already faulted or succeeded.
-fn redundant_load_marks(insns: &[Insn], targets: &[[usize; 2]]) -> Vec<bool> {
-    let mut marks = vec![false; insns.len()];
-    // in_state[i] stays `None` until some predecessor edge propagates into
-    // it; instructions never reached keep `None` and propagate nothing.
-    let mut in_state: Vec<Option<AState>> = vec![None; insns.len() + 1];
-    in_state[0] = Some(AState::Unknown);
+/// an exact forward dataflow, and each instruction runs at most once per
+/// packet. A load marked here is a no-op on every reaching path, including
+/// its out-of-bounds behaviour: the identical earlier load on each such path
+/// already faulted or succeeded.
+fn number_values(insns: &[Insn], targets: &[[usize; 2]]) -> (Vec<u32>, Vec<bool>) {
+    let mut numbers = vec![0; insns.len()];
+    let mut redundant = vec![false; insns.len()];
+    let mut loads: HashMap<(u16, u32, u32), u32> = HashMap::new();
+    // 0 and 1 are what A and X hold on entry.
+    let mut last = 1;
+    let mut fresh = || {
+        last += 1;
+        last
+    };
+    // `[A, X]` before each instruction; `None` until a predecessor edge
+    // reaches it. Instructions never reached propagate nothing.
+    let mut in_state: Vec<Option<[u32; 2]>> = vec![None; insns.len() + 1];
+    in_state[0] = Some([0, 1]);
 
-    fn meet(slot: &mut Option<AState>, incoming: AState) {
-        *slot = Some(match *slot {
-            None => incoming,
-            Some(prev) if prev == incoming => incoming,
-            Some(_) => AState::Unknown,
-        });
-    }
-
-    for i in 0..insns.len() {
-        let Some(state) = in_state[i] else { continue };
-        let insn = insns[i];
-        let out = if is_ld_abs(insn) {
-            if state == AState::Load(insn.code, insn.k) {
-                marks[i] = true;
-            }
-            AState::Load(insn.code, insn.k)
-        } else if writes_a(insn) {
-            AState::Unknown
-        } else {
-            state
+    for (i, &insn) in insns.iter().enumerate() {
+        let Some(mut state) = in_state[i] else {
+            continue;
         };
-        if (insn.code & 0x07) == BPF_RET {
+        let [a, x] = state;
+        let class = insn.code & 0x07;
+        let mode = insn.code & 0xe0;
+        let to_a = writes_a(insn);
+        let ancillary = mode == BPF_ABS && insn.k >= ANCILLARY;
+        if to_a || class == BPF_LDX || class == BPF_MISC {
+            let number = match class {
+                BPF_LD | BPF_LDX if mode != BPF_MEM && !ancillary => {
+                    let base = if mode == BPF_IND { x } else { 0 };
+                    let key = (insn.code, insn.k, base);
+                    *loads.entry(key).or_insert_with(&mut fresh)
+                }
+                BPF_MISC => [a, x][to_a as usize],
+                _ => fresh(),
+            };
+            let reg = &mut state[!to_a as usize];
+            redundant[i] = *reg == number;
+            *reg = number;
+            numbers[i] = number;
+        }
+        if class == BPF_RET {
             continue;
         }
         for t in targets[i] {
-            meet(&mut in_state[t], out);
+            let slot = in_state[t].get_or_insert(state);
+            for (old, new) in slot.iter_mut().zip(state) {
+                if *old != new {
+                    *old = fresh();
+                }
+            }
         }
     }
-    marks
+    (numbers, redundant)
+}
+
+/// Read a packet field that is loaded again after A was overwritten from
+/// scratch memory. Each load is about 9 to 14 instructions once Linux has
+/// expanded the program, which it charges to the socket (#265).
+///
+/// Rewrites those loads in `insns` and returns, for every other load of the
+/// same field, the slot to store it in, if it is read from there. A load is only rewritten if the field
+/// was loaded on every path to it, so none is moved, and a truncated packet
+/// fails at the same point as before.
+fn cache_loads(
+    insns: &mut [Insn],
+    targets: &[[usize; 2]],
+    numbers: &[u32],
+    keep: &[bool],
+) -> Vec<Option<u32>> {
+    let mut stores = vec![None; insns.len()];
+    let used = |k: u32| {
+        let is_mem = |i: &Insn| match i.code & 0x07 {
+            BPF_LD | BPF_LDX => i.code & 0xe0 == BPF_MEM,
+            class => class == BPF_ST || class == BPF_STX,
+        };
+        insns.iter().any(|i| i.k == k && is_mem(i))
+    };
+    let free: Vec<u32> = (0..CACHE_SLOTS).filter(|&k| !used(k)).collect();
+
+    // The fields loaded most often, one bit each in the sets below.
+    // ponytail: only 64 are considered; use wider sets if filters need more.
+    let is_load = |i: usize| keep[i] && is_packet_load(insns[i]);
+    let mut count: HashMap<u32, usize> = HashMap::new();
+    for i in (0..insns.len()).filter(|&i| is_load(i)) {
+        *count.entry(numbers[i]).or_default() += 1;
+    }
+    let mut fields: Vec<(u32, usize)> = count.into_iter().filter(|&(_, n)| n > 1).collect();
+    fields.sort_unstable_by_key(|&(number, n)| (Reverse(n), number));
+    fields.truncate(64);
+    let bits: HashMap<u32, usize> = fields.iter().zip(0..).map(|(f, bit)| (f.0, bit)).collect();
+
+    // Linux checks that a slot is stored to before it is read, but takes
+    // whatever follows a `ret` to be reached from it.
+    let next = |i: usize, insn: Insn| match insn.code & 0x07 {
+        BPF_RET => [(i + 1..keep.len()).find(|&j| keep[j]).unwrap_or(keep.len()); 2],
+        _ => targets[i],
+    };
+
+    // Loads that can be rewritten: the field was loaded on every path to them.
+    let mut loaded = vec![u64::MAX; insns.len() + 1];
+    loaded[0] = 0;
+    let mut reuses: Vec<(usize, Vec<usize>)> = (0..fields.len()).map(|b| (b, vec![])).collect();
+    let mut loads: Vec<Vec<usize>> = vec![vec![]; fields.len()];
+    for i in 0..insns.len() {
+        let mut set = loaded[i];
+        if let Some(&bit) = bits.get(&numbers[i]).filter(|_| is_load(i)) {
+            if set & 1 << bit != 0 {
+                reuses[bit].1.push(i);
+            } else {
+                loads[bit].push(i);
+            }
+            set |= 1 << bit;
+        }
+        for t in next(i, insns[i]) {
+            loaded[t] &= set;
+        }
+    }
+
+    reuses.retain(|(_, at)| !at.is_empty());
+    reuses.sort_by_key(|(_, at)| Reverse(at.len()));
+    for ((bit, at), slot) in reuses.into_iter().zip(free) {
+        for i in at {
+            insns[i] = Insn::stmt(BPF_LD | BPF_MEM, slot);
+        }
+        for &i in &loads[bit] {
+            stores[i] = Some(slot);
+        }
+    }
+
+    // Drop the stores nothing reads: bit k is set where M[k] is read later.
+    let mut read = vec![0u32; insns.len() + 1];
+    for i in (0..insns.len()).rev() {
+        let [t, f] = next(i, insns[i]);
+        read[i] = read[t] | read[f];
+        stores[i] = stores[i].filter(|slot| read[i] & 1 << slot != 0);
+        if let Some(slot) = stores[i] {
+            read[i] &= !(1 << slot);
+        }
+        if insns[i].code == BPF_LD | BPF_MEM && insns[i].k < CACHE_SLOTS {
+            read[i] |= 1 << insns[i].k;
+        }
+    }
+    stores
 }
 
 /// Compute reachability from instruction 0. Loads never alter control flow,
@@ -173,7 +299,8 @@ fn reachable_marks(insns: &[Insn], targets: &[[usize; 2]]) -> Vec<bool> {
     reachable
 }
 
-/// Drop instructions not marked `keep` and compute every jump offset.
+/// Drop instructions not marked `keep`, store A in the slot `stores` gives
+/// right after an instruction, and compute every jump offset.
 ///
 /// A jump edge that pointed at a dropped instruction is redirected to the
 /// next kept instruction after it. Dropped instructions are either
@@ -183,7 +310,12 @@ fn reachable_marks(insns: &[Insn], targets: &[[usize; 2]]) -> Vec<bool> {
 /// `ja` to that target, as in libpcap: one already within range, or a new
 /// one right after the jump, where nothing falls through into it. The walk is
 /// back to front, so everything a jump can reach is already placed.
-fn lay_out(insns: &[Insn], targets: &[[usize; 2]], keep: &[bool]) -> Vec<Insn> {
+fn lay_out(
+    insns: &[Insn],
+    targets: &[[usize; 2]],
+    keep: &[bool],
+    stores: &[Option<u32>],
+) -> Vec<Insn> {
     let n = insns.len();
     let mut out: Vec<Insn> = Vec::with_capacity(n); // last instruction first
 
@@ -212,6 +344,8 @@ fn lay_out(insns: &[Insn], targets: &[[usize; 2]], keep: &[bool]) -> Vec<Insn> {
                 insn.k = (out.len() - land[t][0]) as u32;
                 land[t][1] = out.len() + 1;
             }
+            // A jump past this instruction also skips the store.
+            out.extend(stores[i].map(Insn::st));
             out.push(insn);
         }
         land[i] = [out.len(); 2];
@@ -292,6 +426,9 @@ mod tests {
     }
     fn ret_drop() -> Insn {
         Insn::ret_k(BPF_DROP)
+    }
+    fn ld_mem(k: u32) -> Insn {
+        Insn::stmt(BPF_LD | BPF_MEM, k)
     }
 
     #[test]
@@ -388,11 +525,11 @@ mod tests {
     }
 
     #[test]
-    fn load_at_join_with_conflicting_a_is_kept() {
+    fn load_at_join_with_conflicting_a_is_cached() {
         // [3] joins two paths: fall-through from [2] carries A = ldb[23],
         // the jf edge from [1] carries A = ldh[12]. The states conflict, so
-        // the ldh[12] at [3] is live.
-        let insns = vec![
+        // the ldh[12] at [3] cannot go, but it was loaded on both paths.
+        let mut insns = vec![
             Insn::ldh_abs(12),
             Insn::jeq_k(0x0800, 0, 1), // jt → [2], jf → [3]
             Insn::ldb_abs(23),
@@ -401,9 +538,11 @@ mod tests {
             ret_accept(),
             ret_drop(),
         ];
-        let mut optimized = insns.clone();
-        optimize(&mut optimized);
-        assert_eq!(optimized, insns);
+        let mut want = insns.clone();
+        want[3] = ld_mem(0);
+        want.insert(1, Insn::st(0));
+        optimize(&mut insns);
+        assert_eq!(insns, want);
     }
 
     #[test]
@@ -454,12 +593,133 @@ mod tests {
     }
 
     #[test]
-    fn intervening_a_write_blocks_load_removal() {
+    fn load_after_an_a_write_is_cached() {
         let mut insns = vec![
             Insn::ldh_abs(12),
             Insn::and_k(0xff),
-            Insn::ldh_abs(12), // A was modified — load is live
+            Insn::ldh_abs(12), // A was modified — not a no-op
             Insn::jeq_k(0x0800, 0, 1),
+            ret_accept(),
+            ret_drop(),
+        ];
+        let mut want = insns.clone();
+        want[2] = ld_mem(0);
+        want.insert(1, Insn::st(0));
+        optimize(&mut insns);
+        assert_eq!(insns, want);
+    }
+
+    #[test]
+    fn load_missing_on_one_path_is_kept() {
+        // [4] is reached from [1] without ldb[23] having run.
+        let mut insns = vec![
+            Insn::ldh_abs(12),
+            Insn::jeq_k(0x0800, 0, 2), // jt → [2], jf → [4]
+            Insn::ldb_abs(23),
+            Insn::and_k(1),
+            Insn::ldb_abs(23),
+            Insn::jeq_k(6, 0, 1),
+            ret_accept(),
+            ret_drop(),
+        ];
+        let before = insns.clone();
+        optimize(&mut insns);
+        assert_eq!(insns, before);
+    }
+
+    #[test]
+    fn indirect_load_is_reused_only_for_the_same_x() {
+        let mut insns = vec![
+            Insn::ldx_msh(14),
+            Insn::ldh_ind(14),
+            Insn::jeq_k(1, 2, 0),
+            Insn::ldh_ind(14), // redundant
+            Insn::jeq_k(2, 0, 2),
+            Insn::ldx_imm(40), // reached from [2] and [4]
+            Insn::ldh_ind(14), // another X: live
+            Insn::jeq_k(3, 0, 1),
+            ret_accept(),
+            ret_drop(),
+        ];
+        let mut want = insns.clone();
+        want.remove(3);
+        want[2].jt = 1;
+        optimize(&mut insns);
+        assert_eq!(insns, want);
+    }
+
+    #[test]
+    fn scratch_slots_already_in_use_are_left_alone() {
+        let mut insns = vec![
+            Insn::ldh_abs(12),
+            Insn::st(0),
+            Insn::and_k(0xff),
+            Insn::ldh_abs(12),
+            Insn::ldx_mem(0),
+            Insn::jeq_x(0, 1),
+            ret_accept(),
+            ret_drop(),
+        ];
+        let mut want = insns.clone();
+        want[3] = ld_mem(1);
+        want.insert(1, Insn::st(1));
+        optimize(&mut insns);
+        assert_eq!(insns, want);
+    }
+
+    #[test]
+    fn only_stores_that_are_read_are_kept() {
+        let mut insns = vec![
+            Insn::ldb_abs(23),
+            Insn::jeq_k(6, 0, 2), // jt → [2], jf → [4]
+            Insn::ldh_abs(12),    // loaded again before any reuse
+            Insn::and_k(1),
+            Insn::ldh_abs(12),
+            Insn::and_k(1),
+            Insn::ldh_abs(12), // reuse of [4]
+            Insn::jeq_k(0x0800, 0, 1),
+            ret_accept(),
+            ret_drop(),
+        ];
+        let mut want = insns.clone();
+        want[6] = ld_mem(0);
+        want.insert(5, Insn::st(0));
+        optimize(&mut insns);
+        assert_eq!(insns, want);
+    }
+
+    /// Linux refuses (`EINVAL`) to read a slot right after a `ret` that is
+    /// reached without storing to it, though nothing goes from one to the other.
+    #[test]
+    fn load_after_a_ret_is_only_cached_if_stored_before_the_ret() {
+        let mut insns = vec![
+            Insn::stmt(BPF_LD | crate::bpf::BPF_LEN, 0),
+            Insn::jump(BPF_JMP | crate::bpf::BPF_JGT, 60, 0, 3),
+            Insn::ldh_abs(12),
+            Insn::and_k(0xff),
+            Insn::ja(1),
+            ret_drop(),
+            Insn::ldh_abs(12),
+            Insn::jeq_k(0x0800, 0, 1),
+            ret_accept(),
+            ret_drop(),
+        ];
+        let before = insns.clone();
+        optimize(&mut insns);
+        assert_eq!(insns, before);
+    }
+
+    #[test]
+    fn ancillary_loads_are_never_reused() {
+        // SKF_AD_NLATTR searches for the attribute type in X.
+        let nlattr = Insn::ldw_abs(ANCILLARY + 12);
+        let mut insns = vec![
+            nlattr,
+            nlattr,
+            Insn::and_k(1),
+            Insn::ldx_imm(2),
+            nlattr,
+            Insn::jeq_k(0, 0, 1),
             ret_accept(),
             ret_drop(),
         ];
