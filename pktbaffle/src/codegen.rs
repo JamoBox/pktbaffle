@@ -69,7 +69,8 @@ pub enum LinkType {
     Ethernet,
     /// Raw IPv4 or IPv6 (no link-layer header).
     RawIp,
-    /// Linux "cooked" capture (SLL/SLL2, 16-byte header).
+    /// Linux "cooked" capture v1 (`DLT_LINUX_SLL`, 16-byte header). SLL2 is not
+    /// supported.
     LinuxSll,
 }
 

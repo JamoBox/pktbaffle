@@ -49,7 +49,7 @@ Cross-platform packet capture with [pktbaffle](../) filter expressions. Capture 
 
 ```toml
 [dependencies]
-pkttap = "0.3"
+pkttap = "0.5"
 ```
 
 **Runtime dependencies by platform:**

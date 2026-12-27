@@ -38,14 +38,14 @@ A pure-Rust compiler for libpcap-style packet filter expressions. Parse the same
 
 ```toml
 [dependencies]
-pktbaffle = "0.2"
+pktbaffle = "0.3"
 ```
 
 To enable the software BPF interpreter (for userspace packet matching without a kernel):
 
 ```toml
 [dependencies]
-pktbaffle = { version = "0.2", features = ["vm"] }
+pktbaffle = { version = "0.3", features = ["vm"] }
 ```
 
 ---
@@ -69,16 +69,12 @@ Print the disassembly of a filter:
 
 ```
 $ cargo run --example dump_filter -- "tcp and port 80"
-Filter: "tcp and port 80"  (13 instructions)  target=Classic
+Filter: "tcp and port 80"  (18 instructions)  target=Classic
 (000) ldh      [12]
-(001) jeq      #0x800           jt 2     jf 12
-(002) ldb      [23]
-(003) jeq      #0x6             jt 4     jf 12
-(004) ldh      [20]
-(005) jset     #0x1fff          jt 12    jf 6
-(006) ldxb     4*([14]&0xf)
-(007) ldh      [x + 14]
-(008) jeq      #0x50            jt 11    jf 9
+(001) jeq      #0x86dd          jt 9     jf 2
+(002) jeq      #0x800           jt 3     jf 17
+(003) ldb      [23]
+(004) jeq      #0x6             jt 5     jf 17
 ...
 
 $ cargo run --example dump_filter -- --ebpf "tcp port 80"
@@ -328,6 +324,7 @@ ip broadcast              # IPv4 broadcast destination
 ip multicast              # IPv4 multicast destination (224.0.0.0/4)
 ip6 multicast             # IPv6 multicast destination (ff00::/8)
 ether broadcast           # Ethernet broadcast (ff:ff:ff:ff:ff:ff)
+ether multicast           # Ethernet group address, broadcast included
 ```
 
 ### Packet length
@@ -555,7 +552,7 @@ for insn in ebpf.instructions() {
 
 ### Disassembly
 
-Classic BPF programs implement `Display`, producing a `tcpdump`-style listing:
+Classic BPF programs implement `Display`, producing a listing in the style of `tcpdump -d`. It is not identical: return values and arithmetic constants are in hexadecimal.
 
 ```rust
 let prog = compile("tcp port 80", LinkType::Ethernet, Target::Classic)?;
@@ -565,16 +562,24 @@ print!("{}", prog.as_classic().unwrap());
 Output:
 
 ```
-(000) ldh  [12]
-(001) jeq  #0x800           jt 2    jf 7
-(002) ldb  [23]
-(003) jeq  #0x6             jt 4    jf 7
-(004) ldh  [20]
-(005) jset #0x1fff          jt 7    jf 6
-(006) ldx  4*([14]&0xf)
-(007) ret  #0
-(008) ldh  [x+0]
-...
+(000) ldh      [12]
+(001) jeq      #0x86dd          jt 9     jf 2
+(002) jeq      #0x800           jt 3     jf 17
+(003) ldb      [23]
+(004) jeq      #0x6             jt 5     jf 17
+(005) ldh      [20]
+(006) jset     #0x1fff          jt 17    jf 7
+(007) ldxb     4*([14]&0xf)
+(008) ja       12
+(009) ldb      [20]
+(010) jeq      #0x6             jt 11    jf 17
+(011) ldx      #0x28
+(012) ldh      [x + 14]
+(013) jeq      #0x50            jt 16    jf 14
+(014) ldh      [x + 16]
+(015) jeq      #0x50            jt 16    jf 17
+(016) ret      #0xffffffff
+(017) ret      #0x0
 ```
 
 ### Instruction count and emptiness
@@ -632,7 +637,7 @@ Enable the `vm` feature to run a classic BPF program against a byte slice in use
 
 ```toml
 [dependencies]
-pktbaffle = { version = "0.2", features = ["vm"] }
+pktbaffle = { version = "0.3", features = ["vm"] }
 ```
 
 ```rust
@@ -660,13 +665,28 @@ Call `pktbaffle::parse` to turn a filter string into an AST (`ast::Expr`) withou
 ```rust
 let expr = pktbaffle::parse("host 10.0.0.1 and tcp port 22")?;
 println!("{expr:#?}");
-// Expr::And(
-//   Expr::Primitive(Primitive::Host { addr: 10.0.0.1, dir: SrcOrDst }),
-//   Expr::And(
-//     Expr::Primitive(Primitive::Proto(Proto::Tcp)),
-//     Expr::Primitive(Primitive::Port { port: 22, dir: SrcOrDst, proto: Some(Tcp) }),
-//   ),
-// )
+```
+
+Output:
+
+```
+And(
+    Primitive(
+        Host {
+            addr: 10.0.0.1,
+            dir: SrcOrDst,
+        },
+    ),
+    Primitive(
+        Port {
+            port: 22,
+            dir: SrcOrDst,
+            proto: Some(
+                Tcp,
+            ),
+        },
+    ),
+)
 ```
 
 ---
@@ -708,7 +728,7 @@ The link type tells the compiler which layer-2 framing to expect. It determines 
 |--------------|---------|---------------|-------------|
 | `Ethernet`   | Ethernet II (14-byte header) | 14 | `AF_PACKET` sockets, Ethernet NICs, most pcap files |
 | `RawIp`      | No link-layer header | 0 | TUN interfaces, raw IP sockets, `DLT_RAW` captures (IPv4 and IPv6, told apart by the version nibble) |
-| `LinuxSll`   | Linux cooked (16-byte SLL header) | 16 | `any` pseudo-interface (`tcpdump -i any`) |
+| `LinuxSll`   | Linux cooked v1 (16-byte SLL header) | 16 | `any` pseudo-interface, captured as `DLT_LINUX_SLL` (`tcpdump -i any -y LINUX_SLL`) |
 
 ```rust
 // Ethernet NIC
@@ -720,6 +740,8 @@ compile("tcp port 80", LinkType::RawIp, Target::Classic)?;
 // "any" interface
 compile("tcp port 80", LinkType::LinuxSll, Target::Classic)?;
 ```
+
+The 20-byte SLL2 header (`DLT_LINUX_SLL2`), which newer versions of `tcpdump` write for `-i any` by default, is not supported.
 
 If the wrong link type is used, field offsets will be wrong and the filter will produce incorrect results — it will compile without error but match the wrong packets. Always match the link type to your actual capture source.
 
@@ -733,7 +755,6 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
 - **Byte-access arithmetic** — constants can be applied to one packet field, on the left of the comparison. Unlike libpcap, arithmetic between two fields (`ip[0] + ip[1] == 3`), on a field on the right, on a constant that comes first (`1 == ip[0]`), and an offset read from the packet (`ip[ip[0]]`) are a `ParseError`; `%` on a field is a `CodegenError`.
 - **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
-- **`ether multicast`** — parsed but generates a stub that always accepts; use `ip multicast` or `ip6 multicast` instead.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 
@@ -747,7 +768,7 @@ See [`pkttap/README.md`](../pkttap/README.md) for full documentation.
 
 ```toml
 [dependencies]
-pkttap = "0.3"
+pkttap = "0.5"
 ```
 
 ```rust
