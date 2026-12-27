@@ -3,10 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pktbaffle::codegen::LinkType;
-use pktbaffle::{compile, Target};
+use pktbaffle::codegen::{self, LinkType};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::file::FileCapture;
 use crate::live::{self, Live};
 use crate::packet::PacketRef;
@@ -84,6 +83,11 @@ impl CaptureBuilder {
     }
 
     /// Attach a pre-compiled cBPF program.
+    ///
+    /// For a live capture on Linux whose filter contains `vlan`, `inbound` or
+    /// `outbound`, compile it with [`pktbaffle::codegen::compile_linux_live`],
+    /// as [`filter`](Self::filter) does; for anything else, with
+    /// [`pktbaffle::compile`].
     pub fn filter_program(mut self, program: pktbaffle::bpf::Program) -> Self {
         self.filter = Some(FilterSpec::Program(program));
         self
@@ -175,7 +179,7 @@ impl CaptureBuilder {
                 // Query the interface's actual link type before compiling the filter
                 // so that field offsets in the BPF program match the captured frames.
                 let link_type = live::query_link_type(&iface)?;
-                let prog = compile_filter(self.filter, link_type)?;
+                let prog = compile_filter(self.filter, link_type, true)?;
                 let live = Live::open(
                     &iface,
                     prog.as_ref(),
@@ -301,21 +305,28 @@ impl Capture {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// The program for `spec`, to attach to a live capture or to run on a file.
+///
+/// Live on Linux, `vlan`, `inbound` and `outbound` have to look in the kernel's
+/// packet metadata, which is where the direction and a received frame's
+/// outermost tag are. Other kernels have no such metadata for a filter to read,
+/// and neither do files.
 pub(crate) fn compile_filter(
     spec: Option<FilterSpec>,
     link: LinkType,
+    live: bool,
 ) -> Result<Option<pktbaffle::bpf::Program>> {
     match spec {
         None => Ok(None),
         Some(FilterSpec::Program(p)) => Ok(Some(p)),
         Some(FilterSpec::String(s)) => {
-            let prog = compile(&s, link, Target::Classic)?;
-            match prog {
-                pktbaffle::Program::Classic(p) => Ok(Some(p)),
-                pktbaffle::Program::Extended(_) => Err(Error::Platform(
-                    "unexpected eBPF program for live capture".into(),
-                )),
-            }
+            let expr = pktbaffle::parse(&s)?;
+            let prog = if live && cfg!(target_os = "linux") {
+                codegen::compile_linux_live(&expr, link)?
+            } else {
+                codegen::compile(&expr, link)?
+            };
+            Ok(Some(prog))
         }
     }
 }

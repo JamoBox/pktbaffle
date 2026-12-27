@@ -114,8 +114,8 @@ fn redundant_conjuncts_are_free() {
     );
     assert_eq!(
         eth("ip and host 1.2.3.4"),
-        eth("host 1.2.3.4"),
-        "'ip and host' ≡ 'host'"
+        eth("ip host 1.2.3.4"),
+        "'ip and host' ≡ 'ip host'"
     );
 }
 
@@ -175,8 +175,9 @@ fn list_length_does_not_add_packet_loads() {
     let host = |i: usize| format!("10.0.{}.{}", i / 250, i % 250);
     let range = |i: usize| format!("{}-{}", 10 * i + 1, 10 * i + 5);
     type Arg<'a> = &'a dyn Fn(usize) -> String;
-    // (operator, term, its argument, loads on Ethernet and RawIp)
-    let lists: [(&str, &str, Arg, usize); 10] = [
+    // (operator, term, its argument, loads on Ethernet and RawIp). On Ethernet
+    // a `host` list also loads the addresses of ARP and RARP (#140).
+    let lists: [(&str, &str, Arg, usize); 11] = [
         ("or", "port", &port, 7),
         ("and", "not port", &port, 7),
         ("or", "tcp dst port", &port, 6),
@@ -184,12 +185,23 @@ fn list_length_does_not_add_packet_loads() {
         ("or", "host", &host, 3),
         ("and", "not host", &host, 3),
         ("or", "src host", &host, 2),
+        ("or", "arp host", &host, 3),
         ("or", "portrange", &range, 7),
         ("and", "not portrange", &range, 7),
         ("and", "not udp dst portrange", &range, 6),
     ];
     for link in [LinkType::Ethernet, LinkType::RawIp] {
-        for (op, term, arg, loads) in lists {
+        for (op, term, arg, mut loads) in lists {
+            if link == LinkType::RawIp && term.starts_with("arp") {
+                continue;
+            }
+            if link == LinkType::Ethernet && !term.starts_with("arp") {
+                loads += match term {
+                    "src host" => 1,
+                    t if t.ends_with("host") => 2,
+                    _ => 0,
+                };
+            }
             for n in [3, 50, 250] {
                 let terms: Vec<_> = (0..n).map(|i| format!("{term} {}", arg(i))).collect();
                 let prog = compile(&terms.join(&format!(" {op} ")), link, Target::Classic)
@@ -215,11 +227,46 @@ fn long_src_and_dst_list_still_fits() {
             i % 250
         )
     };
-    let pairs: Vec<_> = (0..1000).map(pair).collect();
-    eth(&format!(
-        "{} or host 1.1.1.1 or host 2.2.2.2",
-        pairs.join(" or ")
-    ));
+    let filter = |n| {
+        let pairs: Vec<_> = (0..n).map(pair).collect();
+        format!("{} or host 1.1.1.1 or host 2.2.2.2", pairs.join(" or "))
+    };
+    // Twice the size with ARP and RARP (#140): libpcap 1.10.3 needs 4841
+    // instructions for 500 pairs.
+    eth(&filter(500));
+    eth(&filter(1000)
+        .replace("(src", "(ip src")
+        .replace("and dst", "and ip dst"));
+    compile(&filter(1000), LinkType::RawIp, Target::Classic).unwrap();
+}
+
+/// The programs of libpcap 1.10.3 (`tcpdump -d`), which returns 262144 where
+/// these return 0xffffffff: IPv4, then ARP and RARP (#140, #190).
+#[test]
+fn host_and_net_programs_are_libpcaps() {
+    let ld = |k| insn(0x20, 0, 0, k);
+    let jeq = |k, jt, jf| insn(JEQ_K, jt, jf, k);
+    let mask = insn(AND_K, 0, 0, 0xffff_0000);
+    let ret = |k| insn(RET_K, 0, 0, k);
+    #[rustfmt::skip]
+    let host_10 = [
+        insn(LDH_ABS, 0, 0, 12), jeq(0x0800, 0, 4),
+        ld(26), jeq(10, 8, 0), ld(30), jeq(10, 6, 7),
+        jeq(0x0806, 1, 0), jeq(0x8035, 0, 5),
+        ld(28), jeq(10, 2, 0), ld(38), jeq(10, 0, 1),
+        ret(ACCEPT), ret(DROP),
+    ];
+    assert_eq!(eth("host 10"), host_10);
+    let net = 0x0100_0000;
+    #[rustfmt::skip]
+    let net_256 = [
+        insn(LDH_ABS, 0, 0, 12), jeq(0x0800, 0, 6),
+        ld(26), mask, jeq(net, 11, 0), ld(30), mask, jeq(net, 8, 9),
+        jeq(0x0806, 1, 0), jeq(0x8035, 0, 7),
+        ld(28), mask, jeq(net, 3, 0), ld(38), mask, jeq(net, 0, 1),
+        ret(ACCEPT), ret(DROP),
+    ];
+    assert_eq!(eth("net 256"), net_256);
 }
 
 /// The guards in front of a `not` chain stay shared.
@@ -295,6 +342,15 @@ mod semantics {
 
     fn matches(filter: &str, pkt: &[u8]) -> bool {
         matches_on(filter, LinkType::Ethernet, pkt)
+    }
+
+    /// `filter` compiled for Ethernet, or `None` if no packet can match it: an
+    /// error, as in libpcap 1.10.3.
+    fn satisfiable(filter: &str) -> Option<pktbaffle::Program> {
+        match compile(filter, LinkType::Ethernet, Target::Classic) {
+            Err(e) if e.to_string().contains("rejects all packets") => None,
+            result => Some(result.unwrap_or_else(|e| panic!("compile({filter:?}): {e}"))),
+        }
     }
 
     fn matches_on(filter: &str, link: LinkType, pkt: &[u8]) -> bool {
@@ -501,14 +557,10 @@ mod semantics {
         assert!(matches(f, &arp()));
     }
 
-    // ── contradictory chains keep their (never-matching) semantics ─────────
-
     #[test]
-    fn vlan_then_ip_still_never_matches_plain_frames() {
-        // This dialect does not shift offsets after `vlan`, so `vlan and ip`
-        // cannot match: a plain IPv4 frame fails the vlan check and a tagged
-        // frame fails the ip check. The optimizer must preserve that, not
-        // "fix" it.
+    fn vlan_then_ip_needs_a_whole_tag() {
+        // `ip` is tested behind the tag, so neither a plain IPv4 frame nor one
+        // that merely has the tag's ethertype matches.
         let f = "vlan and ip and tcp port 80";
         assert!(!matches(f, &tcp4(80, 1)));
         let mut tagged = tcp4(80, 1);
@@ -537,6 +589,9 @@ mod semantics {
     /// each primitive compiled alone carries no inherited facts, so any
     /// unsound elision in the compound shows up as a mismatch.
     ///
+    /// `vlan`, `mpls` and `pppoes` are left out: they change what later
+    /// primitives mean (see `ENCAP_VERDICTS` in `vm_parity.rs`).
+    ///
     /// Packets are sized so no in-pool primitive performs an out-of-bounds
     /// load on them; an OOB aborts the whole program rather than just one
     /// arm, which would make the OR comparison invalid.
@@ -563,10 +618,8 @@ mod semantics {
             "sctp port 9899",
             "ether host aa:bb:cc:dd:ee:ff",
             "ether multicast",
-            "vlan",
-            "vlan 100",
-            "mpls",
-            "pppoes",
+            "ether proto 0x8100",
+            "pppoed",
             "ip multicast",
             "ip broadcast",
             "ip6 multicast",
@@ -653,12 +706,11 @@ mod semantics {
                             .collect(),
                     ),
                 ] {
-                    let prog = compile(&expr, LinkType::Ethernet, Target::Classic)
-                        .unwrap_or_else(|e| panic!("compile({expr:?}): {e}"));
-                    let prog = prog.as_classic().unwrap();
+                    let prog = satisfiable(&expr);
                     for (k, pkt) in corpus.iter().enumerate() {
+                        let matches = |p: &pktbaffle::Program| p.as_classic().unwrap().matches(pkt);
                         assert_eq!(
-                            prog.matches(pkt),
+                            prog.as_ref().is_some_and(matches),
                             expect[k],
                             "{expr:?} disagrees with composed primitives on packet #{k}"
                         );
@@ -676,7 +728,7 @@ mod semantics {
             ("ip", "tcp", "port 80"),
             ("tcp", "port 80", "port 443"),
             ("ip6", "icmp6", "len > 50"),
-            ("vlan", "ip", "tcp port 80"),
+            ("ether proto 0x8100", "ip", "tcp port 80"),
             ("port 80", "tcp port 80", "udp"),
             ("host 10.0.0.1", "tcp", "dst port 443"),
             ("net 10.0.0.0/8", "udp port 53", "ip multicast"),
@@ -701,11 +753,7 @@ mod semantics {
         .collect();
 
         let run = |f: &str, pkt: &[u8]| -> bool {
-            compile(f, LinkType::Ethernet, Target::Classic)
-                .unwrap_or_else(|e| panic!("compile({f:?}): {e}"))
-                .as_classic()
-                .unwrap()
-                .matches(pkt)
+            satisfiable(f).is_some_and(|p| p.as_classic().unwrap().matches(pkt))
         };
 
         for (a, b, c) in triples {

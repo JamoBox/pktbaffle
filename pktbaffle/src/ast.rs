@@ -112,22 +112,23 @@ pub enum Proto {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Primitive {
-    /// Match a host IP address.
+    /// Match a host IP address; IPv4 ones in ARP and RARP packets too.
     Host { addr: IpAddr, dir: Dir },
-    /// Match packets on a transport-layer port.
+    /// Match packets on a transport-layer port; without `proto`, a TCP, UDP or
+    /// SCTP one.
     Port {
         port: u16,
         dir: Dir,
         proto: Option<Proto>,
     },
-    /// Match packets in a port range (inclusive).
+    /// Match packets in a port range (inclusive); `proto` as for `Port`.
     PortRange {
         lo: u16,
         hi: u16,
         dir: Dir,
         proto: Option<Proto>,
     },
-    /// Match an IPv4 network.
+    /// Match an IPv4 network, in ARP and RARP packets too.
     Net { net: IpNet, dir: Dir },
     /// Match an IPv6 network prefix.
     Net6 { net: Ipv6Net, dir: Dir },
@@ -148,9 +149,18 @@ pub enum Primitive {
     IpMulticast,
     /// Match IPv6 multicast (first byte of destination IPv6 address == 0xff).
     Ip6Multicast,
-    /// Match VLAN-tagged packets (ethertype 0x8100), optionally with a specific VLAN ID.
+    /// Match VLAN-tagged packets (ethertype 0x8100, 0x88a8 or 0x9100),
+    /// optionally with a specific VLAN ID.
+    ///
+    /// As in libpcap, everything after this primitive in the filter is decoded
+    /// behind the tag, whether joined by `and`, `or` or `not`. [`Mpls`] and
+    /// [`PppoeSession`] do the same for their headers.
+    ///
+    /// [`Mpls`]: Primitive::Mpls
+    /// [`PppoeSession`]: Primitive::PppoeSession
     Vlan { id: Option<u16> },
-    /// Match MPLS-labeled packets (ethertype 0x8847), optionally with a specific label.
+    /// Match MPLS-labeled packets (ethertype 0x8847), optionally with a
+    /// specific label. A second one matches the next label of the stack.
     Mpls { label: Option<u32> },
     /// PPPoE Discovery (ethertype 0x8863).
     PppoeDiscovery,
@@ -162,11 +172,14 @@ pub enum Primitive {
     Ip6ProtoChain(u8),
     /// Packet length comparison: `len relop value`; also used for `less` and `greater`.
     Len { op: CmpOp, value: u32 },
-    /// Inbound direction — not expressible in standard BPF; codegen returns an error.
+    /// Not sent by this host. The direction is in the
+    /// [`LinkType::LinuxSll`](crate::LinkType::LinuxSll) header; for the other
+    /// link types it is only in the metadata of a Linux socket, which
+    /// [`compile_linux_live`](crate::codegen::compile_linux_live) can read.
     Inbound,
-    /// Outbound direction — not expressible in standard BPF; codegen returns an error.
+    /// Sent by this host. As [`Inbound`](Self::Inbound).
     Outbound,
-    /// Raw byte access comparison: `expr[offset:size] op value`.
+    /// Raw byte access comparison: `proto[offset:size] op value`.
     ByteAccess(ByteAccess),
 }
 
@@ -214,7 +227,8 @@ pub enum Layer {
     Raw,
     /// Offset from the start of the network-layer (IP) header.
     Net,
-    /// Offset from the start of the transport-layer header.
+    /// Offset from the end of the IPv4 header, whose length is read from the
+    /// packet. `icmp6[n]` is not this but [`Layer::Net`] at `40 + n`.
     Trans,
 }
 
@@ -223,6 +237,8 @@ pub enum Layer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ByteLoad {
     pub layer: Layer,
+    /// Added to the start of the layer modulo 2^32, as in libpcap: `ip[-1]` is
+    /// the byte before the IP header.
     pub offset: i32,
     pub size: AccessSize,
 }
@@ -251,6 +267,7 @@ pub enum CmpRhs {
 #[non_exhaustive]
 pub struct ByteAccess {
     pub layer: Layer,
+    /// See [`ByteLoad::offset`].
     pub offset: i32,
     pub size: AccessSize,
     /// ALU operations applied to the loaded value before comparison.

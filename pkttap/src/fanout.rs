@@ -187,7 +187,7 @@ impl FanoutGroup {
         }
 
         let link_type = query_link_type(&self.iface)?;
-        let prog = compile_filter(self.filter, link_type)?;
+        let prog = compile_filter(self.filter, link_type, true)?;
         let mode = self.mode.kernel_value();
 
         let mut captures = Vec::with_capacity(n);

@@ -8,9 +8,21 @@
 //! ```text
 //! expr      ::= not_expr (('and' | 'or')? not_expr)*   // juxtaposition = AND
 //! not_expr  ::= ('not' | '!')* atom
-//! atom      ::= '(' expr ')' | primitive
-//! primitive ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') id | ...
+//! atom      ::= '(' expr ')' | qualifier id | id | relation | primitive
+//! qualifier ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') | ...
+//! id        ::= ('not' | '!')* (address | number | '(' id (('and' | 'or') id)* ')')
+//! relation  ::= arith ('=' | '!=' | '<' | '<=' | '>' | '>=') arith
+//! arith     ::= number | proto '[' arith (':' size)? ']' | '(' arith ')' | '-' arith
+//!             | arith ('*' | '/' | '%' | '+' | '-' | '<<' | '>>' | '&' | '^' | '|') arith
 //! ```
+//!
+//! An `id` with no qualifier takes the one of the operand before it, so
+//! `src host A or B` is `src host A or src host B`. It is an error if there is
+//! no operand before it, or if that is not a qualified one (`tcp or 80`).
+//!
+//! Only part of `arith` is supported: it has to fold to a constant or to one
+//! packet field with constants applied to it. A relation starts with a field,
+//! nothing is applied to a field on its right, and an offset is a constant.
 
 use std::net::IpAddr;
 
@@ -40,7 +52,7 @@ pub fn parse(tokens: &[Spanned]) -> Result<Expr> {
     let mut p = Parser {
         tokens,
         pos: 0,
-        depth: 0,
+        qual: None,
     };
     let expr = p.parse_expr()?;
     if p.pos < p.tokens.len() {
@@ -58,21 +70,132 @@ pub fn parse(tokens: &[Spanned]) -> Result<Expr> {
 /// limit only exists to reject absurd input the way libpcap does (#199).
 const MAX_PAREN_DEPTH: usize = 9995;
 
-/// Recursion budget for offset expressions inside `[...]`, which are parsed
-/// recursively (#135).
-const MAX_OFFSET_DEPTH: usize = 127;
+/// An arithmetic expression, folded as far as it has been parsed.
+enum Value {
+    /// A constant, and the first literal it was written with. libpcap also
+    /// checks a divisor or shift count by that literal alone, so it rejects
+    /// `ip[0] / (0 + 2)` and `ip[0] >> (32 - 4)`.
+    Const(u32, u32),
+    /// A packet field and what is applied to it, in order.
+    Field(ByteLoad, Vec<(ArithOp, u32)>),
+}
 
-/// Budget charged against `MAX_OFFSET_DEPTH` for each `(` nested inside a
-/// `[...]` offset. A level re-enters seven `parse_offset_*` frames, so at 4
-/// the limit is 31 levels and fits a 256 KiB stack even unoptimised. A unary
-/// `-` is a single frame and costs 1, for 127 levels.
-const OFFSET_PAREN_COST: usize = 4;
+/// What waits for its right operand in `Parser::parse_arith`.
+#[derive(Clone, Copy)]
+enum Pending {
+    Paren,
+    Neg,
+    Binary(ArithOp),
+}
+
+/// Whether `left` takes the operand between it and `right`.
+///
+/// libpcap's grammar gives `^` and `%` no precedence, so bison lets whatever is
+/// on their right take the operand: `7 % 4 + 1` is `7 % (4 + 1)` and
+/// `1 | 2 ^ 3 | 4` is `1 | (2 ^ (3 | 4))`.
+fn binds_first(left: Pending, right: ArithOp) -> bool {
+    let precedence = |op| match op {
+        ArithOp::Or => Some(1),
+        ArithOp::And => Some(2),
+        ArithOp::Shl | ArithOp::Shr => Some(3),
+        ArithOp::Add | ArithOp::Sub => Some(4),
+        ArithOp::Mul | ArithOp::Div => Some(5),
+        ArithOp::Xor | ArithOp::Mod => None,
+    };
+    let left = match left {
+        Pending::Paren => None,
+        Pending::Neg => Some(6),
+        Pending::Binary(op) => precedence(op),
+    };
+    matches!((left, precedence(right)), (Some(l), Some(r)) if l >= r)
+}
+
+/// `left op right`, in libpcap's unsigned 32-bit arithmetic.
+fn apply(op: ArithOp, left: Value, right: Value) -> std::result::Result<Value, &'static str> {
+    let Value::Const(n, first) = right else {
+        return Err("a packet field cannot be the right operand of an arithmetic operator");
+    };
+    let is_const = matches!(left, Value::Const(..));
+    match op {
+        ArithOp::Div | ArithOp::Mod if n == 0 || first == 0 => return Err("division by zero"),
+        // Only constants may be shifted by a count that folds to more than 31.
+        ArithOp::Shl | ArithOp::Shr if first > 31 || (n > 31 && !is_const) => {
+            return Err("shift by more than 31 bits")
+        }
+        _ => {}
+    }
+    Ok(match left {
+        Value::Field(load, mut ops) => {
+            ops.push((op, n));
+            Value::Field(load, ops)
+        }
+        Value::Const(l, first) => {
+            let folded = match op {
+                ArithOp::Add => l.wrapping_add(n),
+                ArithOp::Sub => l.wrapping_sub(n),
+                ArithOp::Mul => l.wrapping_mul(n),
+                ArithOp::Div => l / n,
+                ArithOp::Mod => l % n,
+                ArithOp::And => l & n,
+                ArithOp::Or => l | n,
+                ArithOp::Xor => l ^ n,
+                ArithOp::Shl => l.checked_shl(n).unwrap_or(0),
+                ArithOp::Shr => l.checked_shr(n).unwrap_or(0),
+            };
+            Value::Const(folded, first)
+        }
+    })
+}
+
+/// `checks` and then `last`, joined with `and`.
+fn all_of(checks: Vec<Primitive>, last: Primitive) -> Expr {
+    let mut all = checks.into_iter().chain([last]).map(Expr::Primitive);
+    let first = all.next().expect("at least `last`");
+    all.fold(first, |l, r| Expr::And(Box::new(l), Box::new(r)))
+}
+
+/// What an address, port or number stands for: the words before it, or those
+/// it inherits from the operand before it (#137).
+#[derive(Clone)]
+struct Qualifier {
+    /// The protocol name in front, as in `arp host` or `tcp port`.
+    proto: Option<Primitive>,
+    dir: Dir,
+    kind: IdKind,
+}
+
+#[derive(Clone, Copy)]
+enum IdKind {
+    Host,
+    Net,
+    Port,
+    PortRange,
+    EtherHost,
+    EtherProto,
+    AnyIpProto,
+    /// `ip proto`, `ip6 protochain`, ...: what the number builds.
+    IpProto(fn(u8) -> Primitive),
+}
+
+/// What an operand is to the grammar. libpcap tells lists of ids, which need a
+/// qualifier in front, from expressions by what comes first after the `(`.
+#[derive(Clone, Copy, PartialEq)]
+enum Operand {
+    /// Complete by itself: `tcp`, `host A`, `(tcp or udp)`.
+    Term,
+    /// A number, in any parentheses.
+    Num,
+    /// Any other id: an address, or `not` and an id.
+    Id,
+    /// Ids in parentheses. It cannot come first inside others: `host ((A))`.
+    Ids,
+}
 
 struct Parser<'a> {
     tokens: &'a [Spanned],
     pos: usize,
-    /// Offset-expression recursion depth, charged by `nested_offset`.
-    depth: usize,
+    /// The qualifier an id at the current position gets.
+    qual: Option<Qualifier>,
 }
 
 impl Parser<'_> {
@@ -127,22 +250,33 @@ impl Parser<'_> {
     /// `!` chain is counted, then applied (#149).
     fn parse_expr(&mut self) -> Result<Expr> {
         /// An enclosing level suspended at a `(`: what it had folded so far
-        /// with the operator joining the group to it, and the `!`s before
-        /// the `(`.
+        /// with the operator joining the group to it, what its first operand
+        /// was, the `!`s before the `(`, and the qualifier in force there,
+        /// with whether it was written right in front.
         struct Open {
             left: Option<(Expr, bool)>,
+            first: Option<Operand>,
             nots: usize,
+            qual: Option<Qualifier>,
+            qualified: bool,
         }
         let mut open: Vec<Open> = Vec::new();
         // The current level so far, and whether the next operand joins it
         // with `or` (else `and`).
         let mut left: Option<(Expr, bool)> = None;
+        // What the level's first operand was: `Ids` after a second id.
+        let mut first: Option<Operand> = None;
         loop {
-            // One operand: `('not' | '!')* ('(' | primitive)`.
-            let mut nots = 0;
-            while self.eat(&Token::Not) || self.eat(&Token::Bang) {
-                nots += 1;
-            }
+            // One operand: `not* ('(' | primitive | id | qualifier not* ('(' | id))`.
+            let mut nots = self.eat_nots();
+            let qualified = match self.parse_qualifier()? {
+                Some(qual) => {
+                    self.qual = Some(qual);
+                    nots += self.eat_nots();
+                    true
+                }
+                None => false,
+            };
             if self.eat(&Token::LParen) {
                 if open.len() == MAX_PAREN_DEPTH {
                     return Err(self.err(format!(
@@ -151,11 +285,45 @@ impl Parser<'_> {
                 }
                 open.push(Open {
                     left: left.take(),
+                    first: first.take(),
                     nots,
+                    qual: self.qual.clone(),
+                    qualified,
                 });
                 continue;
             }
-            let mut operand = self.parse_operand()?;
+            let (mut operand, mut kind) = if qualified || self.at_id() {
+                let start = self.pos;
+                let is_num = matches!(self.cur_tok(), Some(Token::Num(_)));
+                let expr = self.parse_id()?;
+                // One token, so not `80-90`.
+                let kind = match is_num && self.pos == start + 1 {
+                    _ if qualified => Operand::Term,
+                    true => Operand::Num,
+                    false => Operand::Id,
+                };
+                (expr, kind)
+            } else if self.peek_tok(1) == Some(&Token::LBracket) {
+                self.qual = None;
+                // In `(tcp[12] & 0xf0) >> 2 = 20` the `(` suspended the level
+                // for an operand, but it encloses a value: resume the level.
+                let relation = self.parse_relation(|| {
+                    // `host (tcp[0]) = 1` is not a value in parentheses.
+                    let is_value = left.is_none() && nots == 0;
+                    let resumed = if is_value && open.last().is_some_and(|o| !o.qualified) {
+                        open.pop()
+                    } else {
+                        None
+                    };
+                    let Some(outer) = resumed else { return false };
+                    (left, first, nots) = (outer.left, outer.first, outer.nots);
+                    true
+                })?;
+                (relation, Operand::Term)
+            } else {
+                self.qual = None;
+                (Expr::Primitive(self.parse_primitive()?), Operand::Term)
+            };
             // Fold the operand into its level. If no operator follows, the
             // level is complete: close its `(` and fold it, as an operand,
             // into the enclosing level.
@@ -163,6 +331,22 @@ impl Parser<'_> {
                 for _ in 0..nots {
                     operand = Expr::Not(Box::new(operand));
                 }
+                if nots > 0 && kind != Operand::Term {
+                    kind = Operand::Id;
+                }
+                let ids_only = open.last().is_some_and(|o| o.qualified);
+                first = Some(match (first, kind) {
+                    (None, Operand::Term) if !ids_only => kind,
+                    (None, Operand::Num | Operand::Id) => kind,
+                    (Some(Operand::Term), _) => Operand::Term,
+                    (Some(_), Operand::Num | Operand::Id | Operand::Ids) => Operand::Ids,
+                    _ => {
+                        return Err(self.err(
+                            "a qualifier applies to one address, port or number, \
+                             or to a list of them in one pair of parentheses",
+                        ))
+                    }
+                });
                 let expr = match left.take() {
                     None => operand,
                     Some((l, true)) => Expr::Or(Box::new(l), Box::new(operand)),
@@ -177,10 +361,24 @@ impl Parser<'_> {
                 };
                 self.expect(&Token::RParen)?;
                 operand = expr;
+                kind = match first {
+                    _ if outer.qualified => Operand::Term,
+                    Some(Operand::Id) => Operand::Ids,
+                    other => other.expect("the level has an operand"),
+                };
                 nots = outer.nots;
                 left = outer.left;
+                first = outer.first;
+                self.qual = outer.qual;
             }
         }
+    }
+
+    /// Consume any `not`s and `!`s, returning how many there were.
+    fn eat_nots(&mut self) -> usize {
+        let start = self.pos;
+        while self.eat(&Token::Not) || self.eat(&Token::Bang) {}
+        self.pos - start
     }
 
     /// Consume the operator after an operand: `Some(true)` for `or`,
@@ -194,7 +392,9 @@ impl Parser<'_> {
         } else {
             // Implicit AND: only if the current position actually looks like
             // the start of a primitive (so `)` and end of input stop the
-            // loop, as does any dangling token).
+            // loop, as does any dangling token). libpcap has no such operator;
+            // an id only inherits a qualifier over a written one.
+            self.qual = None;
             self.looks_like_primitive_start().then_some(false)
         }
     }
@@ -241,92 +441,154 @@ impl Parser<'_> {
                     | Token::Less
                     | Token::Greater
                     | Token::Gateway
-                    | Token::Ipv4(..)
-                    | Token::Ipv6(_)
-                    | Token::Num(_)
-                    | Token::LBracket
             )
         )
     }
 
-    /// Parse a primitive, with the checks it implies in front.
+    // ── qualifiers and ids ───────────────────────────────────────────────────
+
+    /// True at a token that is an id wherever a qualifier is in force.
+    fn at_id(&self) -> bool {
+        matches!(
+            self.cur_tok(),
+            Some(Token::Ipv4(..) | Token::Ipv6(_) | Token::Num(_) | Token::Mac(_))
+        )
+    }
+
+    /// Consume the qualifier in front of an id, or nothing if there is none.
     ///
-    /// As in libpcap, a protocol name and the qualified address or port after it
-    /// are one primitive, so `not` applies to both (#136): `ip host X` parses as
-    /// `(ip and host X)`. A byte access also requires the header it reads
-    /// (#131): `tcp[13] = 2` parses as
-    /// `ip proto 6 and ip[6:2] & 0x1fff = 0 and tcp[13] = 2`.
-    fn parse_operand(&mut self) -> Result<Expr> {
+    /// As in libpcap, a protocol name is part of it, so `not` applies to the
+    /// name as well (#136), and so do the ids that inherit it.
+    fn parse_qualifier(&mut self) -> Result<Option<Qualifier>> {
         let start = self.pos;
-        let mut prim = self.parse_primitive()?;
-        let mut guards = Vec::new();
-        // One token, so not `ip proto 6`.
-        let is_proto_name =
-            self.pos == start + 1 && matches!(prim, Primitive::Proto(_) | Primitive::AnyIpProto(_));
-        if is_proto_name
-            && matches!(
-                self.cur_tok(),
-                Some(
-                    Token::Src
-                        | Token::Dst
-                        | Token::Host
-                        | Token::Net
-                        | Token::Port
-                        | Token::PortRange
-                )
-            )
-        {
-            let mut qualified = self.parse_primitive()?;
-            match (&prim, &mut qualified) {
-                (
-                    Primitive::Proto(p @ (Proto::Tcp | Proto::Udp | Proto::Sctp)),
-                    Primitive::Port { proto, .. } | Primitive::PortRange { proto, .. },
-                ) if proto.is_none() => *proto = Some(*p),
-                _ => guards.push(prim),
+        let ether = self.eat(&Token::Ether);
+        // `proto` and `protochain`, whose names are the numbers after them.
+        let number = match (self.cur_tok(), self.peek_tok(1)) {
+            _ if ether => None,
+            (Some(Token::Proto), _) => Some((1, IdKind::AnyIpProto)),
+            (Some(Token::Ip), Some(Token::Proto)) => {
+                Some((2, IdKind::IpProto(|n| Primitive::Proto(Proto::Num(n)))))
             }
-            prim = qualified;
-        }
-        if matches!(prim, Primitive::ByteAccess(_)) {
-            // Each accessor is a keyword followed by `[`; there may be one on
-            // either side of the comparison.
-            for pair in self.tokens[start..self.pos].windows(2) {
-                if pair[1].token != Token::LBracket {
-                    continue;
-                }
-                let (proto, transport) = match pair[0].token {
-                    Token::Ip => (Proto::Ip, false),
-                    Token::Ip6 => (Proto::Ip6, false),
-                    Token::Tcp => (Proto::Num(6), true),
-                    Token::Udp => (Proto::Num(17), true),
-                    Token::Icmp => (Proto::Icmp, true),
-                    // `icmp6[...]` still reads at an IPv4 offset (#146).
-                    _ => continue,
-                };
-                // Later fragments have no transport header.
-                let first_fragment = transport.then(|| {
-                    Primitive::ByteAccess(ByteAccess {
-                        layer: Layer::Net,
-                        offset: 6,
-                        size: AccessSize::Half,
-                        alu_ops: vec![(ArithOp::And, 0x1fff)],
-                        op: CmpOp::Eq,
-                        rhs: CmpRhs::Const(0),
-                    })
-                });
-                for guard in std::iter::once(Primitive::Proto(proto)).chain(first_fragment) {
-                    // `tcp[0] = tcp[4]` needs them once.
-                    if !guards.contains(&guard) {
-                        guards.push(guard);
-                    }
-                }
+            (Some(Token::Ip6), Some(Token::Proto)) => {
+                Some((2, IdKind::IpProto(|n| Primitive::Proto(Proto::Ip6Proto(n)))))
             }
+            (Some(Token::Ip), Some(Token::Protochain)) => {
+                Some((2, IdKind::IpProto(Primitive::IpProtoChain)))
+            }
+            (Some(Token::Ip6), Some(Token::Protochain)) => {
+                Some((2, IdKind::IpProto(Primitive::Ip6ProtoChain)))
+            }
+            _ => None,
+        };
+        if let Some((words, kind)) = number {
+            self.pos += words;
+            return Ok(Some(Qualifier {
+                proto: None,
+                dir: Dir::SrcOrDst,
+                kind,
+            }));
         }
-        guards.push(prim);
-        Ok(guards
-            .into_iter()
-            .map(Expr::Primitive)
-            .reduce(|l, r| Expr::And(Box::new(l), Box::new(r)))
-            .expect("at least the primitive"))
+        let is_qualifier = |t: Option<&Token>| {
+            use Token::*;
+            matches!(t, Some(Src | Dst | Host | Net | Port | PortRange))
+        };
+        let mut proto = None;
+        if !ether && !is_qualifier(self.cur_tok()) && is_qualifier(self.peek_tok(1)) {
+            proto = match self.parse_primitive() {
+                // One token, so not `len > 5`, say.
+                Ok(p @ (Primitive::Proto(_) | Primitive::AnyIpProto(_)))
+                    if self.pos == start + 1 =>
+                {
+                    Some(p)
+                }
+                _ => {
+                    self.pos = start;
+                    return Ok(None);
+                }
+            };
+        }
+        let before_dir = self.pos;
+        let dir = self.parse_dir();
+        let has_dir = self.pos > before_dir;
+        let kind = match self.cur_tok() {
+            Some(Token::Host) if ether => IdKind::EtherHost,
+            Some(Token::Proto) if ether => IdKind::EtherProto,
+            Some(Token::Host) => IdKind::Host,
+            Some(Token::Net) if !ether => IdKind::Net,
+            Some(Token::Port) if !ether => IdKind::Port,
+            Some(Token::PortRange) if !ether => IdKind::PortRange,
+            // `host` is the default after a direction.
+            Some(Token::Not | Token::Bang | Token::LParen) if has_dir => {
+                let kind = if ether { IdKind::EtherHost } else { IdKind::Host };
+                return Ok(Some(Qualifier { proto, dir, kind }));
+            }
+            Some(Token::Mac(_)) if ether => {
+                let kind = IdKind::EtherHost;
+                return Ok(Some(Qualifier { proto, dir, kind }));
+            }
+            _ if has_dir && !ether && self.at_id() => {
+                let kind = IdKind::Host;
+                return Ok(Some(Qualifier { proto, dir, kind }));
+            }
+            tok if has_dir && !ether => {
+                return Err(self.err(format!(
+                    "expected 'host', 'net', 'port', 'portrange', or an IP address after direction qualifier, got {tok:?}"
+                )))
+            }
+            _ => {
+                self.pos = start;
+                return Ok(None);
+            }
+        };
+        self.advance();
+        Ok(Some(Qualifier { proto, dir, kind }))
+    }
+
+    /// Parse an address, port or number under the qualifier in force.
+    fn parse_id(&mut self) -> Result<Expr> {
+        let Some(Qualifier { proto, dir, kind }) = self.qual.clone() else {
+            return Err(self.err(format!(
+                "{:?} needs a qualifier such as 'host', 'net' or 'port' before it",
+                self.cur_tok()
+            )));
+        };
+        let l4 = match proto {
+            Some(Primitive::Proto(p @ (Proto::Tcp | Proto::Udp | Proto::Sctp))) => Some(p),
+            _ => None,
+        };
+        let prim = match kind {
+            IdKind::Host => self.parse_host(dir)?,
+            IdKind::Net => self.parse_net(dir)?,
+            IdKind::Port => self.parse_port(dir, l4)?,
+            IdKind::PortRange => self.parse_portrange(dir, l4)?,
+            IdKind::EtherHost => Primitive::EtherHost {
+                addr: self.parse_mac()?,
+                dir,
+            },
+            IdKind::EtherProto => Primitive::EtherProto(self.parse_ethertype()?),
+            // Numbers only: libpcap rejects `proto tcp`.
+            IdKind::AnyIpProto => {
+                Primitive::AnyIpProto(self.parse_num("IP protocol number", u8::MAX)?)
+            }
+            IdKind::IpProto(primitive) => primitive(self.parse_proto_num()?),
+        };
+        let v6 = match prim {
+            Primitive::Host { addr, .. } => Some(addr.is_ipv6()),
+            Primitive::Net { .. } => Some(false),
+            Primitive::Net6 { .. } => Some(true),
+            _ => None,
+        };
+        match (proto, v6) {
+            (Some(Primitive::Proto(Proto::Ip | Proto::Arp | Proto::Rarp)), Some(true))
+            | (Some(Primitive::Proto(Proto::Ip6)), Some(false)) => {
+                Err(self.err("the protocol before the address is for the other IP version"))
+            }
+            (Some(guard), _) if l4.is_none() || v6.is_some() => Ok(Expr::And(
+                Box::new(Expr::Primitive(guard)),
+                Box::new(Expr::Primitive(prim)),
+            )),
+            _ => Ok(Expr::Primitive(prim)),
+        }
     }
 
     // ── primitives ───────────────────────────────────────────────────────────
@@ -373,17 +635,6 @@ impl Parser<'_> {
             // ── bare protocol keywords ───────────────────────────────────────
             Some(Token::Ip) => {
                 self.advance();
-                if self.cur_tok() == Some(&Token::LBracket) {
-                    return self.parse_byte_access(Layer::Net);
-                }
-                if self.eat(&Token::Proto) {
-                    let n = self.parse_proto_num()?;
-                    return Ok(Primitive::Proto(Proto::Num(n)));
-                }
-                if self.eat(&Token::Protochain) {
-                    let n = self.parse_proto_num()?;
-                    return Ok(Primitive::IpProtoChain(n));
-                }
                 if self.eat(&Token::Broadcast) {
                     return Ok(Primitive::IpBroadcast);
                 }
@@ -394,17 +645,6 @@ impl Parser<'_> {
             }
             Some(Token::Ip6) => {
                 self.advance();
-                if self.cur_tok() == Some(&Token::LBracket) {
-                    return self.parse_byte_access(Layer::Net);
-                }
-                if self.eat(&Token::Proto) {
-                    let n = self.parse_proto_num()?;
-                    return Ok(Primitive::Proto(Proto::Ip6Proto(n)));
-                }
-                if self.eat(&Token::Protochain) {
-                    let n = self.parse_proto_num()?;
-                    return Ok(Primitive::Ip6ProtoChain(n));
-                }
                 if self.eat(&Token::Multicast) {
                     return Ok(Primitive::Ip6Multicast);
                 }
@@ -420,16 +660,10 @@ impl Parser<'_> {
             }
             Some(Token::Icmp) => {
                 self.advance();
-                if self.cur_tok() == Some(&Token::LBracket) {
-                    return self.parse_byte_access(Layer::Trans);
-                }
                 Ok(Primitive::Proto(Proto::Icmp))
             }
             Some(Token::Icmp6) => {
                 self.advance();
-                if self.cur_tok() == Some(&Token::LBracket) {
-                    return self.parse_byte_access(Layer::Trans);
-                }
                 Ok(Primitive::Proto(Proto::Icmp6))
             }
             Some(Token::Igmp) => {
@@ -443,24 +677,11 @@ impl Parser<'_> {
 
             Some(Token::Tcp) => {
                 self.advance();
-                if self.cur_tok() == Some(&Token::LBracket) {
-                    return self.parse_byte_access(Layer::Trans);
-                }
                 Ok(Primitive::Proto(Proto::Tcp))
             }
             Some(Token::Udp) => {
                 self.advance();
-                if self.cur_tok() == Some(&Token::LBracket) {
-                    return self.parse_byte_access(Layer::Trans);
-                }
                 Ok(Primitive::Proto(Proto::Udp))
-            }
-
-            Some(Token::Proto) => {
-                self.advance();
-                // Numbers only: libpcap rejects `proto tcp`.
-                let n = self.parse_num("IP protocol number", u8::MAX)?;
-                Ok(Primitive::AnyIpProto(n))
             }
 
             // ── additional IP protocol keywords ──────────────────────────────
@@ -526,39 +747,6 @@ impl Parser<'_> {
 
             Some(Token::Ether) => self.parse_ether_prim(),
 
-            Some(Token::Src) | Some(Token::Dst) => {
-                let dir = self.parse_dir();
-                self.parse_after_dir(dir)
-            }
-
-            Some(Token::Host) => {
-                self.advance();
-                self.parse_host(Dir::SrcOrDst)
-            }
-            Some(Token::Net) => {
-                self.advance();
-                self.parse_net(Dir::SrcOrDst)
-            }
-            Some(Token::Port) => {
-                self.advance();
-                self.parse_port(Dir::SrcOrDst, None)
-            }
-            Some(Token::PortRange) => {
-                self.advance();
-                self.parse_portrange(Dir::SrcOrDst, None)
-            }
-
-            // A bare short address (`10.1`) is a syntax error in libpcap; it
-            // must not become an exact host, so require `host` or `net`.
-            Some(Token::Ipv4(_, parts)) if *parts < 4 => {
-                Err(self
-                    .err("a short IPv4 address needs 'host' or 'net' before it (e.g. host 10.1)"))
-            }
-            Some(Token::Ipv4(..)) | Some(Token::Ipv6(_)) => self.parse_host(Dir::SrcOrDst),
-
-            // ── raw link-layer byte access: [offset:size] op value ───────────
-            Some(Token::LBracket) => self.parse_byte_access(Layer::Raw),
-
             tok => Err(self.err(format!(
                 "unexpected token {:?} — expected a filter primitive",
                 tok
@@ -568,21 +756,8 @@ impl Parser<'_> {
 
     fn parse_ether_prim(&mut self) -> Result<Primitive> {
         self.advance(); // consume `ether`
-        if self.cur_tok() == Some(&Token::LBracket) {
-            return self.parse_byte_access(Layer::Raw);
-        }
-        let dir = self.parse_dir();
+        self.parse_dir();
         match self.cur_tok() {
-            Some(Token::Host) => {
-                self.advance();
-                let mac = self.parse_mac()?;
-                Ok(Primitive::EtherHost { addr: mac, dir })
-            }
-            // `ether src <mac>` / `ether dst <mac>` — host keyword optional
-            Some(Token::Mac(_)) => {
-                let mac = self.parse_mac()?;
-                Ok(Primitive::EtherHost { addr: mac, dir })
-            }
             Some(Token::Broadcast) => {
                 self.advance();
                 Ok(Primitive::EtherHost { addr: MacAddr([0xff; 6]), dir: Dir::Dst })
@@ -590,17 +765,6 @@ impl Parser<'_> {
             Some(Token::Multicast) => {
                 self.advance();
                 Ok(Primitive::EtherMulticast)
-            }
-            Some(Token::Proto) => {
-                self.advance();
-                let ethertype = match self.cur_tok() {
-                    Some(Token::Ip)   => { self.advance(); 0x0800 }
-                    Some(Token::Ip6)  => { self.advance(); 0x86dd }
-                    Some(Token::Arp)  => { self.advance(); 0x0806 }
-                    Some(Token::Rarp) => { self.advance(); 0x8035 }
-                    _ => self.parse_num("EtherType", u16::MAX)?,
-                };
-                Ok(Primitive::EtherProto(ethertype))
             }
             Some(Token::Ip)   => { self.advance(); Ok(Primitive::EtherProto(0x0800)) }
             Some(Token::Ip6)  => { self.advance(); Ok(Primitive::EtherProto(0x86dd)) }
@@ -650,22 +814,6 @@ impl Parser<'_> {
                 }
             }
             _ => Dir::SrcOrDst,
-        }
-    }
-
-    fn parse_after_dir(&mut self, dir: Dir) -> Result<Primitive> {
-        match self.cur_tok() {
-            Some(Token::Host)      => { self.advance(); self.parse_host(dir) }
-            Some(Token::Net)       => { self.advance(); self.parse_net(dir) }
-            Some(Token::Port)      => { self.advance(); self.parse_port(dir, None) }
-            Some(Token::PortRange) => { self.advance(); self.parse_portrange(dir, None) }
-            Some(Token::Ipv4(..)) | Some(Token::Ipv6(_)) | Some(Token::Num(_)) => {
-                self.parse_host(dir)
-            }
-            tok => Err(self.err(format!(
-                "expected 'host', 'net', 'port', 'portrange', or an IP address after direction qualifier, got {:?}",
-                tok
-            ))),
         }
     }
 
@@ -808,85 +956,212 @@ impl Parser<'_> {
 
     fn parse_portrange(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
         let lo = self.parse_port_num()?;
-        self.expect(&Token::Minus)?;
-        let hi = self.parse_port_num()?;
+        // A single port is a range of one, as in libpcap.
+        let hi = match self.eat(&Token::Minus) {
+            true => self.parse_port_num()?,
+            false => lo,
+        };
         // libpcap swaps reversed bounds: `portrange 100-50` is `50-100`.
         let (lo, hi) = if lo > hi { (hi, lo) } else { (lo, hi) };
         Ok(Primitive::PortRange { lo, hi, dir, proto })
     }
 
-    // ── byte-access: layer[offset:size] op value ─────────────────────────────
+    // ── relations: arith op arith ────────────────────────────────────────────
 
-    fn parse_byte_access(&mut self, layer: Layer) -> Result<Primitive> {
-        self.expect(&Token::LBracket)?;
-        let offset = self.parse_offset_expr()?;
-        if offset < 0 {
-            return Err(self.err(format!(
-                "byte-access offset must be non-negative, got {}",
-                offset
-            )));
+    /// Parse a comparison that starts with a packet field, with the checks in
+    /// front that the fields in it are there (#131): `tcp[13] = 2` parses as
+    /// `ip proto 6 and ip[6:2] & 0x1fff = 0 and tcp[13] = 2`.
+    ///
+    /// `close` is asked about a `)` after the left side: see
+    /// [`Self::parse_arith`].
+    fn parse_relation(&mut self, close: impl FnMut() -> bool) -> Result<Expr> {
+        let mut checks = Vec::new();
+        let left = self.parse_arith(Some(&mut checks), close)?;
+        let op = self.parse_cmpop()?;
+        let right = self.parse_arith(Some(&mut checks), || false)?;
+        let (load, alu_ops, rhs) =
+            match (left, right) {
+                (Value::Field(load, ops), Value::Const(n, _)) => (load, ops, CmpRhs::Const(n)),
+                (Value::Field(load, ops), Value::Field(rhs, rhs_ops)) if rhs_ops.is_empty() => {
+                    (load, ops, CmpRhs::Load(rhs))
+                }
+                _ => return Err(self.err(
+                    "arithmetic on a packet field is only supported on the left of a comparison",
+                )),
+            };
+        let relation = Primitive::ByteAccess(ByteAccess {
+            layer: load.layer,
+            offset: load.offset,
+            size: load.size,
+            alu_ops,
+            op,
+            rhs,
+        });
+        Ok(all_of(checks, relation))
+    }
+
+    /// Parse and fold an arithmetic expression. A packet field adds what it
+    /// requires of the packet to `checks`; without `checks` it is an error.
+    ///
+    /// Operators wait for their right operand on an explicit stack, so nesting
+    /// costs heap rather than call stack (#135).
+    ///
+    /// `close` is asked about a `)` that matches no `(` in here. If it returns
+    /// true, everything so far was in parentheses and the expression goes on.
+    fn parse_arith(
+        &mut self,
+        mut checks: Option<&mut Vec<Primitive>>,
+        mut close: impl FnMut() -> bool,
+    ) -> Result<Value> {
+        let mut pending = Vec::new();
+        let mut values = Vec::new();
+        loop {
+            // One operand: `('(' | '-')* (number | field)`.
+            loop {
+                pending.push(match self.cur_tok() {
+                    Some(Token::LParen) => Pending::Paren,
+                    Some(Token::Minus) => Pending::Neg,
+                    _ => break,
+                });
+                self.advance();
+                if pending.len() > MAX_PAREN_DEPTH {
+                    return Err(self.err("arithmetic expression nested too deeply"));
+                }
+            }
+            values.push(match checks.as_deref_mut() {
+                Some(checks) if self.peek_tok(1) == Some(&Token::LBracket) => {
+                    Value::Field(self.parse_field(checks)?, Vec::new())
+                }
+                _ => {
+                    let n = self.parse_u32()?;
+                    Value::Const(n, n)
+                }
+            });
+            // The operator after it, past any `)`.
+            let op = loop {
+                let op = match self.cur_tok() {
+                    Some(Token::Amp) => Some(ArithOp::And),
+                    Some(Token::Pipe) => Some(ArithOp::Or),
+                    Some(Token::Caret) => Some(ArithOp::Xor),
+                    Some(Token::Plus) => Some(ArithOp::Add),
+                    Some(Token::Minus) => Some(ArithOp::Sub),
+                    Some(Token::Star) => Some(ArithOp::Mul),
+                    Some(Token::Slash) => Some(ArithOp::Div),
+                    Some(Token::Percent) => Some(ArithOp::Mod),
+                    Some(Token::Shl) => Some(ArithOp::Shl),
+                    Some(Token::Shr) => Some(ArithOp::Shr),
+                    _ => None,
+                };
+                while let Some(&last) = pending.last() {
+                    if op.is_some_and(|op| !binds_first(last, op)) {
+                        break;
+                    }
+                    let folded = match last {
+                        Pending::Paren => break,
+                        Pending::Neg => match values.pop().expect("an operand") {
+                            Value::Const(n, first) => Ok(Value::Const(n.wrapping_neg(), first)),
+                            _ => Err("a packet field cannot be negated"),
+                        },
+                        Pending::Binary(op) => {
+                            let right = values.pop().expect("a right operand");
+                            apply(op, values.pop().expect("a left operand"), right)
+                        }
+                    };
+                    values.push(folded.map_err(|e| self.err(e))?);
+                    pending.pop();
+                }
+                if let Some(op) = op {
+                    break op;
+                }
+                // At most a `(` is left.
+                if pending.pop().is_some() {
+                    self.expect(&Token::RParen)?;
+                } else if self.cur_tok() == Some(&Token::RParen) && close() {
+                    self.advance();
+                } else {
+                    return Ok(values.pop().expect("the result"));
+                }
+            };
+            self.advance();
+            pending.push(Pending::Binary(op));
         }
+    }
+
+    /// Parse `proto[offset:size]`, adding to `checks` what libpcap requires of
+    /// a packet for it to have that field.
+    fn parse_field(&mut self, checks: &mut Vec<Primitive>) -> Result<ByteLoad> {
+        let header_eq = |offset, size, alu_ops, value| {
+            Primitive::ByteAccess(ByteAccess {
+                layer: Layer::Net,
+                offset,
+                size,
+                alu_ops,
+                op: CmpOp::Eq,
+                rhs: CmpRhs::Const(value),
+            })
+        };
+        let net = |proto| (Layer::Net, 0, vec![Primitive::Proto(proto)]);
+        // IPv4 only, and later fragments have no transport header.
+        let trans = |proto| {
+            let not_fragment = header_eq(6, AccessSize::Half, vec![(ArithOp::And, 0x1fff)], 0);
+            let checks = vec![Primitive::Proto(proto), not_fragment];
+            (Layer::Trans, 0, checks)
+        };
+        let (layer, start, required) = match self.advance() {
+            Some(Token::Ether) => (Layer::Raw, 0, vec![]),
+            Some(Token::Ip) => net(Proto::Ip),
+            Some(Token::Ip6) => net(Proto::Ip6),
+            Some(Token::Arp) => net(Proto::Arp),
+            Some(Token::Rarp) => net(Proto::Rarp),
+            Some(Token::Icmp) => trans(Proto::Icmp),
+            Some(Token::Igmp) => trans(Proto::Igmp),
+            Some(Token::Tcp) => trans(Proto::Num(6)),
+            Some(Token::Igrp) => trans(Proto::Num(9)),
+            Some(Token::Udp) => trans(Proto::Num(17)),
+            Some(Token::Pim) => trans(Proto::Num(103)),
+            Some(Token::Vrrp) => trans(Proto::Num(112)),
+            Some(Token::Sctp) => trans(Proto::Num(132)),
+            // Right after the IPv6 header. Unlike `icmp6` on its own, this does
+            // not look through a fragment header.
+            Some(Token::Icmp6) => {
+                let is_icmp6 = header_eq(6, AccessSize::Byte, vec![], 58);
+                (Layer::Net, 40, vec![Primitive::Proto(Proto::Ip6), is_icmp6])
+            }
+            // `ah[0]`, `esp[0]`, ...
+            _ => return Err(self.err("unsupported index operation")),
+        };
+        for check in required {
+            // `tcp[0] = tcp[4]` needs them once.
+            if !checks.contains(&check) {
+                checks.push(check);
+            }
+        }
+
+        self.expect(&Token::LBracket)?;
+        let Value::Const(offset, _) = self.parse_arith(None, || false)? else {
+            unreachable!("no fields without `checks`");
+        };
         let size = if self.eat(&Token::Colon) {
-            match self.cur_tok() {
-                Some(Token::Num(1)) => {
-                    self.advance();
-                    AccessSize::Byte
-                }
-                Some(Token::Num(2)) => {
-                    self.advance();
-                    AccessSize::Half
-                }
-                Some(Token::Num(4)) => {
-                    self.advance();
-                    AccessSize::Word
-                }
+            match self.advance() {
+                Some(Token::Num(1)) => AccessSize::Byte,
+                Some(Token::Num(2)) => AccessSize::Half,
+                Some(Token::Num(4)) => AccessSize::Word,
                 tok => {
+                    let tok = format!("{tok:?}");
                     return Err(self.err(format!(
-                        "invalid byte-access size {:?} (must be 1, 2, or 4)",
-                        tok
-                    )))
+                        "invalid byte-access size {tok} (must be 1, 2, or 4)"
+                    )));
                 }
             }
         } else {
             AccessSize::Byte
         };
         self.expect(&Token::RBracket)?;
-
-        // Zero or more arithmetic/bitwise ops applied to the loaded value.
-        let mut alu_ops: Vec<(ArithOp, u32)> = Vec::new();
-        loop {
-            let aop = match self.cur_tok() {
-                Some(Token::Amp) => ArithOp::And,
-                Some(Token::Pipe) => ArithOp::Or,
-                Some(Token::Caret) => ArithOp::Xor,
-                Some(Token::Plus) => ArithOp::Add,
-                Some(Token::Minus) => ArithOp::Sub,
-                Some(Token::Star) => ArithOp::Mul,
-                Some(Token::Slash) => ArithOp::Div,
-                Some(Token::Percent) => ArithOp::Mod,
-                Some(Token::Shl) => ArithOp::Shl,
-                Some(Token::Shr) => ArithOp::Shr,
-                _ => break,
-            };
-            self.advance();
-            let operand = self.parse_u32()?;
-            if matches!(aop, ArithOp::Shl | ArithOp::Shr) && operand > 31 {
-                return Err(self.err("shift by more than 31 bits"));
-            }
-            alu_ops.push((aop, operand));
-        }
-
-        let op = self.parse_cmpop()?;
-        let rhs = self.parse_cmp_rhs()?;
-
-        Ok(Primitive::ByteAccess(ByteAccess {
+        Ok(ByteLoad {
             layer,
-            offset,
+            offset: offset.wrapping_add(start) as i32,
             size,
-            alu_ops,
-            op,
-            rhs,
-        }))
+        })
     }
 
     fn parse_cmpop(&mut self) -> Result<CmpOp> {
@@ -904,71 +1179,6 @@ impl Parser<'_> {
                 tok_desc
             ))),
         }
-    }
-
-    /// Parse the RHS of a byte-access comparison: either a constant integer or
-    /// another `layer[offset:size]` load (expr-vs-expr form).
-    fn parse_cmp_rhs(&mut self) -> Result<CmpRhs> {
-        let rhs_layer = match self.cur_tok() {
-            Some(Token::Tcp) | Some(Token::Udp) | Some(Token::Icmp) | Some(Token::Icmp6) => {
-                Some(Layer::Trans)
-            }
-            Some(Token::Ip) | Some(Token::Ip6) => Some(Layer::Net),
-            Some(Token::Ether) => Some(Layer::Raw),
-            _ => None,
-        };
-
-        if let Some(layer) = rhs_layer {
-            // Confirm the token after the keyword is `[` before committing.
-            if self.peek_tok(1) == Some(&Token::LBracket) {
-                self.advance(); // consume the layer keyword
-                return Ok(CmpRhs::Load(self.parse_byte_load(layer)?));
-            }
-        }
-
-        Ok(CmpRhs::Const(self.parse_u32()?))
-    }
-
-    /// Parse `[offset:size]` and return a `ByteLoad` for the given layer.
-    fn parse_byte_load(&mut self, layer: Layer) -> Result<ByteLoad> {
-        self.expect(&Token::LBracket)?;
-        let offset = self.parse_offset_expr()?;
-        if offset < 0 {
-            return Err(self.err(format!(
-                "byte-access offset must be non-negative, got {}",
-                offset
-            )));
-        }
-        let size = if self.eat(&Token::Colon) {
-            match self.cur_tok() {
-                Some(Token::Num(1)) => {
-                    self.advance();
-                    AccessSize::Byte
-                }
-                Some(Token::Num(2)) => {
-                    self.advance();
-                    AccessSize::Half
-                }
-                Some(Token::Num(4)) => {
-                    self.advance();
-                    AccessSize::Word
-                }
-                tok => {
-                    return Err(self.err(format!(
-                        "invalid byte-access size {:?} (must be 1, 2, or 4)",
-                        tok
-                    )))
-                }
-            }
-        } else {
-            AccessSize::Byte
-        };
-        self.expect(&Token::RBracket)?;
-        Ok(ByteLoad {
-            layer,
-            offset,
-            size,
-        })
     }
 
     // ── token helpers ────────────────────────────────────────────────────────
@@ -995,6 +1205,18 @@ impl Parser<'_> {
                 tok_desc
             ))),
         }
+    }
+
+    fn parse_ethertype(&mut self) -> Result<u16> {
+        let ethertype = match self.cur_tok() {
+            Some(Token::Ip) => 0x0800,
+            Some(Token::Ip6) => 0x86dd,
+            Some(Token::Arp) => 0x0806,
+            Some(Token::Rarp) => 0x8035,
+            _ => return self.parse_num("EtherType", u16::MAX),
+        };
+        self.advance();
+        Ok(ethertype)
     }
 
     fn parse_proto_num(&mut self) -> Result<u8> {
@@ -1083,156 +1305,5 @@ impl Parser<'_> {
 
     fn parse_port_num(&mut self) -> Result<u16> {
         self.parse_num("port number", u16::MAX)
-    }
-
-    // ── Constant offset expressions inside `[...]` — precedence: | ^ & shr+shl +- */
-    fn parse_offset_expr(&mut self) -> Result<i32> {
-        let v = self.parse_offset_or()?;
-        i32::try_from(v).map_err(|_| self.err(format!("offset expression out of range: {v}")))
-    }
-
-    fn parse_offset_or(&mut self) -> Result<i64> {
-        let mut lhs = self.parse_offset_xor()?;
-        while self.cur_tok() == Some(&Token::Pipe) {
-            self.advance();
-            lhs |= self.parse_offset_xor()?;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_offset_xor(&mut self) -> Result<i64> {
-        let mut lhs = self.parse_offset_and()?;
-        while self.cur_tok() == Some(&Token::Caret) {
-            self.advance();
-            lhs ^= self.parse_offset_and()?;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_offset_and(&mut self) -> Result<i64> {
-        let mut lhs = self.parse_offset_shift()?;
-        while self.cur_tok() == Some(&Token::Amp) {
-            self.advance();
-            lhs &= self.parse_offset_shift()?;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_offset_shift(&mut self) -> Result<i64> {
-        let mut lhs = self.parse_offset_add()?;
-        loop {
-            match self.cur_tok() {
-                Some(Token::Shl) => {
-                    self.advance();
-                    let rhs = self.parse_offset_shift_count()?;
-                    // Reject shifts that lose bits or reach the sign bit.
-                    let shifted = lhs << rhs;
-                    if shifted >> rhs != lhs {
-                        return Err(self.err("offset expression overflow"));
-                    }
-                    lhs = shifted;
-                }
-                Some(Token::Shr) => {
-                    self.advance();
-                    lhs >>= self.parse_offset_shift_count()?;
-                }
-                _ => break,
-            }
-        }
-        Ok(lhs)
-    }
-
-    /// Stricter than libpcap 1.10.3, which only checks a count that is a plain
-    /// literal: `ip[1>>(16+16)]` compiles there.
-    fn parse_offset_shift_count(&mut self) -> Result<i64> {
-        let n = self.parse_offset_add()?;
-        if !(0..32).contains(&n) {
-            return Err(self.err("shift by more than 31 bits"));
-        }
-        Ok(n)
-    }
-
-    fn parse_offset_add(&mut self) -> Result<i64> {
-        let mut lhs = self.parse_offset_mul()?;
-        loop {
-            match self.cur_tok() {
-                Some(Token::Plus) => {
-                    self.advance();
-                    lhs = lhs
-                        .checked_add(self.parse_offset_mul()?)
-                        .ok_or_else(|| self.err("offset expression overflow"))?;
-                }
-                Some(Token::Minus) => {
-                    self.advance();
-                    lhs = lhs
-                        .checked_sub(self.parse_offset_mul()?)
-                        .ok_or_else(|| self.err("offset expression overflow"))?;
-                }
-                _ => break,
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_offset_mul(&mut self) -> Result<i64> {
-        let mut lhs = self.parse_offset_atom()?;
-        loop {
-            match self.cur_tok() {
-                Some(Token::Star) => {
-                    self.advance();
-                    lhs = lhs
-                        .checked_mul(self.parse_offset_atom()?)
-                        .ok_or_else(|| self.err("offset expression overflow"))?;
-                }
-                Some(Token::Slash) => {
-                    self.advance();
-                    let rhs = self.parse_offset_atom()?;
-                    if rhs == 0 {
-                        return Err(self.err("division by zero in offset expression"));
-                    }
-                    // `i64::MIN / -1` overflows.
-                    lhs = lhs
-                        .checked_div(rhs)
-                        .ok_or_else(|| self.err("offset expression overflow"))?;
-                }
-                _ => break,
-            }
-        }
-        Ok(lhs)
-    }
-
-    /// Run `f` one offset-expression level deeper, charging `cost` against the
-    /// `MAX_OFFSET_DEPTH` budget so the recursion cannot overflow the stack.
-    /// (Enclosing parentheses cost no stack: `parse_expr` is iterative.)
-    fn nested_offset<T>(
-        &mut self,
-        cost: usize,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.depth += cost;
-        if self.depth > MAX_OFFSET_DEPTH {
-            return Err(self.err("offset expression nested too deeply"));
-        }
-        let result = f(self);
-        self.depth -= cost;
-        result
-    }
-
-    fn parse_offset_atom(&mut self) -> Result<i64> {
-        match self.cur_tok() {
-            Some(Token::LParen) => {
-                self.advance();
-                let val = self.nested_offset(OFFSET_PAREN_COST, Self::parse_offset_or)?;
-                self.expect(&Token::RParen)?;
-                Ok(val)
-            }
-            Some(Token::Minus) => {
-                self.advance();
-                let val = self.nested_offset(1, Self::parse_offset_atom)?;
-                val.checked_neg()
-                    .ok_or_else(|| self.err("offset expression overflow"))
-            }
-            _ => Ok(self.parse_u32()? as i64),
-        }
     }
 }

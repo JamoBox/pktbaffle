@@ -134,6 +134,29 @@ fn filter_skips_non_matching_and_returns_next_match() {
     assert!(cap.next().unwrap().is_none());
 }
 
+/// A cooked capture (LINKTYPE_LINUX_SLL) has the direction in its header. Other
+/// files do not have it.
+#[test]
+fn direction_filter_on_a_cooked_capture() {
+    let [received, sent] = [0, 4].map(|pkttype| {
+        let header = [0, pkttype, 0, 1, 0, 6, 0, 0, 0, 0, 0, 1, 0, 0];
+        [&header[..], &common::tcp_frame(80)[12..]].concat()
+    });
+    let tmp = common::temp_file(&common::pcap_bytes(113, &[&received, &sent]));
+    for (filter, want) in [("inbound and tcp", &received), ("outbound", &sent)] {
+        let mut cap = Capture::from_file(tmp.path())
+            .filter(filter)
+            .open()
+            .unwrap();
+        assert_eq!(cap.next().unwrap().unwrap().data(), want.as_slice());
+        assert!(cap.next().unwrap().is_none());
+    }
+
+    let tmp = common::temp_file(&common::pcap_bytes(1, &[&common::tcp_frame(80)]));
+    let cap = Capture::from_file(tmp.path()).filter("inbound").open();
+    assert!(cap.is_err());
+}
+
 #[test]
 fn precompiled_filter_program_works() {
     use pktbaffle::{codegen::LinkType as BpfLinkType, compile, Target};

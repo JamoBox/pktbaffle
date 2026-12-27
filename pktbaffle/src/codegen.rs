@@ -38,6 +38,19 @@
 //! - Any instruction that writes the X register invalidates the
 //!   "X holds the transport-header offset" fact; any that writes the
 //!   accumulator, the "A holds the L4 protocol number" fact.
+//!
+//! # ARP and RARP
+//!
+//! An IPv4 `host` or `net` matches the addresses of ARP and RARP too. The
+//! largest expressions with nothing else in them are emitted twice, for IPv4
+//! and for the others, unless the path or an operand of the same AND leaves
+//! only one of those.
+//!
+//! # Encapsulation
+//!
+//! `vlan`, `mpls` and `pppoes` move the headers (`Encap`) for everything
+//! written after them, across `and`, `or`, `not` and parentheses alike, as in
+//! libpcap. Facts and guards hold for one state and are never used in another.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -45,7 +58,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use crate::ast::*;
 use crate::bpf::*;
 use crate::error::{Error, Result};
-use crate::optimizer::{optimize_wide, targets, writes_a};
+use crate::optimizer::{never_accepts, optimize_wide, targets, writes_a};
 
 // ── Link type ────────────────────────────────────────────────────────────────
 
@@ -77,6 +90,53 @@ impl LinkType {
             LinkType::LinuxSll => Some(14),
             LinkType::RawIp => None,
         }
+    }
+}
+
+// ── Encapsulation ─────────────────────────────────────────────────────────────
+
+/// Where the headers are. Every `vlan`, `mpls` and `pppoes` moves them for the
+/// rest of the filter, in source order.
+#[derive(Debug, Clone, Copy)]
+struct Encap {
+    /// Start of the link-layer header: 0, or the PPP header after `pppoes`.
+    link: u32,
+    /// The ethertype or, after `pppoes`, PPP protocol field. `None` on RawIp
+    /// and after `mpls`, where the IP version nibble has to do.
+    proto: Option<u32>,
+    /// Start of the network header.
+    net: u32,
+    /// Inside an MPLS label stack; the last label is just before `net`.
+    mpls: bool,
+}
+
+impl Encap {
+    fn new(link: LinkType) -> Encap {
+        Encap {
+            link: 0,
+            proto: link.ether_proto_offset(),
+            net: link.net_offset(),
+            mpls: false,
+        }
+    }
+
+    fn in_ppp(&self) -> bool {
+        self.link > 0
+    }
+}
+
+/// The PPP protocol number for an ethertype, as libpcap maps them.
+fn ppp_protocol(et: u32) -> u32 {
+    match et {
+        0x0800 => 0x0021,
+        0x86dd => 0x0057,
+        0x0600 => 0x0025, // XNS
+        0x6003 => 0x0027, // DECnet
+        0x809b => 0x0029, // AppleTalk
+        0x00fe => 0x0023, // OSI
+        0x0042 => 0x0031, // spanning tree
+        0x00e0 => 0x002b, // IPX
+        _ => et,
     }
 }
 
@@ -140,7 +200,6 @@ enum Work<'e> {
     },
     AndDone {
         left_failure: Vec<Patch>,
-        vlan_bump: bool,
     },
     OrRight {
         right: &'e Expr,
@@ -158,6 +217,17 @@ enum Work<'e> {
         entry_facts: Facts,
         x_writes_before: u64,
     },
+    /// The expression has been emitted for IPv4; the same again for ARP.
+    ArpLeg {
+        expr: &'e Expr,
+        not_ip4: Vec<Patch>,
+        entry_facts: Facts,
+    },
+    ArpDone {
+        ip4: Patches,
+        not_arp: Patch,
+        entry_facts: Facts,
+    },
 }
 
 // ── L4 protocol sets ──────────────────────────────────────────────────────────
@@ -167,32 +237,34 @@ enum Work<'e> {
 enum L4Set {
     /// Exactly one protocol number.
     One(u8),
-    /// TCP (6) or UDP (17) — the unqualified `port` / `portrange` set.
-    TcpOrUdp,
+    /// TCP (6), UDP (17) or SCTP (132) — the unqualified `port` / `portrange`
+    /// set, as in libpcap (#154).
+    TcpUdpSctp,
 }
 
 impl L4Set {
     fn contains(self, p: u8) -> bool {
         match self {
             L4Set::One(x) => x == p,
-            L4Set::TcpOrUdp => p == 6 || p == 17,
+            L4Set::TcpUdpSctp => matches!(p, 6 | 17 | 132),
         }
     }
 
     fn subset_of(self, other: L4Set) -> bool {
         match (self, other) {
             (L4Set::One(a), o) => o.contains(a),
-            (L4Set::TcpOrUdp, L4Set::TcpOrUdp) => true,
-            (L4Set::TcpOrUdp, L4Set::One(_)) => false,
+            (L4Set::TcpUdpSctp, L4Set::TcpUdpSctp) => true,
+            (L4Set::TcpUdpSctp, L4Set::One(_)) => false,
         }
     }
 
-    /// Smallest representable set containing both, if one exists.
+    /// Smallest representable set containing both, if one exists. It may be
+    /// larger than their union: a proven set only bounds the protocol.
     fn join(a: L4Set, b: L4Set) -> Option<L4Set> {
         if a == b {
             Some(a)
-        } else if a.subset_of(L4Set::TcpOrUdp) && b.subset_of(L4Set::TcpOrUdp) {
-            Some(L4Set::TcpOrUdp)
+        } else if a.subset_of(L4Set::TcpUdpSctp) && b.subset_of(L4Set::TcpUdpSctp) {
+            Some(L4Set::TcpUdpSctp)
         } else {
             None
         }
@@ -202,7 +274,7 @@ impl L4Set {
 /// Map a port-filter protocol qualifier to its L4 protocol set.
 fn l4set_for(proto: Option<Proto>) -> Result<L4Set> {
     match proto {
-        None => Ok(L4Set::TcpOrUdp),
+        None => Ok(L4Set::TcpUdpSctp),
         Some(Proto::Tcp) => Ok(L4Set::One(6)),
         Some(Proto::Udp) => Ok(L4Set::One(17)),
         Some(Proto::Sctp) => Ok(L4Set::One(132)),
@@ -214,13 +286,17 @@ fn l4set_for(proto: Option<Proto>) -> Result<L4Set> {
 
 /// Predicates proven true on the current fall-through emission path.
 ///
-/// The first two are pure packet facts (the packet does not change, so once
-/// a check has passed on this path it stays true). `ports_ready` additionally
-/// asserts machine state — X holds the transport-header offset and the IPv4
-/// fragment guard has passed — and is invalidated whenever X is written.
+/// `ethertype` and `l4` are pure packet facts (the packet does not change, so
+/// once a check has passed on this path it stays true). `ports_ready`
+/// additionally asserts machine state — X holds the transport-header offset and
+/// the IPv4 fragment guard has passed — and is invalidated whenever X is
+/// written.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Facts {
-    /// The link-layer protocol field equals this value.
+    /// The [`Encap::net`] everything below was proven at. Each encapsulation
+    /// keyword moves it forward, so it identifies the encapsulation state.
+    net: u32,
+    /// The packet is of this ethertype, however `Encap` has that tested.
     ethertype: Option<u32>,
     /// `emit_l4` has passed for a protocol in this set: the packet is IPv4
     /// carrying it, or IPv6 carrying it directly or inside one fragment header.
@@ -240,12 +316,31 @@ fn both<T: Copy + PartialEq>(x: Option<T>, y: Option<T>) -> Option<T> {
 }
 
 impl Facts {
-    /// Facts valid where two paths join: only what holds on both.
+    /// Nothing is proven yet about the headers at `net`.
+    fn none_at(net: u32) -> Facts {
+        Facts {
+            net,
+            ..Facts::default()
+        }
+    }
+
+    /// These facts if they are about the headers at `net`, else none.
+    fn at(self, net: u32) -> Facts {
+        if self.net == net {
+            self
+        } else {
+            Facts::none_at(net)
+        }
+    }
+
+    /// Facts valid where two paths join: only what holds on both. Both must
+    /// be about the same headers.
     fn meet(a: &Facts, b: &Facts) -> Facts {
-        // The proven protocol set at a join is the union of the two paths'
-        // sets, when that union is representable.
+        // The protocol at a join is in the union of the two paths' sets, so
+        // in any set containing both.
         let join = |x: Option<L4Set>, y: Option<L4Set>| L4Set::join(x?, y?);
         Facts {
+            net: b.net,
             ethertype: both(a.ethertype, b.ethertype),
             l4: join(a.l4, b.l4),
             l4_in_a: both(a.l4_in_a, b.l4_in_a),
@@ -273,6 +368,23 @@ struct GuardSet {
     /// Not a guard: past its ethertype guard, the expression starts by loading
     /// the L4 protocol number, which OR arms can share.
     l4_load: bool,
+    /// The packet is IPv4 or IPv6.
+    ip: bool,
+    /// The packet is IPv4, ARP or RARP: what `host` and `net` match (#140).
+    ip4_addr: bool,
+    /// Not a guard: the expression starts with an IPv4 `host` or `net`, so an
+    /// ethertype guard can go first without loading anything earlier.
+    ip4_addr_first: bool,
+    /// Not a guard: nothing but IPv4 `host`s and `net`s is tested, in any
+    /// combination.
+    only_ip4_addrs: bool,
+    /// Not a guard: the expression is an OR of such terms, none of them `src
+    /// and dst`, or one of them. Each may have `ip`, `arp` or `rarp` in front,
+    /// all the same: that is `ethertype`.
+    ip4_addr_list: bool,
+    /// Not a guard: the expression contains an encapsulation keyword, so what
+    /// follows it tests other headers.
+    shifts: bool,
 }
 
 impl GuardSet {
@@ -280,12 +392,20 @@ impl GuardSet {
     ///
     /// If each side pins a different value both are required; keep the left.
     fn union(mut self, other: GuardSet) -> GuardSet {
-        self.ethertype = self.ethertype.or(other.ethertype);
-        // Whatever follows `vlan` is tested at shifted offsets, not here.
-        if self.ethertype != Some(0x8100) {
-            self.l4 = self.l4.or(other.l4);
+        if self.shifts {
+            return self;
         }
+        self.shifts = other.shifts;
+        self.ethertype = self.ethertype.or(other.ethertype);
+        self.l4 = self.l4.or(other.l4);
         self.port_prereqs = self.port_prereqs.or(other.port_prereqs);
+        self.ip |= other.ip;
+        self.ip4_addr |= other.ip4_addr;
+        // `host 1.2.3.4 and tcp` cannot match ARP.
+        if self.ip && self.ip4_addr {
+            self.ethertype = self.ethertype.or(Some(0x0800));
+        }
+        self.only_ip4_addrs &= other.only_ip4_addrs;
         // `tcp and port 80` needs the same prologue as `tcp port 80`.
         if let (Some(n), Some(set)) = (self.l4, self.port_prereqs) {
             if set.contains(n) {
@@ -298,6 +418,9 @@ impl GuardSet {
 
     /// Guards required by a disjunction: only what both sides require.
     fn intersect(self, other: GuardSet) -> GuardSet {
+        if self.shifts {
+            return GuardSet::shifting(true);
+        }
         GuardSet {
             ethertype: both(self.ethertype, other.ethertype),
             l4: both(self.l4, other.l4),
@@ -305,12 +428,28 @@ impl GuardSet {
             l4_first: self.l4_first && other.l4_first,
             // Different ethertype guards would overwrite the shared load.
             l4_load: self.l4_load && other.l4_load && self.ethertype == other.ethertype,
+            ip: self.ip && other.ip,
+            ip4_addr: self.ip4_addr && other.ip4_addr,
+            ip4_addr_first: self.ip4_addr_first,
+            only_ip4_addrs: self.only_ip4_addrs && other.only_ip4_addrs,
+            ip4_addr_list: self.ip4_addr_list
+                && other.ip4_addr_list
+                && self.ethertype == other.ethertype,
+            shifts: other.shifts,
+        }
+    }
+
+    /// No guards.
+    fn shifting(shifts: bool) -> GuardSet {
+        GuardSet {
+            shifts,
+            ..GuardSet::default()
         }
     }
 }
 
-/// Guard sets of `And` / `Or` nodes already computed, keyed by node address
-/// (stable: the AST is borrowed for the whole compile).
+/// Guard sets of `And` / `Or` / `Not` nodes already computed, keyed by node
+/// address (stable: the AST is borrowed for the whole compile).
 type GuardMemo = HashMap<*const Expr, GuardSet>;
 
 /// Evaluated post-order with an explicit stack: and/or chains nest one level
@@ -320,7 +459,7 @@ type GuardMemo = HashMap<*const Expr, GuardSet>;
 fn required_guards(expr: &Expr, memo: &mut GuardMemo) -> GuardSet {
     enum Step<'e> {
         Visit(&'e Expr),
-        /// Both operands of this `And` / `Or` are on `done`.
+        /// The operands of this `And` / `Or` / `Not` are on `done`.
         Combine(&'e Expr),
     }
     let mut todo = vec![Step::Visit(expr)];
@@ -334,16 +473,27 @@ fn required_guards(expr: &Expr, memo: &mut GuardMemo) -> GuardSet {
                 Expr::And(l, r) | Expr::Or(l, r) => {
                     todo.extend([Step::Combine(e), Step::Visit(r), Step::Visit(l)])
                 }
-                // A negated check proves nothing about what its parent requires.
-                Expr::Not(_) => done.push(GuardSet::default()),
+                Expr::Not(inner) => todo.extend([Step::Combine(e), Step::Visit(inner)]),
                 Expr::Primitive(p) => done.push(primitive_guards(p)),
             },
             Step::Combine(e) => {
-                let r = done.pop().expect("right operand");
-                let l = done.pop().expect("left operand");
+                let r = done.pop().expect("operand");
+                let mut left = || done.pop().expect("left operand");
                 let g = match e {
-                    Expr::And(..) => l.union(r),
-                    _ => l.intersect(r),
+                    Expr::And(l, _) => {
+                        // `arp host A`; the list flag of `r` with that ethertype.
+                        let list = r.ip4_addr_list && r.ethertype.is_none() && is_ip4_family(l);
+                        GuardSet {
+                            ip4_addr_list: list,
+                            ..left().union(r)
+                        }
+                    }
+                    Expr::Or(..) => left().intersect(r),
+                    // A negated check proves nothing about what its parent requires.
+                    _ => GuardSet {
+                        only_ip4_addrs: r.only_ip4_addrs,
+                        ..GuardSet::shifting(r.shifts)
+                    },
                 };
                 memo.insert(e, g.clone());
                 done.push(g);
@@ -351,6 +501,12 @@ fn required_guards(expr: &Expr, memo: &mut GuardMemo) -> GuardSet {
         }
     }
     done.pop().expect("one result")
+}
+
+/// True for `ip`, `arp` and `rarp`, which `host` and `net` look into.
+fn is_ip4_family(expr: &Expr) -> bool {
+    use Proto::{Arp, Ip, Rarp};
+    matches!(expr, Expr::Primitive(Primitive::Proto(Ip | Arp | Rarp)))
 }
 
 /// What a protocol primitive tests: the ethertype it pins, if any, and the L4
@@ -377,26 +533,30 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
     match prim {
         Primitive::Proto(p) => (g.ethertype, g.l4) = proto_match(*p),
         Primitive::AnyIpProto(n) => g.l4 = Some(*n),
-        Primitive::Host { addr, .. } => {
-            g.ethertype = Some(match addr {
-                IpAddr::V4(_) => 0x0800,
-                IpAddr::V6(_) => 0x86dd,
-            });
+        Primitive::Host {
+            addr: IpAddr::V4(_),
+            dir,
         }
-        Primitive::Net { .. } | Primitive::IpBroadcast | Primitive::IpMulticast => {
+        | Primitive::Net { dir, .. } => {
+            g.ip4_addr = true;
+            g.ip4_addr_first = true;
+            g.only_ip4_addrs = true;
+            g.ip4_addr_list = *dir != Dir::SrcAndDst;
+        }
+        Primitive::IpBroadcast | Primitive::IpMulticast => {
             g.ethertype = Some(0x0800);
         }
-        Primitive::Net6 { .. } | Primitive::Ip6Multicast => {
+        Primitive::Host { .. } | Primitive::Net6 { .. } | Primitive::Ip6Multicast => {
             g.ethertype = Some(0x86dd);
         }
         Primitive::Port { proto, .. } | Primitive::PortRange { proto, .. } => {
             g.port_prereqs = l4set_for(*proto).ok();
         }
         Primitive::EtherProto(et) => g.ethertype = Some(*et as u32),
-        Primitive::Vlan { .. } => g.ethertype = Some(0x8100),
-        Primitive::Mpls { .. } => g.ethertype = Some(0x8847),
+        Primitive::Vlan { .. } | Primitive::Mpls { .. } | Primitive::PppoeSession { .. } => {
+            g.shifts = true;
+        }
         Primitive::PppoeDiscovery => g.ethertype = Some(0x8863),
-        Primitive::PppoeSession { .. } => g.ethertype = Some(0x8864),
         Primitive::IpProtoChain(n) => (g.ethertype, g.l4) = (Some(0x0800), Some(*n)),
         Primitive::Ip6ProtoChain(n) => (g.ethertype, g.l4) = (Some(0x86dd), Some(*n)),
         // The rest imply no hoistable guard.
@@ -407,6 +567,8 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         | Primitive::Inbound
         | Primitive::Outbound => {}
     }
+    g.ip =
+        matches!(g.ethertype, Some(0x0800 | 0x86dd)) || g.l4.is_some() || g.port_prereqs.is_some();
     g.l4_first = g.l4.is_some();
     // 44 is the fragment header itself: `emit_l4` does not look through it.
     g.l4_load = g.l4.is_some_and(|n| n != 44);
@@ -489,38 +651,50 @@ struct Codegen {
     x_writes: u64,
     /// Counts instructions that write A; see [`Facts::l4_in_a`].
     a_writes: u64,
-    /// Number of 802.1Q VLAN headers that have been matched so far in the
-    /// current AND-chain.  Each VLAN tag adds 4 bytes before the next
-    /// ethertype / IP header, so all layer-3+ offsets must be shifted by
-    /// `vlan_depth * 4`.
-    vlan_depth: u32,
+    /// Where the headers are for the primitives still to be emitted.
+    encap: Encap,
+    /// The program can read Linux's packet metadata. See [`compile_linux_live`].
+    live: bool,
+    /// Where the first `vlan` goes if the tag is not in the metadata. `Some`
+    /// once it has looked there: any other tag is in the packet.
+    tag_in_data: Option<Patch>,
+    /// The first instruction of the first `vlan` that reads packet data.
+    first_vlan: Option<usize>,
 }
 
 impl Codegen {
-    fn new(link: LinkType) -> Self {
+    fn new(link: LinkType, live: bool) -> Self {
         Self {
             insns: Vec::new(),
             targets: Vec::new(),
             link,
-            facts: Facts::default(),
+            facts: Facts::none_at(link.net_offset()),
             x_writes: 0,
             a_writes: 0,
-            vlan_depth: 0,
+            encap: Encap::new(link),
+            live,
+            tag_in_data: None,
+            first_vlan: None,
         }
     }
 
-    /// Byte offset where the network (IP) header begins, accounting for any
-    /// matched VLAN tags.
+    /// Byte offset where the network (IP) header begins, past the
+    /// encapsulation matched so far.
     fn net_offset(&self) -> u32 {
-        self.link.net_offset() + self.vlan_depth * 4
+        self.encap.net
     }
 
-    /// Byte offset of the ethertype / protocol field, accounting for any
-    /// matched VLAN tags.  Returns `None` for `RawIp` (no link header).
+    /// Byte offset of the ethertype / PPP protocol field, past the
+    /// encapsulation matched so far. `None` if there is none: on `RawIp`, and
+    /// after `mpls`.
     fn ether_proto_offset(&self) -> Option<u32> {
-        self.link
-            .ether_proto_offset()
-            .map(|o| o + self.vlan_depth * 4)
+        self.encap.proto
+    }
+
+    /// Decode everything emitted from here on as `encap`.
+    fn enter(&mut self, encap: Encap) {
+        self.encap = encap;
+        self.facts = Facts::none_at(encap.net);
     }
 
     fn push(&mut self, insn: Insn) -> usize {
@@ -559,27 +733,82 @@ impl Codegen {
     /// The walk uses an explicit work stack instead of recursion: and/or/not
     /// chains nest one AST level per term, and recursing overflowed the stack
     /// on long ones (#149). Each operator runs as steps between its operands;
-    /// finished operands wait on `done` as their patches plus whether they
-    /// are, or begin with (as the leftmost leaf of an AND chain), a `vlan`
-    /// check. Carrying that bit up, like memoising guard sets, keeps the walk
-    /// linear in chain length (#202).
+    /// finished operands wait on `done` as their patches. Memoising guard sets
+    /// keeps the walk linear in chain length (#202).
     fn emit_expr(&mut self, expr: &Expr) -> Result<Patches> {
         let mut work = vec![Work::Emit(expr)];
-        let mut done: Vec<(Patches, bool)> = Vec::new();
+        let mut done: Vec<Patches> = Vec::new();
         let mut guards = GuardMemo::new();
         while let Some(step) = work.pop() {
             match step {
-                Work::Emit(Expr::Primitive(p)) => {
-                    let leading_vlan = matches!(p, Primitive::Vlan { .. });
-                    done.push((self.emit_primitive(p)?, leading_vlan));
+                Work::Emit(e) if self.wants_arp_leg(required_guards(e, &mut guards)) => {
+                    // Nothing in `e` but IPv4 addresses, which ARP and RARP
+                    // carry too, elsewhere: test the ethertype once, then all
+                    // of `e` at either place.
+                    let entry_facts = self.facts.clone();
+                    let not_ip4 = self.emit_ethertype(0x0800)?.failure;
+                    self.facts.ethertype = Some(0x0800);
+                    work.push(Work::ArpLeg {
+                        expr: e,
+                        not_ip4,
+                        entry_facts,
+                    });
+                    work.push(Work::Emit(e));
                 }
+                Work::ArpLeg {
+                    expr,
+                    not_ip4,
+                    entry_facts,
+                } => {
+                    let mut ip4 = done.pop().expect("IPv4 leg");
+                    ip4.success.push(Patch::Ja(self.push(Insn::ja(0))));
+                    self.resolve_all(not_ip4, self.insns.len());
+                    // Cannot fail: there is an ethertype.
+                    self.load_ip_version(&mut Vec::new());
+                    let is_arp = Patch::Jt(self.push(Insn::jeq_k(0x0806, 0, 0)));
+                    let not_arp = self.eq(0x8035);
+                    self.resolve(is_arp, self.insns.len());
+                    // Or RARP: the addresses are at the same offsets.
+                    self.facts.ethertype = Some(0x0806);
+                    work.push(Work::ArpDone {
+                        ip4,
+                        not_arp,
+                        entry_facts,
+                    });
+                    work.push(Work::Emit(expr));
+                }
+                Work::ArpDone {
+                    ip4,
+                    not_arp,
+                    entry_facts,
+                } => {
+                    let mut p = done.pop().expect("ARP leg");
+                    p.success = concat(p.success, ip4.success);
+                    p.failure = concat(p.failure, ip4.failure);
+                    p.failure.push(not_arp);
+                    // Either leg only loaded A, and proved nothing they share.
+                    self.facts = entry_facts;
+                    done.push(p);
+                }
+                Work::Emit(e) if required_guards(e, &mut guards).ip4_addr_list => {
+                    let et = required_guards(e, &mut guards).ethertype;
+                    done.push(self.emit_ip4_addr_list(e, et)?);
+                }
+                Work::Emit(Expr::Primitive(p)) => done.push(self.emit_primitive(p)?),
                 Work::Emit(e @ Expr::And(left, right)) => {
-                    let hoist_failure = if required_guards(left, &mut guards).l4_first {
+                    let first = required_guards(left, &mut guards);
+                    let hoist_failure = if first.l4_first {
                         let mut g = required_guards(e, &mut guards);
                         // The port prologue replaces a single protocol check;
                         // the arms of `(tcp or udp) and port 53` still need theirs.
                         g.port_prereqs = g.port_prereqs.filter(|_| g.l4.is_some());
                         self.emit_hoist(g)?
+                    } else if first.ip4_addr_first {
+                        let ethertype = required_guards(e, &mut guards).ethertype;
+                        self.emit_hoist(GuardSet {
+                            ethertype,
+                            ..GuardSet::default()
+                        })?
                     } else {
                         Vec::new()
                     };
@@ -619,40 +848,21 @@ impl Codegen {
                     right,
                     hoist_failure,
                 } => {
-                    // When the left side matches a VLAN tag (or an AND-chain
-                    // that begins with one), shift all layer-3+ offsets in the
-                    // right side by 4 bytes to account for the 802.1Q header
-                    // inserted before the inner payload.
-                    let (left_p, vlan_bump) = done.pop().expect("AND left operand");
+                    let left_p = done.pop().expect("AND left operand");
                     // Resolve left's explicit success jumps to the start of right.
                     let right_start = self.insns.len();
                     self.resolve_all(left_p.success, right_start);
-                    if vlan_bump {
-                        self.vlan_depth += 1;
-                    }
                     work.push(Work::AndDone {
                         left_failure: concat(left_p.failure, hoist_failure),
-                        vlan_bump,
                     });
                     work.push(Work::Emit(right));
                 }
-                Work::AndDone {
-                    left_failure,
-                    vlan_bump,
-                } => {
-                    let (right_p, _) = done.pop().expect("AND right operand");
-                    if vlan_bump {
-                        self.vlan_depth -= 1;
-                        // Proven inside the tag, at shifted offsets.
-                        self.facts.l4 = None;
-                        self.facts.l4_in_a = None;
-                    }
-                    let patches = Patches {
+                Work::AndDone { left_failure } => {
+                    let right_p = done.pop().expect("AND right operand");
+                    done.push(Patches {
                         success: right_p.success,
                         failure: concat(left_failure, right_p.failure),
-                    };
-                    // An AND chain begins with whatever its left side does.
-                    done.push((patches, vlan_bump));
+                    });
                 }
 
                 // OR: left's failures redirect to right; left's implicit
@@ -663,7 +873,9 @@ impl Codegen {
                     branch_facts,
                     x_writes_before,
                 } => {
-                    let (left_p, _) = done.pop().expect("OR left operand");
+                    let left_p = done.pop().expect("OR left operand");
+                    // The right arm is decoded past whatever the left entered.
+                    let branch_facts = branch_facts.at(self.encap.net);
                     let left_facts = std::mem::replace(&mut self.facts, branch_facts);
                     if self.x_writes != x_writes_before {
                         // The left arm may have clobbered X before any of its
@@ -691,9 +903,9 @@ impl Codegen {
                     left_facts,
                     hoist_failure,
                 } => {
-                    let (right_p, _) = done.pop().expect("OR right operand");
+                    let right_p = done.pop().expect("OR right operand");
                     // After the join, keep only facts both arms established.
-                    self.facts = Facts::meet(&left_facts, &self.facts);
+                    self.facts = Facts::meet(&left_facts.at(self.encap.net), &self.facts);
                     // Collect all success patches: left's explicit success
                     // jumps + the JA inserted between the arms + right's
                     // success patches.
@@ -701,7 +913,7 @@ impl Codegen {
                     success.push(Patch::Ja(ja_idx));
                     let success = concat(success, right_p.success);
                     let failure = concat(right_p.failure, hoist_failure);
-                    done.push((Patches { success, failure }, false));
+                    done.push(Patches { success, failure });
                 }
 
                 // NOT: swap success ↔ failure, insert a JA to handle the
@@ -711,10 +923,10 @@ impl Codegen {
                     entry_facts,
                     x_writes_before,
                 } => {
-                    let (inner_p, _) = done.pop().expect("NOT operand");
+                    let inner_p = done.pop().expect("NOT operand");
                     // NOT's success path is the inner *failure* path: only
                     // facts already proven at entry still hold there.
-                    self.facts = entry_facts;
+                    self.facts = entry_facts.at(self.encap.net);
                     if self.x_writes != x_writes_before {
                         self.facts.ports_ready = None;
                     }
@@ -729,24 +941,22 @@ impl Codegen {
                     let mut failure = inner_p.success;
                     failure.push(Patch::Ja(ja_idx));
                     // Fall-through is the success path.
-                    done.push((
-                        Patches {
-                            success: Vec::new(),
-                            failure,
-                        },
-                        false,
-                    ));
+                    done.push(Patches {
+                        success: Vec::new(),
+                        failure,
+                    });
                 }
             }
         }
-        Ok(done.pop().expect("one result").0)
+        Ok(done.pop().expect("one result"))
     }
 
     /// Emit `guards` ahead of an expression that requires them, returning
     /// their failure patches, which join the expression's failure list.
     fn emit_hoist(&mut self, guards: GuardSet) -> Result<Vec<Patch>> {
         let mut failure = Vec::new();
-        if let Some(et) = guards.ethertype {
+        let ip4 = guards.ip4_addr && !self.may_be_arp();
+        if let Some(et) = guards.ethertype.or(ip4.then_some(0x0800)) {
             failure.extend(self.emit_ethertype(et)?.failure);
         }
         if let Some(set) = guards.port_prereqs {
@@ -767,10 +977,10 @@ impl Codegen {
             Primitive::Proto(p) => self.emit_proto(*p),
             Primitive::AnyIpProto(n) => self.emit_l4(*n),
             Primitive::Host { addr, dir } => match *addr {
-                IpAddr::V4(a) => self.emit_ip4(a.into(), None, *dir),
+                IpAddr::V4(a) => self.emit_ip4_addr(a.into(), u32::MAX, *dir),
                 IpAddr::V6(a) => self.emit_ip6(a, 128, *dir),
             },
-            Primitive::Net { net, dir } => self.emit_ip4(net.addr.into(), Some(net.mask), *dir),
+            Primitive::Net { net, dir } => self.emit_ip4_addr(net.addr.into(), net.mask, *dir),
             Primitive::Net6 { net, dir } => self.emit_ip6(net.addr, net.prefix_len, *dir),
             Primitive::Port { port, dir, proto } => self.emit_port(*port, *dir, *proto),
             Primitive::PortRange { lo, hi, dir, proto } => {
@@ -779,8 +989,8 @@ impl Codegen {
             Primitive::EtherHost { addr, dir } => self.emit_ether_host(addr, *dir),
             Primitive::EtherProto(et) => self.emit_ethertype(*et as u32),
             Primitive::EtherMulticast => self.emit_ether_multicast(),
-            Primitive::IpBroadcast => self.emit_ip4(u32::MAX, None, Dir::Dst),
-            Primitive::IpMulticast => self.emit_ip4(0xe000_0000, Some(0xf000_0000), Dir::Dst),
+            Primitive::IpBroadcast => self.emit_ip4_dst(u32::MAX, u32::MAX),
+            Primitive::IpMulticast => self.emit_ip4_dst(0xe000_0000, 0xf000_0000),
             Primitive::Ip6Multicast => self.emit_ip6_multicast(),
             Primitive::Vlan { id } => self.emit_vlan(*id),
             Primitive::Mpls { label } => self.emit_mpls(*label),
@@ -789,9 +999,8 @@ impl Codegen {
             Primitive::IpProtoChain(n) => self.emit_proto(Proto::Num(*n)),
             Primitive::Ip6ProtoChain(n) => self.emit_proto(Proto::Ip6Proto(*n)),
             Primitive::Len { op, value } => self.emit_len(*op, *value),
-            Primitive::Inbound | Primitive::Outbound => {
-                unsupported("inbound/outbound direction cannot be expressed in BPF")
-            }
+            Primitive::Inbound => self.emit_direction(false),
+            Primitive::Outbound => self.emit_direction(true),
             Primitive::ByteAccess(ba) => self.emit_byte_access(ba),
         }
     }
@@ -832,16 +1041,30 @@ impl Codegen {
     }
 
     /// Load what tells IPv4 from IPv6 into A, and return the value it has for
-    /// each: the ethertype, or the version nibble on RawIp.
-    fn load_ip_version(&mut self) -> (u32, u32) {
+    /// each: the ethertype or PPP protocol, or the version nibble on RawIp and
+    /// after `mpls`. Adds to `failure` where the payload cannot be IP at all.
+    fn load_ip_version(&mut self, failure: &mut Vec<Patch>) -> (u32, u32) {
         if let Some(off) = self.ether_proto_offset() {
             self.push(Insn::ldh_abs(off));
-            (0x0800, 0x86dd)
-        } else {
-            self.push(Insn::ldb_abs(self.net_offset()));
-            self.push(Insn::and_k(0xf0));
-            (0x40, 0x60)
+            return if self.encap.in_ppp() {
+                (ppp_protocol(0x0800), ppp_protocol(0x86dd))
+            } else {
+                (0x0800, 0x86dd)
+            };
         }
+        if self.encap.mpls {
+            // Another label follows unless this one is the bottom of the stack.
+            failure.push(Patch::Jf(self.load_bottom_of_stack()));
+        }
+        self.push(Insn::ldb_abs(self.net_offset()));
+        self.push(Insn::and_k(0xf0));
+        (0x40, 0x60)
+    }
+
+    /// Test the bottom-of-stack bit of the last MPLS label; `jt` if it is set.
+    fn load_bottom_of_stack(&mut self) -> usize {
+        self.push(Insn::ldb_abs(self.net_offset() - 2));
+        self.push(Insn::jset_k(1, 0, 0))
     }
 
     fn emit_ethertype(&mut self, et: u32) -> Result<Patches> {
@@ -849,23 +1072,29 @@ impl Codegen {
             // Already proven on this path.
             return Ok(Patches::default());
         }
-        let (v4, v6) = self.load_ip_version();
+        let is_ip = matches!(et, 0x0800 | 0x86dd);
+        if self.encap.mpls && !is_ip {
+            // libpcap's wording.
+            return unsupported("unsupported protocol over mpls");
+        }
+        if self.ether_proto_offset().is_none() && !is_ip {
+            // Never true on RawIp, as in libpcap: `ip or arp` is `ip` (#140).
+            return Ok(Patch::Ja(self.push(Insn::ja(0))).into());
+        }
+        let mut p = Patches::default();
+        let (v4, v6) = self.load_ip_version(&mut p.failure);
         let k = match et {
             0x0800 => v4,
             0x86dd => v6,
-            _ if self.link == LinkType::RawIp => {
-                return unsupported(format!(
-                    "ethertype 0x{et:04x} cannot be matched on RawIp captures"
-                ))
-            }
+            _ if self.encap.in_ppp() => ppp_protocol(et),
             _ => et,
         };
-        let fail = self.eq(k);
+        p.failure.push(self.eq(k));
         // Record the fact unless the path already pins a different
         // ethertype, in which case the fall-through is unreachable at
         // runtime and the original fact stays.
         self.facts.ethertype.get_or_insert(et);
-        Ok(fail.into())
+        Ok(p)
     }
 
     // ── protocol ──────────────────────────────────────────────────────────────
@@ -924,7 +1153,7 @@ impl Codegen {
         let known_v4 = self.facts.ethertype == Some(0x0800);
         let known_v6 = self.facts.ethertype == Some(0x86dd);
         if !known_v4 && !known_v6 {
-            let (v4, v6) = self.load_ip_version();
+            let (v4, v6) = self.load_ip_version(&mut failure);
             to_v4 = Some(Patch::Jt(self.push(Insn::jeq_k(v4, 0xff, 0))));
             failure.push(self.eq(v6));
         }
@@ -949,17 +1178,104 @@ impl Codegen {
 
     // ── host / network ────────────────────────────────────────────────────────
 
-    /// Match an IPv4 address, under `mask` if there is one.
-    fn emit_ip4(&mut self, addr: u32, mask: Option<u32>, dir: Dir) -> Result<Patches> {
-        let p = self.emit_ethertype(0x0800)?;
+    /// True if the path does not rule out ARP and RARP.
+    fn may_be_arp(&self) -> bool {
+        self.ether_proto_offset().is_some()
+            && self.facts.l4.is_none()
+            && !matches!(self.facts.ethertype, Some(0x0800 | 0x86dd))
+    }
+
+    /// True for an expression to emit once for IPv4 and once for ARP.
+    fn wants_arp_leg(&self, guards: GuardSet) -> bool {
+        guards.only_ip4_addrs
+            && guards.ip4_addr
+            && self.may_be_arp()
+            && !matches!(self.facts.ethertype, Some(0x0806 | 0x8035))
+    }
+
+    /// Check the ethertype unless the path has, and return the offsets of the
+    /// source and destination IPv4 addresses under it.
+    fn ip4_addr_offsets(&mut self, et: Option<u32>) -> Result<(Patches, (u32, u32))> {
+        let et = et.or(self.facts.ethertype);
+        let et = et
+            .filter(|et| matches!(et, 0x0806 | 0x8035))
+            .unwrap_or(0x0800);
+        let p = self.emit_ethertype(et)?;
         let net = self.net_offset();
-        Ok(self.check_dir(p, (net + 12, net + 16), dir, |cg, off| {
-            cg.push(Insn::ldw_abs(off));
-            if let Some(mask) = mask {
-                cg.push(Insn::and_k(mask));
-            }
-            vec![cg.eq(addr & mask.unwrap_or(u32::MAX))]
+        let offsets = match et {
+            0x0800 => (net + 12, net + 16),
+            _ => (net + 14, net + 24), // sender, target
+        };
+        Ok((p, offsets))
+    }
+
+    /// Fail unless the word at `off` is `addr` under `mask`. As in libpcap, an
+    /// empty mask loads nothing, so a truncated packet matches too (#208).
+    fn emit_ip4_word(&mut self, off: u32, addr: u32, mask: u32) -> Option<Patch> {
+        if mask == 0 {
+            return None;
+        }
+        self.push(Insn::ldw_abs(off));
+        if mask != u32::MAX {
+            self.push(Insn::and_k(mask));
+        }
+        Some(self.eq(addr & mask))
+    }
+
+    /// Match an IPv4 address in an IPv4, ARP or RARP packet, whichever the
+    /// path has established (see [`Self::wants_arp_leg`]).
+    fn emit_ip4_addr(&mut self, addr: u32, mask: u32, dir: Dir) -> Result<Patches> {
+        let (p, offsets) = self.ip4_addr_offsets(None)?;
+        Ok(self.check_dir(p, offsets, dir, |cg, off| {
+            cg.emit_ip4_word(off, addr, mask).into_iter().collect()
         }))
+    }
+
+    /// Match the destination address of an IPv4 packet.
+    fn emit_ip4_dst(&mut self, addr: u32, mask: u32) -> Result<Patches> {
+        let mut p = self.emit_ethertype(0x0800)?;
+        let off = self.net_offset() + 16;
+        p.failure.extend(self.emit_ip4_word(off, addr, mask));
+        Ok(p)
+    }
+
+    /// Emit an expression with [`GuardSet::ip4_addr_list`] set. In each run of
+    /// terms with one direction and no mask, every source address goes first,
+    /// then every destination, so that a term costs no loads. That is the order
+    /// libpcap's optimizer arrives at, which decides the verdict on a packet
+    /// that ends between the two.
+    fn emit_ip4_addr_list(&mut self, list: &Expr, et: Option<u32>) -> Result<Patches> {
+        let mut terms = Vec::new();
+        let mut todo = vec![list];
+        while let Some(e) = todo.pop() {
+            match e {
+                Expr::Or(l, r) => todo.extend([&**r, &**l]),
+                Expr::And(_, addr) => todo.push(addr),
+                Expr::Primitive(Primitive::Host {
+                    addr: IpAddr::V4(a),
+                    dir,
+                }) => terms.push((u32::from(*a), u32::MAX, *dir)),
+                Expr::Primitive(Primitive::Net { net, dir }) => {
+                    terms.push((net.addr.into(), net.mask, *dir))
+                }
+                _ => unreachable!("not a list of IPv4 addresses"),
+            }
+        }
+        let (mut p, (src, dst)) = self.ip4_addr_offsets(et)?;
+        if terms.iter().any(|&(_, mask, _)| mask == 0) {
+            return Ok(p);
+        }
+        for run in terms.chunk_by(|a, b| a.1 == u32::MAX && (a.1, a.2) == (b.1, b.2)) {
+            for (off, other) in [(src, Dir::Dst), (dst, Dir::Src)] {
+                for &(addr, mask, _) in run.iter().filter(|(_, _, dir)| *dir != other) {
+                    let next = self.emit_ip4_word(off, addr, mask);
+                    p.success.push(Patch::Ja(self.push(Insn::ja(0))));
+                    self.resolve_all(next.into_iter().collect(), self.insns.len());
+                }
+            }
+        }
+        p.failure.push(Patch::Ja(self.push(Insn::ja(0))));
+        Ok(p)
     }
 
     /// Match the first `prefix_len` bits of an IPv6 address, 16 at a time.
@@ -1061,7 +1377,7 @@ impl Codegen {
         let mut to_v6 = None;
         if !known_v4 && !known_v6 {
             // IPv6 branches away; the IPv4 check falls through.
-            let (v4, v6) = self.load_ip_version();
+            let (v4, v6) = self.load_ip_version(&mut p.failure);
             to_v6 = Some(Patch::Jt(self.push(Insn::jeq_k(v6, 0xff, 0))));
             if known_l4.is_none() {
                 p.failure.push(self.eq(v4));
@@ -1107,15 +1423,17 @@ impl Codegen {
 
     /// Emit an L4 protocol match against A (which must already hold the
     /// protocol / next-header byte).
-    /// For [`L4Set::TcpOrUdp`], the TCP jeq's jt is resolved immediately to
-    /// jump past the UDP check so it doesn't leak into the success patches.
+    /// For [`L4Set::TcpUdpSctp`], the first two jeqs' jts are resolved
+    /// immediately to jump past the last check so they don't leak into the
+    /// success patches.
     fn emit_l4_set_check(&mut self, want: L4Set) -> Patch {
         match want {
             L4Set::One(n) => self.eq(n as u32),
-            L4Set::TcpOrUdp => {
+            L4Set::TcpUdpSctp => {
                 let is_tcp = Patch::Jt(self.push(Insn::jeq_k(6, 0, 0)));
-                let fail = self.eq(17);
-                self.resolve(is_tcp, self.insns.len());
+                let is_udp = Patch::Jt(self.push(Insn::jeq_k(17, 0, 0)));
+                let fail = self.eq(132);
+                self.resolve_all(vec![is_tcp, is_udp], self.insns.len());
                 fail
             }
         }
@@ -1123,10 +1441,18 @@ impl Codegen {
 
     // ── Ethernet addresses ────────────────────────────────────────────────────
 
-    fn emit_ether_host(&mut self, addr: &MacAddr, dir: Dir) -> Result<Patches> {
+    fn require_ether(&self, what: &str) -> Result<()> {
         if self.link == LinkType::RawIp {
-            return unsupported("ether host cannot be used with RawIp link type");
+            return unsupported(format!("{what} cannot be used with RawIp link type"));
         }
+        if self.encap.in_ppp() {
+            return unsupported(format!("{what} cannot be used after pppoes"));
+        }
+        Ok(())
+    }
+
+    fn emit_ether_host(&mut self, addr: &MacAddr, dir: Dir) -> Result<Patches> {
+        self.require_ether("ether host")?;
         let [a, b, c, d, e, f] = addr.0;
         Ok(self.check_dir(Patches::default(), (6, 0), dir, |cg, off| {
             cg.push(Insn::ldw_abs(off));
@@ -1137,9 +1463,7 @@ impl Codegen {
     }
 
     fn emit_ether_multicast(&mut self) -> Result<Patches> {
-        if self.link == LinkType::RawIp {
-            return unsupported("ether multicast cannot be used with RawIp link type");
-        }
+        self.require_ether("ether multicast")?;
         // Bit 0 of the first byte of the destination MAC.
         self.push(Insn::ldb_abs(0));
         Ok(Patch::Jf(self.push(Insn::jset_k(0x01, 0, 0))).into())
@@ -1153,37 +1477,98 @@ impl Codegen {
         Ok(p)
     }
 
+    // ── inbound / outbound ────────────────────────────────────────────────────
+
+    /// Compare the packet type with `PACKET_OUTGOING`. It is not part of the
+    /// headers that `vlan`, `mpls` and `pppoes` move past (libpcap 1.10.3 moves
+    /// it after `pppoes`, and reads something else there).
+    fn emit_direction(&mut self, outbound: bool) -> Result<Patches> {
+        self.push(Insn::ldh_abs(match self.link {
+            LinkType::LinuxSll => 0,
+            _ if self.live => SKF_AD_PKTTYPE,
+            _ => {
+                return unsupported(
+                    "inbound and outbound need Linux socket metadata: \
+                     use codegen::compile_linux_live on a live AF_PACKET socket",
+                )
+            }
+        }));
+        let outgoing = self.push(Insn::jeq_k(4, 0, 0));
+        Ok(if outbound {
+            Patch::Jf(outgoing).into()
+        } else {
+            Patch::Jt(outgoing).into()
+        })
+    }
+
     // ── VLAN ──────────────────────────────────────────────────────────────────
 
     fn emit_vlan(&mut self, id: Option<u16>) -> Result<Patches> {
-        // VLAN tag uses ethertype 0x8100 (802.1Q).
-        let mut p = self.emit_ethertype(0x8100)?;
+        // The first and last are libpcap's wording.
+        if self.encap.mpls {
+            return unsupported("no VLAN match after MPLS");
+        }
+        let Some(off) = self.ether_proto_offset() else {
+            return unsupported("vlan cannot be matched on RawIp captures");
+        };
+        if self.encap.in_ppp() {
+            return unsupported("no VLAN support for PPP");
+        }
+        if self.live && self.link == LinkType::Ethernet && self.tag_in_data.is_none() {
+            self.push(Insn::ldb_abs(SKF_AD_VLAN_TAG_PRESENT));
+            self.tag_in_data = Some(self.eq(1));
+            let mut p = Patches::default();
+            if let Some(vid) = id {
+                self.push(Insn::ldb_abs(SKF_AD_VLAN_TAG));
+                self.push(Insn::and_k(0x0fff));
+                p.failure.push(self.eq(vid as u32));
+            }
+            // The tag is not in the data, so nothing there moves.
+            return Ok(p);
+        }
+        self.first_vlan.get_or_insert(self.insns.len());
+        // 802.1Q, 802.1ad, or the older QinQ tag.
+        self.push(Insn::ldh_abs(off));
+        let tagged = [0x8100, 0x88a8].map(|et| Patch::Jt(self.push(Insn::jeq_k(et, 0, 0))));
+        let mut p = Patches::from(self.eq(0x9100));
+        self.resolve_all(tagged.into(), self.insns.len());
         if let Some(vid) = id {
-            // VLAN TCI is the next 16-bit field after the ethertype.
-            // On Ethernet: offset 14; on LinuxSll: offset 16.
-            let tci_off = self.ether_proto_offset().unwrap_or(14) + 2;
-            self.push(Insn::ldh_abs(tci_off));
+            self.push(Insn::ldh_abs(self.net_offset()));
             self.push(Insn::and_k(0x0fff)); // VLAN ID is lower 12 bits
             p.failure.push(self.eq(vid as u32));
         }
+        self.enter(Encap {
+            proto: Some(off + 4),
+            net: self.encap.net + 4,
+            ..self.encap
+        });
         Ok(p)
     }
 
     // ── MPLS ──────────────────────────────────────────────────────────────────
 
     fn emit_mpls(&mut self, label: Option<u32>) -> Result<Patches> {
-        let Some(off) = self.ether_proto_offset() else {
+        let mut p = if self.encap.mpls {
+            // A further label, unless the last was the bottom of the stack.
+            Patch::Jt(self.load_bottom_of_stack()).into()
+        } else if self.ether_proto_offset().is_none() {
             return unsupported("mpls cannot be matched on RawIp captures");
+        } else {
+            // Unicast only, as libpcap 1.10.3 (#185).
+            self.emit_ethertype(if self.encap.in_ppp() { 0x0281 } else { 0x8847 })?
         };
-        // Unicast only, as libpcap 1.10.3 (#185).
-        let mut p = self.emit_ethertype(0x8847)?;
         if let Some(label) = label {
-            // The label is the top 20 bits of the 32-bit label stack entry,
-            // which follows the ethertype.
-            self.push(Insn::ldw_abs(off + 2));
+            // The label is the top 20 bits of the 32-bit label stack entry.
+            self.push(Insn::ldw_abs(self.net_offset()));
             self.push(Insn::rsh_k(12));
             p.failure.push(self.eq(label));
         }
+        self.enter(Encap {
+            proto: None,
+            net: self.encap.net + 4,
+            mpls: true,
+            ..self.encap
+        });
         Ok(p)
     }
 
@@ -1191,14 +1576,19 @@ impl Codegen {
 
     fn emit_pppoe_session(&mut self, session_id: Option<u16>) -> Result<Patches> {
         let mut p = self.emit_ethertype(0x8864)?;
+        let net = self.net_offset();
         if let Some(id) = session_id {
-            // PPPoE session ID is at bytes 2–3 of the PPPoE header, which
-            // immediately follows the 2-byte ethertype field.
-            // Absolute offset: ether_proto_offset + 4.
-            let sid_off = self.ether_proto_offset().unwrap_or(12) + 4;
-            self.push(Insn::ldh_abs(sid_off));
+            // Bytes 2–3 of the 6-byte PPPoE header.
+            self.push(Insn::ldh_abs(net + 2));
             p.failure.push(self.eq(id as u32));
         }
+        // The PPP header after it is just the protocol field.
+        self.enter(Encap {
+            link: net + 6,
+            proto: Some(net + 6),
+            net: net + 8,
+            mpls: false,
+        });
         Ok(p)
     }
 
@@ -1282,7 +1672,7 @@ impl Codegen {
     fn load_field(&mut self, layer: Layer, offset: u32, size: AccessSize, x_is_ihl: bool) {
         let net = self.net_offset();
         let (mode, base) = match layer {
-            Layer::Raw => (BPF_ABS, 0),
+            Layer::Raw => (BPF_ABS, self.encap.link),
             Layer::Net => (BPF_ABS, net),
             Layer::Trans => (BPF_IND, net),
         };
@@ -1294,7 +1684,7 @@ impl Codegen {
             AccessSize::Half => BPF_H,
             AccessSize::Word => BPF_W,
         };
-        self.push(Insn::stmt(BPF_LD | size | mode, base + offset));
+        self.push(Insn::stmt(BPF_LD | size | mode, base.wrapping_add(offset)));
     }
 
     /// Test `A op k`, or `A op X` if `src` is `BPF_X`.
@@ -1325,14 +1715,56 @@ impl Codegen {
 ///
 /// Returns [`Error::CodegenError`] for filter
 /// constructs that are valid syntax but cannot be represented in classic BPF
-/// for the requested link type (e.g. `inbound`/`outbound` direction primitives),
+/// for the requested link type (e.g. `mpls` on [`LinkType::RawIp`]),
+/// for `inbound` and `outbound` unless the link type is [`LinkType::LinuxSll`]
+/// (see [`compile_linux_live`]),
 /// and when the finished program is longer than
 /// [`BPF_MAXINSNS`] (4096) instructions, the most the
 /// kernel accepts for `SO_ATTACH_FILTER`. It can refuse a shorter program too;
 /// see [`BPF_MAXINSNS`].
 pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
-    let insns = generate(expr, link)?;
+    generate(expr, link, false).and_then(program)
+}
 
+/// [`compile`] for a live Linux `AF_PACKET` socket (`SO_ATTACH_FILTER`).
+///
+/// Linux takes the outermost VLAN tag out of a received frame and keeps it in
+/// the packet's metadata, so a program from [`compile`] never sees it: `vlan`
+/// misses the frame and `not vlan` accepts it. Here the first `vlan` of the
+/// filter looks in the metadata and then, for a frame that still has its tag
+/// (such as one being sent), in the data. As in libpcap, what follows it is
+/// shifted by 4 bytes only if that `vlan` was tested and the tag was not in the
+/// metadata. This is for [`LinkType::Ethernet`] only.
+///
+/// `inbound` and `outbound` also need the metadata, except on
+/// [`LinkType::LinuxSll`], whose header has the direction. [`compile`] rejects
+/// them for the other link types. A filter with none of these primitives gives
+/// the same program as [`compile`].
+///
+/// Use the result only on such a socket, with Linux 3.8 or later. Elsewhere
+/// (capture files, [`crate::vm`], macOS, Windows, eBPF) there is no such
+/// metadata, and reading it rejects the packet. From a `vlan` on, the program
+/// holds the filter twice, which counts towards [`BPF_MAXINSNS`].
+///
+/// # Example
+///
+/// ```rust
+/// use pktbaffle::{codegen::compile_linux_live, parse, LinkType};
+///
+/// let filter = parse("vlan 100 and udp port 53")?;
+/// let prog = compile_linux_live(&filter, LinkType::Ethernet)?;
+/// assert!(prog.to_string().contains("[vlanp]")); // as `tcpdump -d` shows it
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`compile`], but `inbound` and `outbound` always compile.
+pub fn compile_linux_live(expr: &Expr, link: LinkType) -> Result<Program> {
+    generate(expr, link, true).and_then(program)
+}
+
+fn program(insns: Vec<Insn>) -> Result<Program> {
     // The kernel rejects longer programs at SO_ATTACH_FILTER (EINVAL); fail
     // here with a reason. libpcap only fails later, at pcap_setfilter.
     if insns.len() > BPF_MAXINSNS {
@@ -1347,10 +1779,25 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
     Ok(Program::new(insns))
 }
 
-/// [`compile`] without the length limit.
-pub(crate) fn generate(expr: &Expr, link: LinkType) -> Result<Vec<Insn>> {
-    let mut cg = Codegen::new(link);
-    let patches = cg.emit_expr(&merge_negations(expr))?;
+/// [`compile`] or, if `live`, [`compile_linux_live`], without the length limit.
+pub(crate) fn generate(expr: &Expr, link: LinkType, live: bool) -> Result<Vec<Insn>> {
+    let expr = merge_negations(expr);
+    let mut cg = Codegen::new(link, live);
+    let mut patches = cg.emit_expr(&expr)?;
+
+    if let Some(tag_in_data) = cg.tag_in_data {
+        // So far nothing is shifted. A packet whose tag is in the data goes on
+        // in a second copy of the filter, which it enters at the first `vlan`;
+        // the optimizer drops what comes before that. No fact proven there is
+        // used later, because they do not outlive the shift.
+        patches.success.push(Patch::Ja(cg.push(Insn::ja(0))));
+        cg.enter(Encap::new(link));
+        cg.first_vlan = None;
+        let shifted = cg.emit_expr(&expr)?;
+        cg.resolve(tag_in_data, cg.first_vlan.expect("same filter"));
+        patches.success.extend(shifted.success);
+        patches.failure.extend(shifted.failure);
+    }
 
     // Emit terminal instructions.
     let accept_idx = cg.insns.len();
@@ -1361,6 +1808,11 @@ pub(crate) fn generate(expr: &Expr, link: LinkType) -> Result<Vec<Insn>> {
     // Resolve all pending patches.
     cg.resolve_all(patches.success, accept_idx);
     cg.resolve_all(patches.failure, drop_idx);
+
+    if never_accepts(&cg.insns, &cg.targets) {
+        // libpcap's error for `src host A and B` or `tcp and udp`.
+        return unsupported("expression rejects all packets");
+    }
 
     // Every patch must be resolved by now: the passes renumber jump targets,
     // then lay them out as offsets.

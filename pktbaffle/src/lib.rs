@@ -6,7 +6,9 @@
 //! `pktbaffle` turns the same filter syntax used by `tcpdump` and
 //! `pcap_compile(3)` into compact bytecode with no C runtime dependency.
 //! The output can be attached to a raw socket with `SO_ATTACH_FILTER`
-//! (classic BPF) or loaded into an XDP / TC hook (extended BPF).
+//! (classic BPF) or loaded as an XDP program (extended BPF). Extended output is
+//! XDP-only (`BPF_PROG_TYPE_XDP`): it reads `struct xdp_md` and returns
+//! `XDP_PASS` for a match and `XDP_DROP` otherwise.
 //!
 //! # Quick start
 //!
@@ -18,7 +20,7 @@
 //! assert!(prog.len() > 0);
 //! let bytes = prog.to_le_bytes(); // 8 bytes per instruction, little-endian
 //!
-//! // eBPF — load into an XDP or TC program
+//! // eBPF — load as an XDP program
 //! let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended).unwrap();
 //! let bytes = prog.to_le_bytes();
 //! ```
@@ -35,12 +37,13 @@
 //!
 //! | Expression | Matches |
 //! |---|---|
-//! | `host 192.168.1.1` | IPv4 src or dst |
-//! | `src host 10.0.0.1` | IPv4 source only |
+//! | `host 192.168.1.1` | IPv4 src or dst, or ARP / RARP sender or target |
+//! | `src host 10.0.0.1` | Source (ARP: sender) only |
+//! | `ip host 10.0.0.1` | IPv4 only, not ARP |
 //! | `net 10.0.0.0/8` | Any address in 10.0.0.0/8 |
 //! | `tcp port 443` | TCP to/from port 443 |
 //! | `udp portrange 1024-65535` | UDP ephemeral ports |
-//! | `port 80 or port 443` | HTTP or HTTPS |
+//! | `port 80 or 443` | HTTP or HTTPS: `port 80 or port 443` |
 //! | `tcp and not port 22` | TCP excluding SSH |
 //! | `ether host aa:bb:cc:dd:ee:ff` | Ethernet MAC address |
 //! | `vlan 100` | VLAN-tagged, ID 100 |
@@ -108,11 +111,18 @@ pub use bpf::Insn;
 pub enum Target {
     /// Classic BPF (cBPF) — for `SO_ATTACH_FILTER` / raw socket filters.
     ///
+    /// For a filter with `vlan`, `inbound` or `outbound` on a Linux `AF_PACKET`
+    /// socket, use [`codegen::compile_linux_live`] instead: the VLAN tag of a
+    /// received frame and the direction are not in the packet data there.
+    ///
     /// The kernel accepts at most [`bpf::BPF_MAXINSNS`] (4096) instructions,
     /// so [`compile`] returns [`Error::CodegenError`] instead of a longer
     /// program. It can refuse a shorter one with `ENOMEM`; see there.
     Classic,
-    /// Extended BPF (eBPF) — for XDP, TC, and other modern hooks.
+    /// Extended BPF (eBPF) — for XDP only (`BPF_PROG_TYPE_XDP`).
+    ///
+    /// The program reads `struct xdp_md` and returns `XDP_PASS` for a match
+    /// and `XDP_DROP` otherwise; it cannot be used with other program types.
     Extended,
 }
 
@@ -213,9 +223,10 @@ impl Program {
 /// [`Error::ParseError`] for grammatically invalid expressions (including
 /// malformed numbers such as `08` or `10.0.0.256`), and
 /// [`Error::CodegenError`] for constructs that cannot be represented in
-/// the chosen target for the chosen link type, and for a [`Target::Classic`]
-/// program longer than [`bpf::BPF_MAXINSNS`] (4096) instructions, which the
-/// kernel would reject at `SO_ATTACH_FILTER`. A program under that length can
+/// the chosen target for the chosen link type, for filters that no packet can
+/// match (`tcp and udp`), and for a [`Target::Classic`] program longer than
+/// [`bpf::BPF_MAXINSNS`] (4096) instructions, which the kernel would reject at
+/// `SO_ATTACH_FILTER`. A program under that length can
 /// still be refused there with `ENOMEM`; see [`bpf::BPF_MAXINSNS`].
 pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> {
     let tokens = lexer::lex(filter)?;

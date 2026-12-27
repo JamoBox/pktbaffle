@@ -33,11 +33,19 @@
 //! | Feature | Behaviour | Notes |
 //! |---------|-----------|-------|
 //! | `gateway host` | `Err(CodegenError)` | Requires ARP/routing table at compile time |
-//! | `inbound` / `outbound` | `Err(CodegenError)` | Requires kernel/interface context |
+//! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
+//! | `ip[0] = ip[1] + 1`, `ip[0] + ip[1] = 3`, `1 = ip[0]`, `ip[ip[0]] = 0` | `Err(ParseError)` | Arithmetic is limited to constants applied to one field on the left (#169, #152) |
+//! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
+//! | `tcp host X`, `ip port N`, ... | Accepted as `tcp and host X` | libpcap: "'tcp' modifier applied to host" |
+//! | `vlan (5)`, `mpls (5)`, `pppoes (5)` | `Err(ParseError)` | Write the number without parentheses |
+//! | filters that never match | `Err(CodegenError)` | "expression rejects all packets", as in libpcap, but each finds a few that the other compiles |
 //! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
+
+#[cfg(feature = "vm")]
+mod common;
 
 use pktbaffle::{compile, LinkType, Target};
 
@@ -182,6 +190,17 @@ fn udp_port() {
 #[test]
 fn sctp_port() {
     eth("sctp port 9000");
+}
+
+/// An unqualified port may be SCTP's, so these are not "expression rejects all
+/// packets" (#154). libpcap 1.10.3 accepts the first three only.
+#[test]
+fn sctp_with_an_unqualified_port() {
+    eth("sctp and port 80");
+    eth("sctp port 53 and portrange 50-1000");
+    eth("src and dst port 443 and sctp port 443");
+    assert!(try_eth("tcp and sctp port 80").is_err());
+    assert!(try_eth("(tcp or udp) and sctp port 80").is_err());
 }
 
 #[test]
@@ -534,6 +553,41 @@ fn pppoes_with_id() {
     eth("pppoes 100");
 }
 
+/// libpcap 1.10.3 rejects each of the first list ("no VLAN match after MPLS",
+/// "no VLAN support for PPP", "unsupported protocol over mpls", ...) and
+/// accepts the second (#142).
+#[test]
+fn impossible_encapsulations_are_rejected() {
+    for target in [Target::Classic, Target::Extended] {
+        for f in [
+            "mpls and vlan",
+            "mpls or vlan 5",
+            "mpls and arp",
+            "mpls and pppoes",
+            "mpls and pppoed",
+            "mpls and ether proto 0x88cc",
+            "pppoes and vlan",
+            "vlan and pppoes and vlan",
+            "pppoes and ether host aa:bb:cc:dd:ee:ff",
+            "pppoes and ether multicast",
+            "pppoes and mpls and ether broadcast",
+        ] {
+            assert!(compile(f, LinkType::Ethernet, target).is_err(), "{f:?}");
+        }
+        for f in [
+            "vlan and mpls and ip",
+            "vlan and pppoes and tcp",
+            "vlan and pppoes and mpls 5 and ip6",
+            "pppoes and pppoes",
+            "pppoes and arp",
+            "mpls and ether host aa:bb:cc:dd:ee:ff",
+            "mpls and ether[0] = 1",
+        ] {
+            compile(f, LinkType::Ethernet, target).unwrap_or_else(|e| panic!("{f:?}: {e}"));
+        }
+    }
+}
+
 // ── Syntax parity: packet data / byte access ──────────────────────────────────
 // pcap-filter(7): expr relop expr, where expr can use proto[offset:size],
 //                 named field constants (tcpflags, icmptype, etc.)
@@ -623,14 +677,64 @@ fn byte_access_offset_arithmetic_accepted() {
 
 #[test]
 fn byte_access_offset_nested_parens_and_unary_minus_accepted() {
-    // libpcap 1.10.3 compiles `ip[` + 3000 x "(" + "1" + 3000 x ")" + `] = 0`.
-    // pktbaffle bounds offset nesting well below that (#135, see
-    // `OFFSET_PAREN_COST` in the parser) and returns Err past the limit rather
-    // than overflowing the stack; moderate nesting is accepted.
+    // libpcap 1.10.3 compiles all of these.
     eth("ip[((1))] = 0");
-    eth(&format!("ip[{}1{}] = 0", "(".repeat(20), ")".repeat(20)));
-    eth(&format!("ip[{}1] = 0", "-".repeat(20)));
-    eth(&format!("ip[{}1{}] = 0", "-(".repeat(20), ")".repeat(20)));
+    eth(&format!(
+        "ip[{}1{}] = 0",
+        "(".repeat(3000),
+        ")".repeat(3000)
+    ));
+    eth(&format!("ip[{}1] = 0", "-".repeat(3000)));
+    eth(&format!(
+        "ip[{}1{}] = 0",
+        "-(".repeat(3000),
+        ")".repeat(3000)
+    ));
+}
+
+/// The accessors of #145 and #146 compile to what `tcpdump -d` of libpcap
+/// 1.10.3 prints, other than the snapshot length in the last `ret #k`.
+#[test]
+fn protocol_accessors_compile_to_the_libpcap_program() {
+    use pktbaffle::bpf::{Insn, BPF_ACCEPT};
+
+    let ends = [Insn::ret_k(BPF_ACCEPT), Insn::ret_k(0)];
+    let arp = |ethertype| {
+        vec![
+            Insn::ldh_abs(12),
+            Insn::jeq_k(ethertype, 0, 3),
+            Insn::ldb_abs(21),
+            Insn::jeq_k(2, 0, 1),
+        ]
+    };
+    let icmp6 = |n| {
+        vec![
+            Insn::ldh_abs(12),
+            Insn::jeq_k(0x86dd, 0, 5),
+            Insn::ldb_abs(20),
+            Insn::jeq_k(0x3a, 0, 3),
+            Insn::ldb_abs(54),
+            Insn::jeq_k(n, 0, 1),
+        ]
+    };
+    for (filter, mut want) in [
+        ("arp[7] = 2", arp(0x806)),
+        ("rarp[7] = 2", arp(0x8035)),
+        ("icmp6[0] = 128", icmp6(128)),
+        ("icmp6[icmp6type] = 135", icmp6(135)),
+    ] {
+        want.extend(ends);
+        assert_eq!(eth(filter).instructions(), want, "{filter}");
+    }
+}
+
+#[test]
+fn unsupported_index_operations_rejected() {
+    // libpcap 1.10.3: "unsupported index operation", and "syntax error" for a
+    // `[` with no protocol (#145).
+    for filter in ["ah[0] = 0", "esp[0] = 0", "[0] = 1", "tcp and [0] = 1"] {
+        assert!(try_eth(filter).is_err(), "{filter:?} must be rejected");
+    }
 }
 
 #[test]
@@ -763,20 +867,62 @@ fn gateway_returns_error() {
     );
 }
 
+// ── inbound / outbound (#178) ─────────────────────────────────────────────────
+
+/// Like libpcap 1.10.3: in the packet data for DLT_LINUX_SLL, and otherwise in
+/// the metadata of a live Linux socket, so an error for a capture file.
 #[test]
-fn inbound_returns_error() {
-    assert!(
-        try_eth("inbound").is_err(),
-        "`inbound` must return an error (requires kernel direction context)"
-    );
+fn inbound_and_outbound_compile_where_the_direction_is_known() {
+    use pktbaffle::codegen::compile_linux_live;
+    for filter in ["inbound", "outbound", "not inbound", "ip and outbound"] {
+        assert!(try_eth(filter).is_err(), "{filter}");
+        for target in [Target::Classic, Target::Extended] {
+            compile(filter, LinkType::LinuxSll, target).unwrap();
+        }
+        let expr = pktbaffle::parse(filter).unwrap();
+        for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+            compile_linux_live(&expr, link).unwrap();
+        }
+    }
 }
 
+/// A live filter is rejected only if it cannot match with the first tag in the
+/// metadata, nor with it in the data.
 #[test]
-fn outbound_returns_error() {
-    assert!(
-        try_eth("outbound").is_err(),
-        "`outbound` must return an error (requires kernel direction context)"
-    );
+fn live_filters_that_never_match_are_rejected() {
+    let live = |filter| {
+        let expr = pktbaffle::parse(filter).unwrap();
+        pktbaffle::codegen::compile_linux_live(&expr, LinkType::Ethernet)
+    };
+    // libpcap 1.10.3 compiles these for a live handle.
+    for filter in [
+        "vlan and not vlan",
+        "vlan 1 and vlan 2",
+        "vlan 1 and not vlan 1",
+        "ip and vlan and ip",
+        "ether proto 0x8100 and vlan",
+        "ether proto 0x0800 and vlan",
+        "not ether proto 0x8100 and vlan",
+        "inbound or outbound",
+        "vlan and (inbound and outbound or tcp)",
+    ] {
+        live(filter).unwrap_or_else(|e| panic!("{filter}: {e}"));
+    }
+    // It rejects these ("expression rejects all packets"), but not the last two.
+    for filter in [
+        "inbound and outbound",
+        "not (inbound or outbound)",
+        "inbound and vlan and outbound",
+        "vlan and ip and ip6",
+        "ip and vlan and ip6",
+        "ether proto 0x0800 and vlan and vlan",
+    ] {
+        let e = live(filter).unwrap_err().to_string();
+        assert!(
+            e.contains("expression rejects all packets"),
+            "{filter}: {e}"
+        );
+    }
 }
 
 // ── Classic programs over BPF_MAXINSNS (4096) are an error (#203) ────────────
@@ -907,7 +1053,7 @@ mod optimization_budgets {
 
     #[test]
     fn net_ipv4_budget() {
-        assert!(insn_count("net 192.168.0.0/16") <= 16);
+        assert!(insn_count("net 192.168.0.0/16") <= 18); // libpcap 1.10.3: 18, with ARP
     }
 
     #[test]
@@ -1121,6 +1267,38 @@ fn short_dotted_address_without_qualifier_rejected() {
     assert!(try_eth("10.1").is_err(), "libpcap: syntax error");
 }
 
+// ── Inherited qualifiers and lists of ids (#137, #167) ───────────────────────
+// Accepted by libpcap 1.10.3; tests/integration.rs has what they mean, and what
+// it rejects.
+
+#[test]
+fn inherited_qualifiers_accepted_on_both_targets() {
+    for f in [
+        "src host 1.2.3.4 or 1.2.3.5",
+        "port 80 or 443",
+        "tcp dst port 80 or 443",
+        "net 10.0.0.0/8 or 192.168.0.0/16",
+        "ether src aa:bb:cc:dd:ee:ff or 11:22:33:44:55:66",
+        "host (1.2.3.4 or 1.2.3.5)",
+        "tcp dst port (80 or 443)",
+        "port (80)",
+        "net (10.0.0.0/8 or 192.168.0.0/16)",
+        "ip proto (6 or 17)",
+        "ip proto (6)",
+        "ip protochain (6)",
+        "ether proto (0x800)",
+        "portrange (80-90 or 100-110)",
+        "ether host (aa:bb:cc:dd:ee:ff or 11:22:33:44:55:66)",
+        "host (not 1.2.3.4)",
+        "arp src net 10.0.0.0/8 or 11.0.0.0/8",
+        "rarp dst host 1.2.3.4",
+    ] {
+        eth(f);
+        compile(f, LinkType::Ethernet, Target::Extended)
+            .unwrap_or_else(|e| panic!("compile({f:?}, Extended) failed: {e}"));
+    }
+}
+
 // ── Digit-first IPv6 with an embedded IPv4 tail (#192) ───────────────────────
 // libpcap 1.10.3 accepts all of these (issue #192).
 
@@ -1287,6 +1465,140 @@ fn constant_shifts_at_31_bits_remain_supported() {
         for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
             for target in [Target::Classic, Target::Extended] {
                 compile(filter, link, target).unwrap_or_else(|e| panic!("{filter}: {e}"));
+            }
+        }
+    }
+}
+
+// ── `==` (#150) ──────────────────────────────────────────────────────────────
+// libpcap 1.10.3 scans `==` as `=`; anything longer or split is a syntax error.
+
+#[test]
+fn double_equals_is_the_same_as_equals() {
+    for target in [Target::Classic, Target::Extended] {
+        let bytes = |f| {
+            let p = compile(f, LinkType::Ethernet, target).unwrap();
+            p.to_le_bytes()
+        };
+        assert_eq!(bytes("len == 60"), bytes("len = 60"));
+        assert_eq!(bytes("len==60"), bytes("len = 60"));
+        for bad in [
+            "len = = 60",
+            "len === 60",
+            "len !== 60",
+            "len <== 60",
+            "len >== 60",
+            "len =!= 60",
+            "len == == 60",
+        ] {
+            assert!(compile(bad, LinkType::Ethernet, target).is_err(), "{bad:?}");
+        }
+    }
+}
+
+// ── and / or precedence (#128) ───────────────────────────────────────────────
+// libpcap 1.10.3 accepts these; `and` and `or` have equal precedence there, so
+// each pair is the same program. Verdicts for every combination are in
+// `vm_parity.rs`.
+#[test]
+fn and_or_have_equal_precedence() {
+    for (flat, grouped) in [
+        (
+            "port 22 or port 80 and host 10.0.0.1",
+            "(port 22 or port 80) and host 10.0.0.1",
+        ),
+        (
+            "tcp or udp and host 10.0.0.1",
+            "(tcp or udp) and host 10.0.0.1",
+        ),
+        ("udp and port 80 or ip6", "(udp and port 80) or ip6"),
+        ("udp or port 80 or ip6", "(udp or port 80) or ip6"),
+    ] {
+        assert_eq!(
+            eth(flat).to_le_bytes(),
+            eth(grouped).to_le_bytes(),
+            "{flat}"
+        );
+    }
+}
+
+// ── Byte accesses (#131) ─────────────────────────────────────────────────────
+// libpcap 1.10.3 accepts each of the first list on DLT_EN10MB, DLT_RAW and
+// DLT_LINUX_SLL and rejects each of the second.
+#[test]
+fn ip_and_transport_byte_accesses_accept_and_reject() {
+    for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+        for target in [Target::Classic, Target::Extended] {
+            for f in [
+                "ip[8] = 64",
+                "ip6[6] = 6",
+                "tcp[13] & 2 != 0",
+                "udp[0:2] = 53",
+                "icmp[0] = 8",
+                "tcp[0:2] > tcp[2:2]",
+            ] {
+                compile(f, link, target).unwrap_or_else(|e| panic!("{f:?} {link:?}: {e}"));
+            }
+            for f in [
+                "tcp[0:3] = 0",
+                "ip[0:0] = 0",
+                "ip6[0:8] = 0",
+                "udp[] = 0",
+                "tcp[13] &",
+                "icmp[0] =",
+                // No packet is both: "expression rejects all packets".
+                "tcp[0:2] > udp[2:2]",
+            ] {
+                assert!(compile(f, link, target).is_err(), "{f:?} {link:?}");
+            }
+        }
+    }
+}
+
+// ── IPv6 fragment header (#164) ──────────────────────────────────────────────
+
+/// Verdicts of libpcap 1.10.3 (`pcap_compile` + `pcap_offline_filter`, the same
+/// on DLT_EN10MB, DLT_RAW and DLT_LINUX_SLL). One string per carried protocol
+/// (6, 17, 58, 132), one digit per packet shape: IPv4, IPv6, IPv6 first
+/// fragment, IPv6 later fragment, IPv6 behind a hop-by-hop header.
+#[cfg(feature = "vm")]
+#[test]
+fn ipv6_fragment_header_verdicts() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+    use common::packets::ip_packet;
+
+    let shapes = [
+        (false, None),
+        (true, None),
+        (true, Some((44, 0x0001))),
+        (true, Some((44, 0x0028))),
+        (true, Some((0, 0))),
+    ];
+    for (filter, want) in [
+        ("ip6 proto 6", ["01110", "00000", "00000", "00000"]),
+        ("ip6 proto 17", ["00000", "01110", "00000", "00000"]),
+        ("icmp6", ["00000", "00000", "01110", "00000"]),
+        ("tcp", ["11110", "00000", "00000", "00000"]),
+        ("udp", ["00000", "11110", "00000", "00000"]),
+        ("sctp", ["00000", "00000", "00000", "11110"]),
+        ("ip6 and not tcp", ["00001", "01111", "01111", "01111"]),
+    ] {
+        let cbpf = eth(filter);
+        let ebpf = compile(filter, LinkType::Ethernet, Target::Extended).unwrap();
+        let insns = ebpf.as_extended().unwrap().instructions();
+        for (proto, want) in [6, 17, 58, 132].into_iter().zip(want) {
+            for ((v6, ext), want) in shapes.into_iter().zip(want.chars()) {
+                let mut packet = vec![0; 12];
+                packet.extend(if v6 { [0x86, 0xdd] } else { [0x08, 0x00] });
+                packet.extend(ip_packet(v6, ext, proto));
+                let c = pktbaffle::vm::run(cbpf.instructions(), &packet);
+                let e = run_ebpf(insns, &packet, Endian::Little) == Ok(Verdict::Match);
+                let want = want == '1';
+                assert_eq!(
+                    (c, e),
+                    (want, want),
+                    "{filter:?} proto={proto} v6={v6} ext={ext:?}"
+                );
             }
         }
     }

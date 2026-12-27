@@ -60,7 +60,7 @@ let prog = compile("tcp port 443", LinkType::Ethernet, Target::Classic)?;
 println!("{} instructions", prog.len());
 let bytes = prog.to_le_bytes(); // 8 bytes per instruction, little-endian
 
-// eBPF — load into an XDP or TC hook
+// eBPF — load as an XDP program
 let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended)?;
 let bytes = prog.to_le_bytes();
 ```
@@ -104,6 +104,15 @@ host 2001:db8::1          # IPv6 address
 host 64:ff9b::192.0.2.1   # IPv6 address with an embedded IPv4 tail
 ```
 
+As in libpcap, an IPv4 `host` or `net` also matches ARP and RARP packets with that sender (`src`) or target (`dst`) address, so `not host 10.0.0.1` leaves those out. Put a protocol first to look in one kind of packet only:
+
+```
+ip host 10.0.0.1          # IPv4 packets only
+arp host 10.0.0.1         # ARP sender or target address
+arp src net 10.0.0.0/8    # ARP sender address
+rarp dst host 10.0.0.1    # RARP target address
+```
+
 Match by network prefix (CIDR notation or explicit mask):
 
 ```
@@ -129,14 +138,14 @@ A dotted address with fewer than four octets stands for the network it starts, w
 ### Ports and port ranges
 
 ```
-port 80                   # src or dst port 80 (any IP protocol)
+port 80                   # src or dst port 80 (TCP, UDP or SCTP)
 tcp port 443              # TCP src or dst port 443
 udp port 53               # UDP src or dst port 53
 src port 1234             # source port only
 dst port 22               # destination port only
 tcp dst port 22           # TCP, destination port 22
 
-portrange 1024-65535      # src or dst in range (any IP protocol)
+portrange 1024-65535      # src or dst in range (TCP, UDP or SCTP)
 tcp portrange 1024-65535  # TCP only
 udp portrange 5000-6000   # UDP only
 src portrange 32768-60999 # source port range
@@ -188,6 +197,13 @@ dst or src port 80        # the order of src and dst does not matter
 
 When no direction qualifier is given, `src or dst` is implied — the primitive matches if either field satisfies the condition.
 
+Qualifiers carry over to the addresses and numbers that follow; see [Logical operators](#logical-operators):
+
+```
+src host 10.0.0.1 or 10.0.0.2    # src host 10.0.0.1 or src host 10.0.0.2
+tcp dst port (80 or 443)         # tcp dst port 80 or tcp dst port 443
+```
+
 A protocol, a direction and the address or port after them form one primitive, so `not` applies to all of it: `not ip host 1.2.3.4` is `not (ip and host 1.2.3.4)`, and `not tcp dst port 80` is `not (tcp and dst port 80)`.
 
 ### Logical operators
@@ -201,6 +217,19 @@ tcp and not port 22                      # TCP but not SSH
 host 10.0.0.1 and tcp and port 443       # HTTPS to/from 10.0.0.1
 (port 80 or port 443) and host 10.0.0.1  # parentheses for grouping
 ```
+
+An address or number without a qualifier takes those of the primitive before it: protocol, direction and type. A parenthesised list after a qualifier shares it:
+
+```
+port 80 or 443                           # port 80 or port 443
+src host 10.0.0.1 and not 10.0.0.2       # src host 10.0.0.1 and not src host 10.0.0.2
+net 10.0.0.0/8 or 192.168.0.0/16         # net 10.0.0.0/8 or net 192.168.0.0/16
+host (10.0.0.1 or 10.0.0.2)              # host 10.0.0.1 or host 10.0.0.2
+```
+
+With none to take, as in `10.0.0.1`, `tcp or 80` or `(port 80) or 443`, it is a `ParseError`, as in libpcap.
+
+A filter that no packet can match, such as `src host 10.0.0.1 and 10.0.0.2` or `tcp and udp`, is a `CodegenError` with libpcap's message, "expression rejects all packets".
 
 Both word and symbol forms are accepted:
 
@@ -242,7 +271,7 @@ ether proto 0x86dd               # EtherType = IPv6
 ### VLAN and MPLS
 
 ```
-vlan                      # any VLAN-tagged frame (EtherType 0x8100)
+vlan                      # any VLAN-tagged frame (EtherType 0x8100, 0x88a8 or 0x9100)
 vlan 100                  # VLAN ID 100 specifically
 mpls                      # any MPLS-labeled packet (EtherType 0x8847)
 mpls 1000                 # MPLS label 1000 specifically
@@ -250,12 +279,47 @@ pppoed                    # PPPoE Discovery (EtherType 0x8863)
 pppoes                    # PPPoE Session (EtherType 0x8864)
 ```
 
-To match traffic inside a VLAN, combine the VLAN primitive with another expression — the field offsets automatically shift past the VLAN header:
+To match traffic inside a VLAN, an MPLS label stack or a PPPoE session, combine the primitive with another expression. Everything after it is decoded past its header:
 
 ```
 vlan 100 and tcp port 443
-vlan and udp port 53
+vlan 100 and vlan 200     # VLAN 200 inside VLAN 100 (QinQ)
+mpls 100 and mpls 200     # label 100, then label 200 below it
+mpls and host 10.0.0.1
+pppoes 0x27 and tcp port 80
+vlan and pppoes and ip
 ```
+
+As in libpcap, "after it" means the rest of the filter text, not only the operands of the same `and`. Put tests for the outer headers first, and beware of these:
+
+| Filter | Matches |
+|--------|---------|
+| `tcp or (vlan and tcp)` | TCP with or without a tag |
+| `(vlan and tcp) or tcp` | only TCP behind a tag: the second `tcp` is looked for there too |
+| `vlan 100 or vlan 200` | VLAN 100, or VLAN 200 inside another VLAN; for either one write `vlan and (ether[14:2] & 0xfff = 100 or ether[14:2] & 0xfff = 200)` |
+| `not vlan and ip` | nothing useful: `ip` is looked for behind a tag. Write `ip and not vlan` |
+
+After `mpls`, only `ip` and `ip6` and what builds on them can be matched: they need the label to be the last of the stack, and are told apart by the IP version. After `pppoes`, they are the PPP protocols 0x0021 and 0x0057, and `ether[...]` starts at the PPP header. Combinations that cannot occur, such as `mpls and arp`, `mpls and vlan` and `pppoes and vlan`, are a `CodegenError`.
+
+**Live capture on Linux.** Before a received frame reaches an `AF_PACKET` socket, Linux moves its outermost VLAN tag from the packet data to metadata. A program from `compile` looks for the tag in the data, where capture files have it, so on such a socket `vlan` misses the frame and `not vlan` accepts it. For a filter to attach with `SO_ATTACH_FILTER`, use `codegen::compile_linux_live` (Linux 3.8 or later):
+
+```rust
+use pktbaffle::{codegen::compile_linux_live, parse, LinkType};
+
+let prog = compile_linux_live(&parse("vlan 100 and udp port 53")?, LinkType::Ethernet)?;
+```
+
+As libpcap does for a live handle, the first `vlan` of the filter then looks in both places. Use the result nowhere else: capture files, the software VM, macOS, Windows and XDP have no such metadata. [pkttap](#pkttap) picks the right one for filter strings.
+
+If the tag was in the metadata, the headers after it have not moved, so raw offsets differ between the two: in `vlan and ether[12:2] = 0x800`, libpcap and pktbaffle read the EtherType of a received frame, but the TPID of one that still has its tag.
+
+libpcap has no `vlan` or `mpls` for `LinkType::LinuxSll`; pktbaffle accepts them and expects the tag or label in the packet data.
+
+### Packet direction
+
+`outbound` matches packets sent by this host, and `inbound` all others, as in `inbound and tcp`.
+
+The header of `LinkType::LinuxSll` says which it is, so there these work with every target. For the other link types only a Linux `AF_PACKET` socket knows the direction, in the same metadata as [VLAN tags](#vlan-and-mpls): use `codegen::compile_linux_live`. `compile` returns a `CodegenError`, because files, macOS, Windows and XDP do not have it.
 
 ### Broadcast and multicast
 
@@ -277,21 +341,30 @@ len > 1500                # larger than standard Ethernet MTU
 len == 40                 # exactly 40 bytes
 len != 1500               # anything but 1500 bytes
 
-less 64                   # synonym for len < 64
-greater 1400              # synonym for len > 1400
+less 64                   # synonym for len <= 64
+greater 1400              # synonym for len >= 1400
 ```
 
 ### Raw byte access
 
 Access arbitrary bytes within the packet with the `proto[offset:size]` syntax.
 
-**Syntax:** `layer[offset:size] [& mask] op value`
+**Syntax:** `proto[offset:size] [arithmetic] op value`
 
-- `layer` selects where to start counting: empty or `ip` for the network header, `tcp`/`udp`/`icmp` for the transport header.
-- `offset` is the byte offset (integer) from the start of that layer.
-- `size` is `1` (byte), `2` (16-bit halfword), or `4` (32-bit word).
-- `& mask` is an optional bitwise AND applied before the comparison.
-- `op` is one of `==`, `!=`, `<`, `<=`, `>`, `>=`, `&` (`& value != 0`).
+- `proto` selects where to start counting:
+
+  | `proto` | Offset 0 | Matches only |
+  |---------|----------|--------------|
+  | `ether` | start of the frame | any packet |
+  | `ip`, `ip6`, `arp`, `rarp` | the network header | packets of that protocol |
+  | `tcp`, `udp`, `icmp`, `igmp`, `igrp`, `pim`, `sctp`, `vrrp` | the transport header | IPv4 packets of that protocol that are not later fragments |
+  | `icmp6` | right after the IPv6 header | IPv6 packets with ICMPv6 directly after that header |
+
+- `offset` is the byte offset from there, a constant expression such as `13` or `2 * 4`.
+- `size` is `1` (byte, the default), `2` (16-bit halfword), or `4` (32-bit word).
+- `arithmetic` applies constants to the loaded value, as in `& 0xf0` or `- 4`.
+- `op` is one of `==` (or `=`), `!=`, `<`, `<=`, `>`, `>=`.
+- `value` is a constant expression or another `proto[offset:size]`.
 
 ```
 ip[9] == 6                # IP protocol field == TCP (equivalent to "ip proto 6")
@@ -302,9 +375,12 @@ tcp[13] & 0x12 != 0       # TCP SYN or ACK flag set
 tcp[0:2] == 80            # TCP source port == 80 (16-bit halfword)
 udp[4:2] > 20             # UDP payload length > 20 bytes
 icmp[0] == 8              # ICMP type == Echo Request (ping)
+icmp6[0] == 135           # ICMPv6 type == Neighbor Solicitation
+arp[6:2] == 2             # ARP reply
+(tcp[12] & 0xf0) >> 2 > 20  # TCP header longer than 20 bytes (has options)
 ```
 
-As in libpcap, the header has to be there: `ip[...]` matches only IPv4 packets and `ip6[...]` only IPv6; `tcp[...]`, `udp[...]` and `icmp[...]` match only IPv4 packets of that protocol that are not later fragments.
+Arithmetic is unsigned and 32-bit, with libpcap's operators and precedence, from the tightest: unary `-`, then `*` `/`, `+` `-`, `<<` `>>`, `&`, `|`. So `ip[0] & 0xf << 2` is `ip[0] & (0xf << 2)`; use parentheses to group. `^` and `%` have no precedence in libpcap: everything after them is their right operand, so `1 ^ 2 | 4` is `1 ^ (2 | 4)`. Dividing by zero and shifting a field by more than 31 bits are errors. As in libpcap, so is a divisor written starting with `0` or a shift count starting with a number over 31, whatever it adds up to: `ip[0] >> (32 - 4)`.
 
 Use named constants for clarity (see [Named constants](#named-constants)):
 
@@ -413,14 +489,14 @@ ip6 and tcp and (dst port 80 or dst port 443)
 
 Produces a `bpf::Program` — the original Berkeley Packet Filter format. This is the format required by:
 
-- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`)
+- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`; a filter with `vlan`, `inbound` or `outbound` needs [`compile_linux_live`](#vlan-and-mpls))
 - macOS `/dev/bpf*` via `BIOCSETF`
 - Windows Npcap via `pcap_setfilter`
 - All `pcap_compile`-compatible APIs
 
 The kernel accepts at most 4096 instructions (`BPF_MAXINSNS`, also exported as `pktbaffle::bpf::BPF_MAXINSNS`) and rejects a longer program at `SO_ATTACH_FILTER` with `EINVAL`. `compile` returns a `CodegenError` instead of a classic program over that length.
 
-Linux also limits a filter by its size once expanded: about 1-2 instructions for most, but 9-19 for each load from the packet. Over `net.core.optmem_max`, `SO_ATTACH_FILTER` fails with `ENOMEM`, which `compile` cannot foresee. With the 20 KB default of Linux 6.6 the limit is about 2500 expanded instructions. A list of one kind of term (`port`, `tcp dst port`, `portrange`, `host` or `net`), or of its negations, loads each field once however long it is. These lists still load fields for each term, because a term can only rely on a load that every packet has gone through by then: `src and dst` terms, which read the destination only if the source matches; IPv6 addresses, for the same reason; and lists that mix hosts with ports, or `tcp port` with `udp port`, which check the protocol again for each term.
+Linux also limits a filter by its size once expanded: about 1-2 instructions for most, but 9-19 for each load from the packet. Over `net.core.optmem_max`, `SO_ATTACH_FILTER` fails with `ENOMEM`, which `compile` cannot foresee. With the 20 KB default of Linux 6.6 the limit is about 2500 expanded instructions. A list of one kind of term (`port`, `tcp dst port`, `portrange`, `host` or `net`), or of its negations, loads each field once however long it is. These lists still load fields for each term, because a term can only rely on a load that every packet has gone through by then: `src and dst` terms, which read the destination only if the source matches; IPv6 addresses, for the same reason; and lists that mix hosts with ports, or `tcp port` with `udp port`, which check the protocol again for each term. Where ARP does not matter, write `ip host` or `ip net`: it halves a list, and 250 terms take about 1100 expanded instructions instead of 2100.
 
 ```rust
 use pktbaffle::{compile, LinkType, Target};
@@ -445,7 +521,7 @@ for insn in cbpf.instructions() {
 
 ### Extended BPF (`Target::Extended`)
 
-Produces an `ebpf::Program` for modern Linux kernel attachment points (XDP, TC, cgroup filters). The program is translated from the classic one for the same filter, so both targets match the same packets.
+Produces an `ebpf::Program` for the Linux XDP hook, and no other: it must be loaded as `BPF_PROG_TYPE_XDP`. It takes a `struct xdp_md` context (`data` at offset 0, `data_end` at offset 4) and returns `XDP_PASS` (2) for a match and `XDP_DROP` (1) otherwise, so attaching it as is drops every packet that does not match. The program is translated from the classic one for the same filter, so both targets match the same packets.
 
 ```rust
 let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended)?;
@@ -471,7 +547,6 @@ for insn in ebpf.instructions() {
 | Raw socket (`AF_PACKET`, `SOCK_RAW`) | `Classic` |
 | `pcap` / Npcap / `/dev/bpf` | `Classic` |
 | XDP (`BPF_PROG_TYPE_XDP`) | `Extended` |
-| TC classifier (`BPF_PROG_TYPE_SCHED_CLS`) | `Extended` |
 | Userspace software filter | `Classic` + `vm` feature |
 
 ---
@@ -612,8 +687,8 @@ match pktbaffle::compile("tcp port ???", LinkType::Ethernet, Target::Classic) {
         eprintln!("parse error: {message}");
     }
     Err(Error::CodegenError { message }) => {
-        // Triggered by constructs valid to parse but not representable
-        // in BPF, such as "inbound" or "outbound".
+        // Triggered by constructs valid to parse but with no program for
+        // this link type and target, such as "mpls" on LinkType::RawIp.
         eprintln!("cannot compile: {message}");
     }
 }
@@ -656,10 +731,11 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
-- **`inbound` / `outbound`** — these direction primitives cannot be expressed in BPF and produce a `CodegenError`.
+- **Byte-access arithmetic** — constants can be applied to one packet field, on the left of the comparison. Unlike libpcap, arithmetic between two fields (`ip[0] + ip[1] == 3`), on a field on the right, on a constant that comes first (`1 == ip[0]`), and an offset read from the packet (`ip[ip[0]]`) are a `ParseError`; `%` on a field is a `CodegenError`.
+- **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
 - **`ether multicast`** — parsed but generates a stub that always accepts; use `ip multicast` or `ip6 multicast` instead.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
-- **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Inside a byte-access offset (`ip[...]`) the limit is 31 nested parentheses or 127 chained unary `-`, where libpcap accepts thousands. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
+- **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 
 ---
 

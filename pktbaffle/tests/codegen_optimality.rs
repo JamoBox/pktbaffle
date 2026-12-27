@@ -223,17 +223,16 @@ fn compile_sanity_special_primitives() {
 #[test]
 fn compile_sanity_byte_access() {
     for f in &[
-        "tcp[13] & 0x02 != 0",   // SYN
-        "tcp[13] & 0x10 != 0",   // ACK
-        "tcp[13] & 0x01 != 0",   // FIN
-        "tcp[13] & 0x04 != 0",   // RST
-        "tcp[13] = 0x12",        // SYN+ACK exact
-        "ip[9] = 6",             // IP proto TCP
-        "ip[0] & 0x0f > 5",      // IP IHL > 5 (has options)
-        "ip[6:2] & 0x1fff != 0", // IP fragment offset != 0
-        "ip[8] < 10",            // IP TTL < 10
+        "tcp[13] & 0x02 != 0",    // SYN
+        "tcp[13] & 0x10 != 0",    // ACK
+        "tcp[13] & 0x01 != 0",    // FIN
+        "tcp[13] & 0x04 != 0",    // RST
+        "tcp[13] = 0x12",         // SYN+ACK exact
+        "ip[9] = 6",              // IP proto TCP
+        "ip[0] & 0x0f > 5",       // IP IHL > 5 (has options)
+        "ip[6:2] & 0x1fff != 0",  // IP fragment offset != 0
+        "ip[8] < 10",             // IP TTL < 10
         "tcp[12] & 0xf0 != 0x50", // TCP data offset != 20
-                                 // Note: raw link-layer byte access `[0:2]` is not yet supported by the parser.
     ] {
         let insns = cbpf(f);
         assert!(!insns.is_empty(), "empty program for {f:?}");
@@ -1190,14 +1189,19 @@ fn ebpf_instruction_count_baselines() {
 // §11 Error Paths
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Only the cooked header has the direction in the packet data. The error says
+/// where else to find it. libpcap 1.10.3 rejects these for a capture file too.
 #[test]
-fn inbound_returns_error() {
-    compile_err("inbound", LinkType::Ethernet);
-}
-
-#[test]
-fn outbound_returns_error() {
-    compile_err("outbound", LinkType::Ethernet);
+fn direction_without_metadata_returns_error() {
+    for filter in ["inbound", "outbound", "tcp and not inbound"] {
+        for link in [LinkType::Ethernet, LinkType::RawIp] {
+            for target in [Target::Classic, Target::Extended] {
+                let e = compile(filter, link, target).unwrap_err().to_string();
+                assert!(e.contains("Linux socket metadata"), "{e}");
+                assert!(e.contains("compile_linux_live"), "{e}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2245,13 +2249,6 @@ fn src_host_leading_double_colon_ipv6_compiles() {
     );
 }
 
-/// `inbound` and `outbound` are unsupported in cBPF; must return Err.
-#[test]
-fn inbound_outbound_return_errors() {
-    assert!(compile("inbound", LinkType::Ethernet, Target::Classic).is_err());
-    assert!(compile("outbound", LinkType::Ethernet, Target::Classic).is_err());
-}
-
 /// `ether port` is invalid (Ethernet has no ports) — must return Err.
 #[test]
 fn ether_port_returns_error() {
@@ -2283,39 +2280,17 @@ fn pppoes_out_of_range_session_id_returns_error() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §15f Raw link-layer byte access (`[offset:size]` without `ether` prefix)
+// §15f Raw link-layer byte access
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Raw link-layer byte access `[0:1] & 1 != 0` compiles on Ethernet.
-/// The bare `[` form is syntactic sugar for `ether[...]`.
+/// libpcap 1.10.3 has no bare `[offset:size]`: it is a syntax error, not
+/// shorthand for `ether[...]` (#145).
 #[test]
-fn raw_byte_access_multicast_compiles() {
-    let _ = cbpf("[0:1] & 1 != 0");
+fn bare_byte_access_returns_error() {
+    compile_err("[0:1] & 1 != 0", LinkType::Ethernet);
+    compile_err("[12:2] = 0x0800", LinkType::Ethernet);
 }
 
-/// `[0:1] & 1 != 0` should produce the same BPF as `ether[0:1] & 1 != 0`.
-#[test]
-fn raw_byte_access_equals_ether_prefix_form() {
-    let a = cbpf("[0:1] & 1 != 0");
-    let b = cbpf("ether[0:1] & 1 != 0");
-    assert_eq!(
-        a, b,
-        "'[0:1] & 1 != 0' must produce the same BPF as 'ether[0:1] & 1 != 0'"
-    );
-}
-
-/// `[12:2] = 0x0800` should produce the same BPF as `ether[12:2] = 0x0800`.
-#[test]
-fn raw_byte_access_ethertype_equals_ether_prefix_form() {
-    let a = cbpf("[12:2] = 0x0800");
-    let b = cbpf("ether[12:2] = 0x0800");
-    assert_eq!(
-        a, b,
-        "'[12:2] = 0x0800' must produce the same BPF as 'ether[12:2] = 0x0800'"
-    );
-}
-
-/// Existing `ether[N:M]` syntax must be unaffected by the change.
 #[test]
 fn ether_prefix_byte_access_still_works() {
     let _ = cbpf("ether[0] = 0x01");
@@ -2327,7 +2302,7 @@ fn ether_prefix_byte_access_still_works() {
 /// because there is no link-layer header to index into.
 #[test]
 fn raw_byte_access_rawip_returns_error() {
-    compile_err("[0:1] & 1 != 0", LinkType::RawIp);
+    compile_err("ether[0:1] & 1 != 0", LinkType::RawIp);
 }
 
 // ── §15p IPv6 network prefix filters ─────────────────────────────────────────

@@ -536,6 +536,12 @@ mod parity {
         "vlan 100 and ip",
         "vlan and tcp port 80",
         "vlan and ip[9] = 6",
+        "tcp or (vlan and tcp)",
+        "vlan and not vlan",
+        "not vlan and ip",
+        "mpls and ip",
+        "mpls 100 and host 192.168.1.1",
+        "pppoes and ip",
         "mpls",
         "mpls 100",
         "mpls 200",
@@ -569,6 +575,13 @@ mod parity {
         "tcp and tcp[13] & 2 != 0",
         "proto 6 and ip[8] = 64",
         "ip6[6] = 6",
+        "arp[7] = 1",
+        "igmp[0] = 4",
+        "sctp[2:2] = 80",
+        "icmp6[0] = 4",
+        "(tcp[12] & 0xf0) >> 2 = 20",
+        "ip[0] + 1 * 2 = 0x47",
+        "ip[0 - 1] = 0",
         // ── combinators
         "tcp and port 80",
         "tcp or udp",
@@ -616,6 +629,13 @@ mod parity {
     fn ipv6(ext: Option<(u8, u16)>, proto: u8) -> Vec<u8> {
         let mut p = [&MAC_B[..], &MAC_A, &ETHERTYPE_IPV6.to_be_bytes()].concat();
         p.extend(ip_packet(true, ext, proto));
+        p
+    }
+
+    /// Ethernet / IPv4 with `proto`.
+    fn ipv4(proto: u8) -> Vec<u8> {
+        let mut p = [&MAC_B[..], &MAC_A, &ETHERTYPE_IPV4.to_be_bytes()].concat();
+        p.extend(ip_packet(false, None, proto));
         p
     }
 
@@ -667,6 +687,9 @@ mod parity {
                 eth_ipv6_udp(IPV6_A, IPV6_MCAST, 1234, 5353),
             ),
             ("ipv6_icmp6", ipv6_icmp6()),
+            ("ipv6_icmp6_type_4", ipv6(None, 58)),
+            ("ipv4_igmp", ipv4(2)),
+            ("ipv4_sctp", ipv4(132)),
             ("ipv6_esp", ipv6(None, 50)),
             ("ipv6_sctp", ipv6(None, 132)),
             ("ipv6_frag_tcp", ipv6(Some((44, 1)), 6)),
@@ -1004,23 +1027,15 @@ mod explicit {
         ("ip6 and tcp port 80", &["ip6tcp"], &["tcp80", "udp53"]),
     ];
 
-    /// Contradictory filters have one possible verdict, but still drop packets
-    /// too short to test. Verdicts from libpcap semantics.
+    /// A filter with one possible verdict still drops packets too short to
+    /// test. (`ip and not ip`, which is never true, is an error since #137.)
     #[test]
     fn filters_with_one_verdict_drop_truncated_packets() {
         let pkt = named("tcp80");
         for host in [Little, Big] {
-            for (filter, want) in [
-                ("ip and not ip", Verdict::NoMatch),
-                ("not (ip and not ip)", Verdict::Match),
-            ] {
-                assert_eq!(verdict(filter, &pkt, host), Ok(want), "{filter}");
-                assert_eq!(
-                    verdict(filter, &pkt[..13], host),
-                    Ok(Verdict::NoMatch),
-                    "{filter}"
-                );
-            }
+            let filter = "not (ip and not ip)";
+            assert_eq!(verdict(filter, &pkt, host), Ok(Verdict::Match));
+            assert_eq!(verdict(filter, &pkt[..13], host), Ok(Verdict::NoMatch));
         }
     }
 
@@ -1244,7 +1259,7 @@ mod long_programs {
         use Verdict::{Match, NoMatch};
         check(
             "(hosts) and port 80",
-            9000,
+            17_000, // only the IPv4 half: `port` rules out ARP
             |n| format!("({}) and port 80", host_list(n)),
             |n| {
                 vec![
