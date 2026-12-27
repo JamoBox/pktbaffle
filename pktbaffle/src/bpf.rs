@@ -67,6 +67,10 @@ pub const BPF_DROP: u32 = 0;
 /// `setsockopt(SO_ATTACH_FILTER)` fails with `EINVAL` for a longer one.
 /// [`crate::compile`] with [`crate::Target::Classic`] returns
 /// [`crate::Error::CodegenError`] rather than a program over this length.
+///
+/// Linux can refuse a shorter program too, with `ENOMEM`: it expands each
+/// instruction, a packet load to 9-19, and charges the result to the socket
+/// (`net.core.optmem_max`).
 pub const BPF_MAXINSNS: usize = 4096;
 
 /// A single classic BPF instruction.

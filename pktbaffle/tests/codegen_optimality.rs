@@ -547,8 +547,9 @@ fn instruction_count_medium_complexity() {
         ("tcp[13] & 0x02 != 0", 4, 35),
         ("tcp[13] & 0x12 = 0x12", 4, 35),
         ("ip[0] & 0x0f > 5", 3, 22),
-        // Dual-stack since #130; libpcap 1.10.3 needs 23.
-        ("tcp and not port 22", 10, 24),
+        // Dual-stack since #130; libpcap 1.10.3 needs 23. One is a store that
+        // saves loading a field twice (#265).
+        ("tcp and not port 22", 10, 25),
         ("ether host aa:bb:cc:dd:ee:ff", 5, 16),
         ("ip multicast", 5, 16),
         ("ip broadcast", 4, 12),

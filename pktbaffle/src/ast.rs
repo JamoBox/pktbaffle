@@ -318,7 +318,7 @@ impl Drop for Expr {
 }
 
 /// A unit-like leaf: building or replacing a node with it allocates nothing.
-fn placeholder() -> Expr {
+pub(crate) fn placeholder() -> Expr {
     Expr::Primitive(Primitive::IpBroadcast)
 }
 
