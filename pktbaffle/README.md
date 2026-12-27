@@ -104,6 +104,15 @@ host 2001:db8::1          # IPv6 address
 host 64:ff9b::192.0.2.1   # IPv6 address with an embedded IPv4 tail
 ```
 
+As in libpcap, an IPv4 `host` or `net` also matches ARP and RARP packets with that sender (`src`) or target (`dst`) address, so `not host 10.0.0.1` leaves those out. Put a protocol first to look in one kind of packet only:
+
+```
+ip host 10.0.0.1          # IPv4 packets only
+arp host 10.0.0.1         # ARP sender or target address
+arp src net 10.0.0.0/8    # ARP sender address
+rarp dst host 10.0.0.1    # RARP target address
+```
+
 Match by network prefix (CIDR notation or explicit mask):
 
 ```
@@ -188,6 +197,13 @@ dst or src port 80        # the order of src and dst does not matter
 
 When no direction qualifier is given, `src or dst` is implied — the primitive matches if either field satisfies the condition.
 
+Qualifiers carry over to the addresses and numbers that follow; see [Logical operators](#logical-operators):
+
+```
+src host 10.0.0.1 or 10.0.0.2    # src host 10.0.0.1 or src host 10.0.0.2
+tcp dst port (80 or 443)         # tcp dst port 80 or tcp dst port 443
+```
+
 A protocol, a direction and the address or port after them form one primitive, so `not` applies to all of it: `not ip host 1.2.3.4` is `not (ip and host 1.2.3.4)`, and `not tcp dst port 80` is `not (tcp and dst port 80)`.
 
 ### Logical operators
@@ -201,6 +217,19 @@ tcp and not port 22                      # TCP but not SSH
 host 10.0.0.1 and tcp and port 443       # HTTPS to/from 10.0.0.1
 (port 80 or port 443) and host 10.0.0.1  # parentheses for grouping
 ```
+
+An address or number without a qualifier takes those of the primitive before it: protocol, direction and type. A parenthesised list after a qualifier shares it:
+
+```
+port 80 or 443                           # port 80 or port 443
+src host 10.0.0.1 and not 10.0.0.2       # src host 10.0.0.1 and not src host 10.0.0.2
+net 10.0.0.0/8 or 192.168.0.0/16         # net 10.0.0.0/8 or net 192.168.0.0/16
+host (10.0.0.1 or 10.0.0.2)              # host 10.0.0.1 or host 10.0.0.2
+```
+
+With none to take, as in `10.0.0.1`, `tcp or 80` or `(port 80) or 443`, it is a `ParseError`, as in libpcap.
+
+A filter that no packet can match, such as `src host 10.0.0.1 and 10.0.0.2` or `tcp and udp`, is a `CodegenError` with libpcap's message, "expression rejects all packets".
 
 Both word and symbol forms are accepted:
 
@@ -467,7 +496,7 @@ Produces a `bpf::Program` — the original Berkeley Packet Filter format. This i
 
 The kernel accepts at most 4096 instructions (`BPF_MAXINSNS`, also exported as `pktbaffle::bpf::BPF_MAXINSNS`) and rejects a longer program at `SO_ATTACH_FILTER` with `EINVAL`. `compile` returns a `CodegenError` instead of a classic program over that length.
 
-Linux also limits a filter by its size once expanded: about 1-2 instructions for most, but 9-19 for each load from the packet. Over `net.core.optmem_max`, `SO_ATTACH_FILTER` fails with `ENOMEM`, which `compile` cannot foresee. With the 20 KB default of Linux 6.6 the limit is about 2500 expanded instructions. A list of one kind of term (`port`, `tcp dst port`, `portrange`, `host` or `net`), or of its negations, loads each field once however long it is. These lists still load fields for each term, because a term can only rely on a load that every packet has gone through by then: `src and dst` terms, which read the destination only if the source matches; IPv6 addresses, for the same reason; and lists that mix hosts with ports, or `tcp port` with `udp port`, which check the protocol again for each term.
+Linux also limits a filter by its size once expanded: about 1-2 instructions for most, but 9-19 for each load from the packet. Over `net.core.optmem_max`, `SO_ATTACH_FILTER` fails with `ENOMEM`, which `compile` cannot foresee. With the 20 KB default of Linux 6.6 the limit is about 2500 expanded instructions. A list of one kind of term (`port`, `tcp dst port`, `portrange`, `host` or `net`), or of its negations, loads each field once however long it is. These lists still load fields for each term, because a term can only rely on a load that every packet has gone through by then: `src and dst` terms, which read the destination only if the source matches; IPv6 addresses, for the same reason; and lists that mix hosts with ports, or `tcp port` with `udp port`, which check the protocol again for each term. Where ARP does not matter, write `ip host` or `ip net`: it halves a list, and 250 terms take about 1100 expanded instructions instead of 2100.
 
 ```rust
 use pktbaffle::{compile, LinkType, Target};

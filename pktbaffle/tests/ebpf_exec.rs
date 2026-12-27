@@ -1027,23 +1027,15 @@ mod explicit {
         ("ip6 and tcp port 80", &["ip6tcp"], &["tcp80", "udp53"]),
     ];
 
-    /// Contradictory filters have one possible verdict, but still drop packets
-    /// too short to test. Verdicts from libpcap semantics.
+    /// A filter with one possible verdict still drops packets too short to
+    /// test. (`ip and not ip`, which is never true, is an error since #137.)
     #[test]
     fn filters_with_one_verdict_drop_truncated_packets() {
         let pkt = named("tcp80");
         for host in [Little, Big] {
-            for (filter, want) in [
-                ("ip and not ip", Verdict::NoMatch),
-                ("not (ip and not ip)", Verdict::Match),
-            ] {
-                assert_eq!(verdict(filter, &pkt, host), Ok(want), "{filter}");
-                assert_eq!(
-                    verdict(filter, &pkt[..13], host),
-                    Ok(Verdict::NoMatch),
-                    "{filter}"
-                );
-            }
+            let filter = "not (ip and not ip)";
+            assert_eq!(verdict(filter, &pkt, host), Ok(Verdict::Match));
+            assert_eq!(verdict(filter, &pkt[..13], host), Ok(Verdict::NoMatch));
         }
     }
 
@@ -1267,7 +1259,7 @@ mod long_programs {
         use Verdict::{Match, NoMatch};
         check(
             "(hosts) and port 80",
-            9000,
+            17_000, // only the IPv4 half: `port` rules out ARP
             |n| format!("({}) and port 80", host_list(n)),
             |n| {
                 vec![

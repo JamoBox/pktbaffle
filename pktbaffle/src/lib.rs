@@ -37,12 +37,13 @@
 //!
 //! | Expression | Matches |
 //! |---|---|
-//! | `host 192.168.1.1` | IPv4 src or dst |
-//! | `src host 10.0.0.1` | IPv4 source only |
+//! | `host 192.168.1.1` | IPv4 src or dst, or ARP / RARP sender or target |
+//! | `src host 10.0.0.1` | Source (ARP: sender) only |
+//! | `ip host 10.0.0.1` | IPv4 only, not ARP |
 //! | `net 10.0.0.0/8` | Any address in 10.0.0.0/8 |
 //! | `tcp port 443` | TCP to/from port 443 |
 //! | `udp portrange 1024-65535` | UDP ephemeral ports |
-//! | `port 80 or port 443` | HTTP or HTTPS |
+//! | `port 80 or 443` | HTTP or HTTPS: `port 80 or port 443` |
 //! | `tcp and not port 22` | TCP excluding SSH |
 //! | `ether host aa:bb:cc:dd:ee:ff` | Ethernet MAC address |
 //! | `vlan 100` | VLAN-tagged, ID 100 |
@@ -222,9 +223,10 @@ impl Program {
 /// [`Error::ParseError`] for grammatically invalid expressions (including
 /// malformed numbers such as `08` or `10.0.0.256`), and
 /// [`Error::CodegenError`] for constructs that cannot be represented in
-/// the chosen target for the chosen link type, and for a [`Target::Classic`]
-/// program longer than [`bpf::BPF_MAXINSNS`] (4096) instructions, which the
-/// kernel would reject at `SO_ATTACH_FILTER`. A program under that length can
+/// the chosen target for the chosen link type, for filters that no packet can
+/// match (`tcp and udp`), and for a [`Target::Classic`] program longer than
+/// [`bpf::BPF_MAXINSNS`] (4096) instructions, which the kernel would reject at
+/// `SO_ATTACH_FILTER`. A program under that length can
 /// still be refused there with `ENOMEM`; see [`bpf::BPF_MAXINSNS`].
 pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> {
     let tokens = lexer::lex(filter)?;
