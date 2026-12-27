@@ -183,6 +183,7 @@ src net 10.0.0.0/8        # source network
 dst net 172.16.0.0/12     # destination network
 src and dst host 1.2.3.4  # both src AND dst match (same host)
 src or dst port 80        # either src OR dst port (same as just "port 80")
+dst or src port 80        # the order of src and dst does not matter
 ```
 
 When no direction qualifier is given, `src or dst` is implied — the primitive matches if either field satisfies the condition.
