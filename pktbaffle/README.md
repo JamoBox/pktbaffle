@@ -314,13 +314,22 @@ greater 1400              # synonym for len >= 1400
 
 Access arbitrary bytes within the packet with the `proto[offset:size]` syntax.
 
-**Syntax:** `layer[offset:size] [& mask] op value`
+**Syntax:** `proto[offset:size] [arithmetic] op value`
 
-- `layer` selects where to start counting: empty or `ip` for the network header, `tcp`/`udp`/`icmp` for the transport header.
-- `offset` is the byte offset (integer) from the start of that layer.
-- `size` is `1` (byte), `2` (16-bit halfword), or `4` (32-bit word).
-- `& mask` is an optional bitwise AND applied before the comparison.
-- `op` is one of `==`, `!=`, `<`, `<=`, `>`, `>=`, `&` (`& value != 0`).
+- `proto` selects where to start counting:
+
+  | `proto` | Offset 0 | Matches only |
+  |---------|----------|--------------|
+  | `ether` | start of the frame | any packet |
+  | `ip`, `ip6`, `arp`, `rarp` | the network header | packets of that protocol |
+  | `tcp`, `udp`, `icmp`, `igmp`, `igrp`, `pim`, `sctp`, `vrrp` | the transport header | IPv4 packets of that protocol that are not later fragments |
+  | `icmp6` | right after the IPv6 header | IPv6 packets with ICMPv6 directly after that header |
+
+- `offset` is the byte offset from there, a constant expression such as `13` or `2 * 4`.
+- `size` is `1` (byte, the default), `2` (16-bit halfword), or `4` (32-bit word).
+- `arithmetic` applies constants to the loaded value, as in `& 0xf0` or `- 4`.
+- `op` is one of `==` (or `=`), `!=`, `<`, `<=`, `>`, `>=`.
+- `value` is a constant expression or another `proto[offset:size]`.
 
 ```
 ip[9] == 6                # IP protocol field == TCP (equivalent to "ip proto 6")
@@ -331,9 +340,12 @@ tcp[13] & 0x12 != 0       # TCP SYN or ACK flag set
 tcp[0:2] == 80            # TCP source port == 80 (16-bit halfword)
 udp[4:2] > 20             # UDP payload length > 20 bytes
 icmp[0] == 8              # ICMP type == Echo Request (ping)
+icmp6[0] == 135           # ICMPv6 type == Neighbor Solicitation
+arp[6:2] == 2             # ARP reply
+(tcp[12] & 0xf0) >> 2 > 20  # TCP header longer than 20 bytes (has options)
 ```
 
-As in libpcap, the header has to be there: `ip[...]` matches only IPv4 packets and `ip6[...]` only IPv6; `tcp[...]`, `udp[...]` and `icmp[...]` match only IPv4 packets of that protocol that are not later fragments.
+Arithmetic is unsigned and 32-bit, with libpcap's operators and precedence, from the tightest: unary `-`, then `*` `/`, `+` `-`, `<<` `>>`, `&`, `|`. So `ip[0] & 0xf << 2` is `ip[0] & (0xf << 2)`; use parentheses to group. `^` and `%` have no precedence in libpcap: everything after them is their right operand, so `1 ^ 2 | 4` is `1 ^ (2 | 4)`. Dividing by zero and shifting a field by more than 31 bits are errors. As in libpcap, so is a divisor written starting with `0` or a shift count starting with a number over 31, whatever it adds up to: `ip[0] >> (32 - 4)`.
 
 Use named constants for clarity (see [Named constants](#named-constants)):
 
@@ -684,10 +696,11 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
+- **Byte-access arithmetic** — constants can be applied to one packet field, on the left of the comparison. Unlike libpcap, arithmetic between two fields (`ip[0] + ip[1] == 3`), on a field on the right, on a constant that comes first (`1 == ip[0]`), and an offset read from the packet (`ip[ip[0]]`) are a `ParseError`; `%` on a field is a `CodegenError`.
 - **`inbound` / `outbound`** — these direction primitives cannot be expressed in BPF and produce a `CodegenError`.
 - **`ether multicast`** — parsed but generates a stub that always accepts; use `ip multicast` or `ip6 multicast` instead.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
-- **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Inside a byte-access offset (`ip[...]`) the limit is 31 nested parentheses or 127 chained unary `-`, where libpcap accepts thousands. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
+- **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 
 ---
 

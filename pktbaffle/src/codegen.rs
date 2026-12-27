@@ -1442,7 +1442,7 @@ impl Codegen {
             AccessSize::Half => BPF_H,
             AccessSize::Word => BPF_W,
         };
-        self.push(Insn::stmt(BPF_LD | size | mode, base + offset));
+        self.push(Insn::stmt(BPF_LD | size | mode, base.wrapping_add(offset)));
     }
 
     /// Test `A op k`, or `A op X` if `src` is `BPF_X`.

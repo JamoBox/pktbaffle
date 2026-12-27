@@ -34,6 +34,8 @@
 //! |---------|-----------|-------|
 //! | `gateway host` | `Err(CodegenError)` | Requires ARP/routing table at compile time |
 //! | `inbound` / `outbound` | `Err(CodegenError)` | Requires kernel/interface context |
+//! | `ip[0] = ip[1] + 1`, `ip[0] + ip[1] = 3`, `1 = ip[0]`, `ip[ip[0]] = 0` | `Err(ParseError)` | Arithmetic is limited to constants applied to one field on the left (#169, #152) |
+//! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
@@ -658,14 +660,64 @@ fn byte_access_offset_arithmetic_accepted() {
 
 #[test]
 fn byte_access_offset_nested_parens_and_unary_minus_accepted() {
-    // libpcap 1.10.3 compiles `ip[` + 3000 x "(" + "1" + 3000 x ")" + `] = 0`.
-    // pktbaffle bounds offset nesting well below that (#135, see
-    // `OFFSET_PAREN_COST` in the parser) and returns Err past the limit rather
-    // than overflowing the stack; moderate nesting is accepted.
+    // libpcap 1.10.3 compiles all of these.
     eth("ip[((1))] = 0");
-    eth(&format!("ip[{}1{}] = 0", "(".repeat(20), ")".repeat(20)));
-    eth(&format!("ip[{}1] = 0", "-".repeat(20)));
-    eth(&format!("ip[{}1{}] = 0", "-(".repeat(20), ")".repeat(20)));
+    eth(&format!(
+        "ip[{}1{}] = 0",
+        "(".repeat(3000),
+        ")".repeat(3000)
+    ));
+    eth(&format!("ip[{}1] = 0", "-".repeat(3000)));
+    eth(&format!(
+        "ip[{}1{}] = 0",
+        "-(".repeat(3000),
+        ")".repeat(3000)
+    ));
+}
+
+/// The accessors of #145 and #146 compile to what `tcpdump -d` of libpcap
+/// 1.10.3 prints, other than the snapshot length in the last `ret #k`.
+#[test]
+fn protocol_accessors_compile_to_the_libpcap_program() {
+    use pktbaffle::bpf::{Insn, BPF_ACCEPT};
+
+    let ends = [Insn::ret_k(BPF_ACCEPT), Insn::ret_k(0)];
+    let arp = |ethertype| {
+        vec![
+            Insn::ldh_abs(12),
+            Insn::jeq_k(ethertype, 0, 3),
+            Insn::ldb_abs(21),
+            Insn::jeq_k(2, 0, 1),
+        ]
+    };
+    let icmp6 = |n| {
+        vec![
+            Insn::ldh_abs(12),
+            Insn::jeq_k(0x86dd, 0, 5),
+            Insn::ldb_abs(20),
+            Insn::jeq_k(0x3a, 0, 3),
+            Insn::ldb_abs(54),
+            Insn::jeq_k(n, 0, 1),
+        ]
+    };
+    for (filter, mut want) in [
+        ("arp[7] = 2", arp(0x806)),
+        ("rarp[7] = 2", arp(0x8035)),
+        ("icmp6[0] = 128", icmp6(128)),
+        ("icmp6[icmp6type] = 135", icmp6(135)),
+    ] {
+        want.extend(ends);
+        assert_eq!(eth(filter).instructions(), want, "{filter}");
+    }
+}
+
+#[test]
+fn unsupported_index_operations_rejected() {
+    // libpcap 1.10.3: "unsupported index operation", and "syntax error" for a
+    // `[` with no protocol (#145).
+    for filter in ["ah[0] = 0", "esp[0] = 0", "[0] = 1", "tcp and [0] = 1"] {
+        assert!(try_eth(filter).is_err(), "{filter:?} must be rejected");
+    }
 }
 
 #[test]
