@@ -1124,13 +1124,7 @@ impl Parser<'_> {
             match self.cur_tok() {
                 Some(Token::Shl) => {
                     self.advance();
-                    let rhs = self.parse_offset_add()?;
-                    if rhs > 31 {
-                        return Err(self.err("shift by more than 31 bits"));
-                    }
-                    if rhs < 0 {
-                        return Err(self.err("shift amount out of range in offset expression"));
-                    }
+                    let rhs = self.parse_offset_shift_count()?;
                     // Reject shifts that lose bits or reach the sign bit.
                     let shifted = lhs << rhs;
                     if shifted >> rhs != lhs {
@@ -1140,19 +1134,22 @@ impl Parser<'_> {
                 }
                 Some(Token::Shr) => {
                     self.advance();
-                    let rhs = self.parse_offset_add()?;
-                    if rhs > 31 {
-                        return Err(self.err("shift by more than 31 bits"));
-                    }
-                    if rhs < 0 {
-                        return Err(self.err("shift amount out of range in offset expression"));
-                    }
-                    lhs >>= rhs;
+                    lhs >>= self.parse_offset_shift_count()?;
                 }
                 _ => break,
             }
         }
         Ok(lhs)
+    }
+
+    /// Stricter than libpcap 1.10.3, which only checks a count that is a plain
+    /// literal: `ip[1>>(16+16)]` compiles there.
+    fn parse_offset_shift_count(&mut self) -> Result<i64> {
+        let n = self.parse_offset_add()?;
+        if !(0..32).contains(&n) {
+            return Err(self.err("shift by more than 31 bits"));
+        }
+        Ok(n)
     }
 
     fn parse_offset_add(&mut self) -> Result<i64> {

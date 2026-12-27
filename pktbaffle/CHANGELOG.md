@@ -14,15 +14,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Standalone `Insn` Display still prints the raw offset.
 - **Reversed `portrange` bounds are swapped like libpcap** (#153).
   `portrange 100-50` was stored as written and compiled to a never-matching
-  program; libpcap treats it as `portrange 50-100`. Bounds are now
-  swapped for every `portrange` spelling and for a hand-built `PortRange`.
+  program; libpcap treats it as `portrange 50-100`. Bounds are now swapped
+  for every `portrange` spelling and for a hand-built `PortRange`.
 - **Form feed (0x0C) is no longer treated as whitespace** (#209). The lexer
   used `u8::is_ascii_whitespace()`, which includes form feed while libpcap's
   scanner skips only space, tab, CR and LF. Filters containing 0x0C now return
   `Err(LexError)` instead of compiling.
-- Reject constant left/right shifts above 31 bits in byte-access operations and
-  folded offsets, matching libpcap and avoiding programs BPF verifiers reject (#205).
-
+- **Constant shifts above 31 bits are rejected** (#205), in byte-access
+  operations (`ip[0] << 32`) and offsets (`ip[1 << 32]`), with libpcap's
+  `shift by more than 31 bits`. BPF verifiers reject such programs.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a

@@ -1153,6 +1153,10 @@ const OFFSET_OVERFLOW_FILTERS: &[&str] = &[
     "ip[1<<62<<1] = 0",
     // RHS byte-load goes through the same folder.
     "ip[0] = ip[(1<<63)/-1]",
+    // The same with shifts of at most 31, which reach the folder (#205).
+    "ip[1<<31<<31<<1] = 0",
+    "ip[(-(1<<31<<31)*2)/-1] = 0",
+    "ip[0-(1<<20<<20)] = 0",
     // Out of i32 range and negative: `v as i32` used to truncate this to 0.
     "ip[0-(1<<40)] = 0",
     "ip[-(1<<40)] = 0",
@@ -1189,7 +1193,7 @@ fn offset_expr_valid_forms_unchanged_by_overflow_checks() {
         ("ip[8/2] = 0", "ip[4] = 0"),
         ("ip[-4/-2+2] = 0", "ip[4] = 0"),
         ("ip[(1<<30)/(1<<29)] = 0", "ip[2] = 0"),
-        // libpcap 1.10.3 rejects shifts above 31, even when folded (#205).
+        // Unsigned in libpcap 1.10.3, which reads `ip[0]` (#186).
         ("ip[-(1<<30)/-(1<<29)] = 0", "ip[2] = 0"),
     ] {
         assert_eq!(
@@ -2603,5 +2607,23 @@ fn reversed_portrange_bounds_are_swapped() {
             extended_sorted.as_extended().unwrap().instructions(),
             "{reversed:?} vs {sorted:?} on Extended"
         );
+    }
+}
+
+#[test]
+fn oversized_shift_in_an_edited_ast_is_a_codegen_error() {
+    use pktbaffle::{ast, codegen, Error};
+
+    for op in ["<<", ">>"] {
+        let mut expr = pktbaffle::parse(&format!("ether[0] {op} 31 = 0")).unwrap();
+        assert!(codegen::compile(&expr, LinkType::Ethernet).is_ok());
+        let ast::Expr::Primitive(ast::Primitive::ByteAccess(access)) = &mut expr else {
+            panic!("not a byte access: {expr:?}");
+        };
+        access.alu_ops[0].1 = 32;
+        assert!(matches!(
+            codegen::compile(&expr, LinkType::Ethernet),
+            Err(Error::CodegenError { .. })
+        ));
     }
 }

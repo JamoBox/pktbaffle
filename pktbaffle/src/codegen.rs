@@ -1207,6 +1207,10 @@ impl Codegen {
                 ArithOp::Mod => {
                     return unsupported("modulo (%) is not supported in byte-access expressions")
                 }
+                // The parser rejects these too, but `alu_ops` is public.
+                ArithOp::Shl | ArithOp::Shr if operand > 31 => {
+                    return unsupported("shift by more than 31 bits")
+                }
                 ArithOp::Shl => BPF_LSH,
                 ArithOp::Shr => BPF_RSH,
             };
