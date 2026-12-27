@@ -224,6 +224,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Programs whose jumps all fit (including 16K-32K instruction ones, which
   used to carry relays) have none, and a single primitive of over 32767
   instructions now compiles instead of returning `CodegenError`.
+- **`tcp`, `udp`, `sctp`, `esp`, `ah`, `pim` and `proto N` match IPv6 as well
+  as IPv4** (#130). This is a **behaviour change**: in classic BPF they matched
+  IPv4 only and `ip6 and tcp` matched nothing; in eBPF that was so for `esp`,
+  `ah`, `pim` and `proto N`. Write `ip and tcp` / `ip proto N` for IPv4 only;
+  `icmp`, `igmp`, `vrrp`, `igrp` and `ip proto N` are unchanged. As in libpcap,
+  one IPv6 fragment header is looked through, now also by `icmp6` and
+  `ip6 proto N` (#164). On `LinkType::RawIp` the IP version nibble is checked,
+  in both backends: `ip` no longer matches IPv6, IPv4 filters such as
+  `src host 1.2.3.4` no longer read IPv6 headers, `ip6` filters compile, and
+  `port N` matches IPv6. The parser returns the new `Primitive::AnyIpProto` for
+  `proto N`, `esp`, `ah` and `pim`; `Proto::Num` keeps its IPv4-only meaning.
 - **Long classic BPF filters no longer fail with "too complex"** (#151). A
   conditional jump in classic BPF reaches 255 instructions, and any jump past
   that, measured before optimisation, was an error: 52 OR-ed hosts, 8 IPv6

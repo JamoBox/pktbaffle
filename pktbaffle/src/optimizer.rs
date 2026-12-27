@@ -77,7 +77,7 @@ fn is_ld_abs(insn: Insn) -> bool {
 }
 
 /// True if executing `insn` writes the accumulator.
-fn writes_a(insn: Insn) -> bool {
+pub(crate) fn writes_a(insn: Insn) -> bool {
     let class = insn.code & 0x07;
     class == BPF_LD
         || class == crate::bpf::BPF_ALU

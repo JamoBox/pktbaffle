@@ -2307,3 +2307,25 @@ fn net_string_prefix_above_32_is_still_a_parse_error() {
     // `net 10.0.0.0/0` has host bits set and is rejected since #208.
     assert!(parse("net 0.0.0.0/0").is_ok());
 }
+
+// ── IPv4-only vs dual-stack protocol numbers (#130) ───────────────────────────
+
+/// Bare `proto N`, `esp`, `ah` and `pim` match IPv4 and IPv6 in libpcap
+/// 1.10.3; `ip proto N`, `vrrp` and `igrp` stay IPv4-only.
+#[test]
+fn bare_proto_is_distinct_from_ip_proto() {
+    use pktbaffle::ast::{Expr, Primitive, Proto};
+
+    for (filter, want) in [
+        ("proto 6", Primitive::AnyIpProto(6)),
+        ("esp", Primitive::AnyIpProto(50)),
+        ("ah", Primitive::AnyIpProto(51)),
+        ("pim", Primitive::AnyIpProto(103)),
+        ("ip proto 6", Primitive::Proto(Proto::Num(6))),
+        ("vrrp", Primitive::Proto(Proto::Num(112))),
+        ("igrp", Primitive::Proto(Proto::Num(9))),
+        ("ip6 proto 6", Primitive::Proto(Proto::Ip6Proto(6))),
+    ] {
+        assert_eq!(pktbaffle::parse(filter).unwrap(), Expr::Primitive(want));
+    }
+}
