@@ -1291,3 +1291,29 @@ fn constant_shifts_at_31_bits_remain_supported() {
         }
     }
 }
+
+// ── `==` (#150) ──────────────────────────────────────────────────────────────
+// libpcap 1.10.3 scans `==` as `=`; anything longer or split is a syntax error.
+
+#[test]
+fn double_equals_is_the_same_as_equals() {
+    for target in [Target::Classic, Target::Extended] {
+        let bytes = |f| {
+            let p = compile(f, LinkType::Ethernet, target).unwrap();
+            p.to_le_bytes()
+        };
+        assert_eq!(bytes("len == 60"), bytes("len = 60"));
+        assert_eq!(bytes("len==60"), bytes("len = 60"));
+        for bad in [
+            "len = = 60",
+            "len === 60",
+            "len !== 60",
+            "len <== 60",
+            "len >== 60",
+            "len =!= 60",
+            "len == == 60",
+        ] {
+            assert!(compile(bad, LinkType::Ethernet, target).is_err(), "{bad:?}");
+        }
+    }
+}
