@@ -674,33 +674,52 @@ fn linuxsll_tcp_port() {
     last_two_are_ret(&p);
 }
 
-// ── Negative byte-access offsets must return an error, not panic (issue #26) ──
+// ── Byte-access offsets are unsigned 32-bit, as in libpcap (#186) ─────────────
 
 #[test]
-fn negative_tcp_offset_returns_error() {
-    let result = compile("tcp[-1] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_err(),
-        "tcp[-1] = 0 must return an error, not succeed or panic"
-    );
-}
+fn offsets_fold_modulo_2_32() {
+    use pktbaffle::bpf::{Insn, BPF_ABS, BPF_IND};
 
-#[test]
-fn negative_ip_offset_with_size_returns_error() {
-    let result = compile("ip[-4:2] != 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_err(),
-        "ip[-4:2] != 0 must return an error, not succeed or panic"
-    );
-}
-
-#[test]
-fn negative_ether_offset_returns_error() {
-    let result = compile("ether[-2:1] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_err(),
-        "ether[-2:1] = 0 must return an error, not succeed or panic"
-    );
+    // The packet loads libpcap 1.10.3 ends each filter with (`tcpdump -d`).
+    // 0 and 44 are what an i64 folder or C precedence for `^` got wrong.
+    for (filter, mode, k) in [
+        ("tcp[-1] = 0", BPF_IND, 13),
+        ("tcp[1 - 4] = 0", BPF_IND, 11),
+        ("ip[-4:2] != 0", BPF_ABS, 10),
+        ("ether[-2:1] = 0", BPF_ABS, 0xffff_fffe),
+        ("ip[0 - 1] = 0", BPF_ABS, 13),
+        ("ip[---1] = 0", BPF_ABS, 13),
+        ("ip[4294967295] = 0", BPF_ABS, 13),
+        ("ip[0xffffffff + 10] = 0", BPF_ABS, 23),
+        ("ip[0 - 4294967287] = 0", BPF_ABS, 23),
+        ("ip[16 + ((0 - 1) >> 28)] = 0x99", BPF_ABS, 45),
+        ("ip[(0 - 4) / 2 + 12] = 0", BPF_ABS, 0x8000_0018),
+        ("ip[-4/-2+2] = 0", BPF_ABS, 16),
+        ("ip[-(1<<30)/-(1<<29)] = 0", BPF_ABS, 14),
+        ("ip[1<<31<<31<<1] = 0", BPF_ABS, 14),
+        ("ip[1 << (16 + 16)] = 0", BPF_ABS, 14),
+        ("ip[1 + 1 ^ 1] = 0", BPF_ABS, 15),
+        ("ip[2 * 3 ^ 1] = 0", BPF_ABS, 18),
+        ("ip[1 ^ 1 | 1] = 0", BPF_ABS, 14),
+        ("ip[1 << 2 ^ 1] = 0", BPF_ABS, 22),
+        ("ip[1 + 2 ^ 3] = 0", BPF_ABS, 16),
+        ("ip[6 & 3 ^ 1] = 0", BPF_ABS, 16),
+        ("ip[1 ^ 2 ^ 4] = 0", BPF_ABS, 21),
+        ("ip[7 % 4 + 1] = 0", BPF_ABS, 16),
+    ] {
+        let prog = eth_prog(filter);
+        let last_load = |i: &&Insn| i.code & 0x07 == 0;
+        let load = prog.instructions().iter().rfind(last_load).unwrap();
+        assert_eq!((load.code & 0xe0, load.k), (mode, k), "{filter}");
+    }
+    // eBPF cannot address the ones that wrapped to a huge offset.
+    for filter in ["ip[(0 - 4) / 2 + 12] = 0", "ether[-2:1] = 0"] {
+        let result = compile(filter, LinkType::Ethernet, Target::Extended);
+        assert!(
+            matches!(result, Err(pktbaffle::Error::CodegenError { .. })),
+            "{filter}: {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -864,16 +883,6 @@ fn offset_expr_division_by_zero_is_error() {
     // Division by zero in the offset expression must be an error.
     let result = compile("tcp[4/0] = 0", LinkType::Ethernet, Target::Classic);
     assert!(result.is_err(), "tcp[4/0] = 0 must fail with a parse error");
-}
-
-#[test]
-fn offset_expr_negative_result_is_error() {
-    // Expressions that evaluate to a negative offset must be rejected.
-    let result = compile("tcp[1-4] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_err(),
-        "tcp[1-4] = 0 (offset -3) must fail with a parse error"
-    );
 }
 
 #[test]
@@ -1153,11 +1162,7 @@ const OFFSET_OVERFLOW_FILTERS: &[&str] = &[
     "ip[1<<62<<1] = 0",
     // RHS byte-load goes through the same folder.
     "ip[0] = ip[(1<<63)/-1]",
-    // The same with shifts of at most 31, which reach the folder (#205).
-    "ip[1<<31<<31<<1] = 0",
-    "ip[(-(1<<31<<31)*2)/-1] = 0",
-    "ip[0-(1<<20<<20)] = 0",
-    // Out of i32 range and negative: `v as i32` used to truncate this to 0.
+    // `v as i32` used to truncate these to 0.
     "ip[0-(1<<40)] = 0",
     "ip[-(1<<40)] = 0",
 ];
@@ -1191,10 +1196,7 @@ fn offset_expr_valid_forms_unchanged_by_overflow_checks() {
     for (expr, plain) in [
         ("ip[1<<3] = 0", "ip[8] = 0"),
         ("ip[8/2] = 0", "ip[4] = 0"),
-        ("ip[-4/-2+2] = 0", "ip[4] = 0"),
         ("ip[(1<<30)/(1<<29)] = 0", "ip[2] = 0"),
-        // Unsigned in libpcap 1.10.3, which reads `ip[0]` (#186).
-        ("ip[-(1<<30)/-(1<<29)] = 0", "ip[2] = 0"),
     ] {
         assert_eq!(
             eth_prog(expr).instructions(),
@@ -1204,9 +1206,101 @@ fn offset_expr_valid_forms_unchanged_by_overflow_checks() {
     }
 }
 
+// ── Arithmetic precedence, parentheses and accessors (#141, #145) ─────────────
+
+#[test]
+fn byte_access_arithmetic_folds_like_libpcap() {
+    // Each pair is one program in libpcap 1.10.3 too. `^` and `%` have no
+    // precedence there and take everything to their right.
+    for (filter, plain) in [
+        ("ip[0] + 1 * 2 = 0x47", "ip[0] + 2 = 0x47"),
+        ("ip[0] & 0xf << 2 = 4", "ip[0] & 0x3c = 4"),
+        ("tcp[12] & 0xf0 >> 2 = 0x10", "tcp[12] & 0x3c = 0x10"),
+        ("ip[0] | 1 & 2 = 0x45", "ip[0] | 0 = 0x45"),
+        ("ip[8] * 2 ^ 1 + 1 = 0", "ip[8] * (2 ^ 2) = 0"),
+        ("ip[8] - 4 - 4 = 56", "((ip[8] - 4) - 4) = 56"),
+        ("ip[8] + 3 % 2 + 1 = 0", "ip[8] + 0 = 0"),
+        (
+            "(tcp[12] & 0xf0) >> 2 = 20",
+            "(((tcp[12] & 0xf0)) >> 2) = (20)",
+        ),
+        ("not (ip[0]) - 1 = 4", "not (ip[0] - 1 = 4)"),
+        ("tcp or (ip[0]) - 1 = 4", "tcp or (ip[0] - 1 = 4)"),
+        ("tcp[13] & (2|16) = (2|16)", "tcp[13] & 18 = 18"),
+        ("ip[8] = 1 - 2", "ip[8] = 0xffffffff"),
+        ("tcp[13] & -2 != 0", "tcp[13] & 0xfffffffe != 0"),
+        ("arp [7] = 2", "arp[7] = 2"),
+    ] {
+        assert_eq!(
+            pktbaffle::parse(filter).unwrap(),
+            pktbaffle::parse(plain).unwrap(),
+            "{filter} vs {plain}"
+        );
+    }
+}
+
+#[test]
+fn malformed_relations_are_parse_errors() {
+    for filter in [
+        // libpcap 1.10.3 rejects these: "unsupported index operation" ...
+        "ah[0] = 0",
+        "esp[0] = 0",
+        // ... "syntax error" ...
+        "[0] = 1",
+        "tcp and [0] = 1",
+        "tcp [0]",
+        "(not ip[0]) = 5",
+        "(tcp and ip[0]) = 5",
+        "(ip[0] = 5) = 5",
+        "(ip[0]) and tcp",
+        "(ip[0] & 1 = 1",
+        "ip[0] & (1 = 1",
+        "ip[0] = 1)",
+        "ip[0] + = 1",
+        "ip[(1] = 1",
+        "ip[] = 1",
+        // ... and a divisor or shift count, going by its first literal alone.
+        "ip[0] / (1 - 1) = 1",
+        "ip[0] / (0 + 2) = 1",
+        "ip[0] >> (16 + 16) = 0",
+        "ip[0] >> (32 - 4) = 0",
+        // It accepts these, which need the full grammar (#169, #152).
+        "ip[0] = ip[1] + 1",
+        "ip[0] + ip[1] = 3",
+        "1 + ip[0] = 3",
+        "ip[0] = -ip[1]",
+        "ip[ip[0]] = 0",
+    ] {
+        let result = pktbaffle::parse(filter);
+        assert!(
+            matches!(result, Err(pktbaffle::Error::ParseError { .. })),
+            "{filter}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn deep_or_long_arithmetic_does_not_overflow_the_stack() {
+    on_small_stack(256, || {
+        for n in [9_990, 100_000] {
+            let (open, close) = ("(".repeat(n), ")".repeat(n));
+            for filter in [
+                format!("{open}ip[0]{close} = 0x45"),
+                format!("ip[0] & {open}1{close} = 1"),
+                format!("ip[0] = {}0x45", "- ".repeat(n)),
+            ] {
+                let result = compile(&filter, LinkType::Ethernet, Target::Classic);
+                assert_eq!(result.is_ok(), n < 9_996, "{} levels", n);
+            }
+            for op in ["^", "+", "-", "*"] {
+                pktbaffle::parse(&format!("ip[0] = 1{}", format!(" {op} 1").repeat(n))).unwrap();
+            }
+        }
+    });
+}
+
 // ── Regression: nested offset expressions must not stack-overflow (#135) ──────
-// `parse_offset_atom` recursed once per `(` and once per unary `-` with no depth
-// limit, so a few KB of `ip[(((...1...)))]` aborted the process (an uncatchable
+// The parser recursed once per `(` and once per unary `-` with no depth limit, so a few KB of `ip[(((...1...)))]` aborted the process (an uncatchable
 // stack overflow).  libpcap 1.10.3 compiles moderate nesting and fails cleanly
 // ("memory exhausted") on extreme nesting; pktbaffle must return
 // `Err(ParseError)` and never abort.
@@ -1258,7 +1352,7 @@ fn deeply_nested_offset_expr_returns_error_not_stack_overflow() {
 
 #[test]
 fn moderately_nested_offset_expr_still_compiles() {
-    // N = 20 is far below the depth limit and evaluates to offset 1.
+    // Far below the depth limit; each evaluates to offset 1.
     let plain = eth_prog("ip[1] = 0");
     for body in nested_offset_bodies(20) {
         let f = format!("ip[{body}] = 0");
@@ -1271,12 +1365,12 @@ fn moderately_nested_offset_expr_still_compiles() {
         assert!(compile(&f, LinkType::Ethernet, Target::Extended).is_ok());
     }
 
-    // Sibling groups must give their depth back: 200 of them in a row is far
+    // Sibling groups must give their depth back: 10000 of them in a row is
     // more levels than the limit allows if they leaked.
-    let siblings = format!("ip[{}] = 0", vec!["(1)"; 200].join("+"));
+    let siblings = format!("ip[{}] = 0", vec!["(1)"; 10_000].join("+"));
     assert_eq!(
         eth_prog(&siblings).instructions(),
-        eth_prog("ip[200] = 0").instructions()
+        eth_prog("ip[10000] = 0").instructions()
     );
 }
 
