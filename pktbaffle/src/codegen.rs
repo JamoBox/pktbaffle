@@ -40,12 +40,10 @@
 //!   accumulator, the "A holds the L4 protocol number" fact.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
 use crate::ast::*;
-use crate::bpf::{
-    Insn, Program, BPF_ACCEPT, BPF_DROP, BPF_LD, BPF_LDX, BPF_LEN, BPF_MAXINSNS, BPF_MISC, BPF_TAX,
-};
+use crate::bpf::*;
 use crate::error::{Error, Result};
 use crate::optimizer::{optimize_wide, targets, writes_a};
 
@@ -102,6 +100,22 @@ struct Patches {
     success: Vec<Patch>,
     /// When resolved, these slots will jump to the DROP instruction.
     failure: Vec<Patch>,
+}
+
+impl From<Patch> for Patches {
+    /// Falls through on success; `patch` is the only way to fail.
+    fn from(patch: Patch) -> Self {
+        Patches {
+            success: Vec::new(),
+            failure: vec![patch],
+        }
+    }
+}
+
+fn unsupported<T>(message: impl Into<String>) -> Result<T> {
+    Err(Error::CodegenError {
+        message: message.into(),
+    })
 }
 
 /// `a` and `b` in one list, appending the shorter to the longer: a chain
@@ -192,9 +206,7 @@ fn l4set_for(proto: Option<Proto>) -> Result<L4Set> {
         Some(Proto::Tcp) => Ok(L4Set::One(6)),
         Some(Proto::Udp) => Ok(L4Set::One(17)),
         Some(Proto::Sctp) => Ok(L4Set::One(132)),
-        Some(pr) => Err(Error::CodegenError {
-            message: format!("port filter with proto {:?} is not supported", pr),
-        }),
+        Some(pr) => unsupported(format!("port filter with proto {pr:?} is not supported")),
     }
 }
 
@@ -222,15 +234,14 @@ struct Facts {
     ports_ready: Option<L4Set>,
 }
 
+/// The value `x` and `y` agree on.
+fn both<T: Copy + PartialEq>(x: Option<T>, y: Option<T>) -> Option<T> {
+    x.filter(|_| x == y)
+}
+
 impl Facts {
     /// Facts valid where two paths join: only what holds on both.
     fn meet(a: &Facts, b: &Facts) -> Facts {
-        fn both<T: Copy + PartialEq>(x: Option<T>, y: Option<T>) -> Option<T> {
-            match (x, y) {
-                (Some(p), Some(q)) if p == q => Some(p),
-                _ => None,
-            }
-        }
         // The proven protocol set at a join is the union of the two paths'
         // sets, when that union is representable.
         let join = |x: Option<L4Set>, y: Option<L4Set>| L4Set::join(x?, y?);
@@ -287,12 +298,6 @@ impl GuardSet {
 
     /// Guards required by a disjunction: only what both sides require.
     fn intersect(self, other: GuardSet) -> GuardSet {
-        fn both<T: Copy + PartialEq>(x: Option<T>, y: Option<T>) -> Option<T> {
-            match (x, y) {
-                (Some(p), Some(q)) if p == q => Some(p),
-                _ => None,
-            }
-        }
         GuardSet {
             ethertype: both(self.ethertype, other.ethertype),
             l4: both(self.l4, other.l4),
@@ -700,9 +705,12 @@ impl Codegen {
         match prim {
             Primitive::Proto(p) => self.emit_proto(*p),
             Primitive::AnyIpProto(n) => self.emit_l4(*n),
-            Primitive::Host { addr, dir } => self.emit_host(*addr, *dir),
-            Primitive::Net { net, dir } => self.emit_net(net, *dir),
-            Primitive::Net6 { net, dir } => self.emit_net6(net, *dir),
+            Primitive::Host { addr, dir } => match *addr {
+                IpAddr::V4(a) => self.emit_ip4(a.into(), None, *dir),
+                IpAddr::V6(a) => self.emit_ip6(a, 128, *dir),
+            },
+            Primitive::Net { net, dir } => self.emit_ip4(net.addr.into(), Some(net.mask), *dir),
+            Primitive::Net6 { net, dir } => self.emit_ip6(net.addr, net.prefix_len, *dir),
             Primitive::Port { port, dir, proto } => self.emit_port(*port, *dir, *proto),
             Primitive::PortRange { lo, hi, dir, proto } => {
                 self.emit_portrange(*lo, *hi, *dir, *proto)
@@ -710,8 +718,8 @@ impl Codegen {
             Primitive::EtherHost { addr, dir } => self.emit_ether_host(addr, *dir),
             Primitive::EtherProto(et) => self.emit_ethertype(*et as u32),
             Primitive::EtherMulticast => self.emit_ether_multicast(),
-            Primitive::IpBroadcast => self.emit_ip_broadcast(),
-            Primitive::IpMulticast => self.emit_ip_multicast(),
+            Primitive::IpBroadcast => self.emit_ip4(u32::MAX, None, Dir::Dst),
+            Primitive::IpMulticast => self.emit_ip4(0xe000_0000, Some(0xf000_0000), Dir::Dst),
             Primitive::Ip6Multicast => self.emit_ip6_multicast(),
             Primitive::Vlan { id } => self.emit_vlan(*id),
             Primitive::Mpls { label } => self.emit_mpls(*label),
@@ -720,31 +728,46 @@ impl Codegen {
             Primitive::IpProtoChain(n) => self.emit_proto(Proto::Num(*n)),
             Primitive::Ip6ProtoChain(n) => self.emit_proto(Proto::Ip6Proto(*n)),
             Primitive::Len { op, value } => self.emit_len(*op, *value),
-            Primitive::Inbound | Primitive::Outbound => Err(Error::CodegenError {
-                message: "inbound/outbound direction cannot be expressed in BPF".into(),
-            }),
+            Primitive::Inbound | Primitive::Outbound => {
+                unsupported("inbound/outbound direction cannot be expressed in BPF")
+            }
             Primitive::ByteAccess(ba) => self.emit_byte_access(ba),
         }
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
 
-    fn check_byte(&mut self, off: u32, expected: u32) -> Patches {
-        self.push(Insn::ldb_abs(off));
-        let idx = self.push(Insn::jeq_k(expected, 0, 0xff));
-        Patches {
-            success: vec![],
-            failure: vec![Patch::Jf(idx)],
-        }
+    /// Fail unless A == `k`.
+    fn eq(&mut self, k: u32) -> Patch {
+        Patch::Jf(self.push(Insn::jeq_k(k, 0, 0)))
     }
 
-    fn check_word(&mut self, off: u32, expected: u32) -> Patches {
-        self.push(Insn::ldw_abs(off));
-        let idx = self.push(Insn::jeq_k(expected, 0, 0xff));
-        Patches {
-            success: vec![],
-            failure: vec![Patch::Jf(idx)],
+    /// Emit `check` at the source and/or destination offset, as `dir` asks,
+    /// adding to `p`. `check` returns its failure patches.
+    fn check_dir(
+        &mut self,
+        mut p: Patches,
+        (src, dst): (u32, u32),
+        dir: Dir,
+        check: impl Fn(&mut Self, u32) -> Vec<Patch>,
+    ) -> Patches {
+        let (first, second) = match dir {
+            Dir::Src => (src, None),
+            Dir::Dst => (dst, None),
+            Dir::SrcAndDst | Dir::SrcOrDst => (src.min(dst), Some(src.max(dst))),
+        };
+        let failure = check(self, first);
+        if dir == Dir::SrcOrDst {
+            // A match skips the second check, a failure leads to it.
+            p.success.push(Patch::Ja(self.push(Insn::ja(0))));
+            self.resolve_all(failure, self.insns.len());
+        } else {
+            p.failure.extend(failure);
         }
+        if let Some(off) = second {
+            p.failure.extend(check(self, off));
+        }
+        p
     }
 
     /// Load what tells IPv4 from IPv6 into A, and return the value it has for
@@ -770,26 +793,18 @@ impl Codegen {
             0x0800 => v4,
             0x86dd => v6,
             _ if self.link == LinkType::RawIp => {
-                return Err(Error::CodegenError {
-                    message: format!("ethertype 0x{:04x} cannot be matched on RawIp captures", et),
-                })
+                return unsupported(format!(
+                    "ethertype 0x{et:04x} cannot be matched on RawIp captures"
+                ))
             }
             _ => et,
         };
-        let idx = self.push(Insn::jeq_k(k, 0, 0xff));
+        let fail = self.eq(k);
         // Record the fact unless the path already pins a different
         // ethertype, in which case the fall-through is unreachable at
         // runtime and the original fact stays.
         self.facts.ethertype.get_or_insert(et);
-        Ok(Patches {
-            success: vec![],
-            failure: vec![Patch::Jf(idx)],
-        })
-    }
-
-    /// Emit an IPv4 ethertype guard.
-    fn ip4_guard(&mut self) -> Result<Patches> {
-        self.emit_ethertype(0x0800)
+        Ok(fail.into())
     }
 
     // ── protocol ──────────────────────────────────────────────────────────────
@@ -813,7 +828,7 @@ impl Codegen {
             return Ok(Patches::default());
         }
         let mut failure = self.load_l4(n != 44)?;
-        failure.push(Patch::Jf(self.push(Insn::jeq_k(n as u32, 0, 0xff))));
+        failure.push(self.eq(n as u32));
         self.prove_l4(L4Set::One(n));
         Ok(Patches {
             success: vec![],
@@ -850,12 +865,12 @@ impl Codegen {
         if !known_v4 && !known_v6 {
             let (v4, v6) = self.load_ip_version();
             to_v4 = Some(Patch::Jt(self.push(Insn::jeq_k(v4, 0xff, 0))));
-            failure.push(Patch::Jf(self.push(Insn::jeq_k(v6, 0, 0xff))));
+            failure.push(self.eq(v6));
         }
         if !known_v4 {
             self.push(Insn::ldb_abs(net_off + 6));
             if follow_frag {
-                done.push(Patch::Jf(self.push(Insn::jeq_k(44, 0, 0xff))));
+                done.push(self.eq(44));
                 self.push(Insn::ldb_abs(net_off + 40));
             }
         }
@@ -871,240 +886,53 @@ impl Codegen {
         Ok(failure)
     }
 
-    // ── host ─────────────────────────────────────────────────────────────────
+    // ── host / network ────────────────────────────────────────────────────────
 
-    fn emit_host(&mut self, addr: IpAddr, dir: Dir) -> Result<Patches> {
-        match addr {
-            IpAddr::V4(a) => self.emit_host4(a, dir),
-            IpAddr::V6(a) => self.emit_host6(a, dir),
-        }
-    }
-
-    fn emit_host4(&mut self, addr: Ipv4Addr, dir: Dir) -> Result<Patches> {
-        let mut p = self.ip4_guard()?;
-        let base = self.net_offset();
-        let src_off = base + 12; // IPv4 source address
-        let dst_off = base + 16; // IPv4 destination address
-        let k = u32::from(addr);
-        let q = self.check_addr4(k, src_off, dst_off, dir);
-        p.failure.extend(q.failure);
-        p.success.extend(q.success);
-        Ok(p)
-    }
-
-    /// Emit a single-address 4-byte check with direction.
-    fn check_addr4(&mut self, k: u32, src_off: u32, dst_off: u32, dir: Dir) -> Patches {
-        match dir {
-            Dir::Src => {
-                self.push(Insn::ldw_abs(src_off));
-                let i = self.push(Insn::jeq_k(k, 0, 0xff));
-                Patches {
-                    success: vec![],
-                    failure: vec![Patch::Jf(i)],
-                }
-            }
-            Dir::Dst => {
-                self.push(Insn::ldw_abs(dst_off));
-                let i = self.push(Insn::jeq_k(k, 0, 0xff));
-                Patches {
-                    success: vec![],
-                    failure: vec![Patch::Jf(i)],
-                }
-            }
-            Dir::SrcAndDst => {
-                self.push(Insn::ldw_abs(src_off));
-                let i1 = self.push(Insn::jeq_k(k, 0, 0xff));
-                self.push(Insn::ldw_abs(dst_off));
-                let i2 = self.push(Insn::jeq_k(k, 0, 0xff));
-                Patches {
-                    success: vec![],
-                    failure: vec![Patch::Jf(i1), Patch::Jf(i2)],
-                }
-            }
-            Dir::SrcOrDst => {
-                // src matches → jt jumps past dst check (success shortcut).
-                self.push(Insn::ldw_abs(src_off));
-                let i_src = self.push(Insn::jeq_k(k, 0xff, 0)); // jt=success patch
-                self.push(Insn::ldw_abs(dst_off));
-                let i_dst = self.push(Insn::jeq_k(k, 0, 0xff));
-                Patches {
-                    success: vec![Patch::Jt(i_src)],
-                    failure: vec![Patch::Jf(i_dst)],
-                }
-            }
-        }
-    }
-
-    fn emit_host6(&mut self, addr: std::net::Ipv6Addr, dir: Dir) -> Result<Patches> {
-        let mut p = self.emit_ethertype(0x86dd)?;
-        let base = self.net_offset();
-        let src_off = base + 8;
-        let dst_off = base + 24;
-        let segs = addr.segments();
-
-        let check_ip6_addr = |cg: &mut Codegen, off: u32, fail: &mut Vec<Patch>| {
-            for (i, &seg) in segs.iter().enumerate() {
-                cg.push(Insn::ldh_abs(off + i as u32 * 2));
-                let idx = cg.push(Insn::jeq_k(seg as u32, 0, 0xff));
-                fail.push(Patch::Jf(idx));
-            }
-        };
-
-        match dir {
-            Dir::Src => check_ip6_addr(self, src_off, &mut p.failure),
-            Dir::Dst => check_ip6_addr(self, dst_off, &mut p.failure),
-            Dir::SrcAndDst => {
-                check_ip6_addr(self, src_off, &mut p.failure);
-                check_ip6_addr(self, dst_off, &mut p.failure);
-            }
-            Dir::SrcOrDst => {
-                // Emit src check; on complete success skip dst check via JA.
-                // Collect src failures; redirect them to dst check.
-                let mut src_fails = Vec::new();
-                check_ip6_addr(self, src_off, &mut src_fails);
-                let ja_idx = self.push(Insn::ja(0)); // jump to success
-                let dst_start = self.insns.len();
-                // Resolve src failures to dst start.
-                for fp in src_fails {
-                    self.resolve(fp, dst_start);
-                }
-                check_ip6_addr(self, dst_off, &mut p.failure);
-                p.success.push(Patch::Ja(ja_idx));
-            }
-        }
-        Ok(p)
-    }
-
-    // ── network ───────────────────────────────────────────────────────────────
-
-    fn emit_net(&mut self, net: &IpNet, dir: Dir) -> Result<Patches> {
-        let mut p = self.ip4_guard()?;
-        let base = self.net_offset();
-        let src_off = base + 12;
-        let dst_off = base + 16;
-        let mask = net.mask;
-        let masked = u32::from(net.addr) & mask;
-
-        let check = |cg: &mut Codegen, off: u32, fail: &mut Vec<Patch>| {
+    /// Match an IPv4 address, under `mask` if there is one.
+    fn emit_ip4(&mut self, addr: u32, mask: Option<u32>, dir: Dir) -> Result<Patches> {
+        let p = self.emit_ethertype(0x0800)?;
+        let net = self.net_offset();
+        Ok(self.check_dir(p, (net + 12, net + 16), dir, |cg, off| {
             cg.push(Insn::ldw_abs(off));
-            cg.push(Insn::and_k(mask));
-            let idx = cg.push(Insn::jeq_k(masked, 0, 0xff));
-            fail.push(Patch::Jf(idx));
-        };
-
-        match dir {
-            Dir::Src => check(self, src_off, &mut p.failure),
-            Dir::Dst => check(self, dst_off, &mut p.failure),
-            Dir::SrcAndDst => {
-                check(self, src_off, &mut p.failure);
-                check(self, dst_off, &mut p.failure);
+            if let Some(mask) = mask {
+                cg.push(Insn::and_k(mask));
             }
-            Dir::SrcOrDst => {
-                self.push(Insn::ldw_abs(src_off));
-                self.push(Insn::and_k(mask));
-                let i_src = self.push(Insn::jeq_k(masked, 0xff, 0));
-                self.push(Insn::ldw_abs(dst_off));
-                self.push(Insn::and_k(mask));
-                let i_dst = self.push(Insn::jeq_k(masked, 0, 0xff));
-                p.success.push(Patch::Jt(i_src));
-                p.failure.push(Patch::Jf(i_dst));
-            }
-        }
-        Ok(p)
+            vec![cg.eq(addr & mask.unwrap_or(u32::MAX))]
+        }))
     }
 
-    fn emit_net6(&mut self, net: &Ipv6Net, dir: Dir) -> Result<Patches> {
-        let mut p = self.emit_ethertype(0x86dd)?;
-        let base = self.net_offset();
-        let src_off = base + 8;
-        let dst_off = base + 24;
-        let segs = net.addr.segments();
-        let prefix_len = net.prefix_len;
-
-        let check_net6 = |cg: &mut Codegen, addr_off: u32, fail: &mut Vec<Patch>| {
-            for (i, &seg) in segs.iter().enumerate() {
-                let start_bit = i as u32 * 16;
-                if start_bit >= prefix_len as u32 {
-                    break;
-                }
-                let end_bit = start_bit + 16;
-                let off = addr_off + i as u32 * 2;
-                cg.push(Insn::ldh_abs(off));
-                if end_bit <= prefix_len as u32 {
-                    let idx = cg.push(Insn::jeq_k(seg as u32, 0, 0xff));
-                    fail.push(Patch::Jf(idx));
-                } else {
-                    let bits = prefix_len as u32 - start_bit;
-                    let mask = (0xffffu32 << (16 - bits)) & 0xffff;
-                    let expected = (seg as u32) & mask;
-                    cg.push(Insn::and_k(mask));
-                    let idx = cg.push(Insn::jeq_k(expected, 0, 0xff));
-                    fail.push(Patch::Jf(idx));
-                }
-            }
-        };
-
-        match dir {
-            Dir::Src => check_net6(self, src_off, &mut p.failure),
-            Dir::Dst => check_net6(self, dst_off, &mut p.failure),
-            Dir::SrcAndDst => {
-                check_net6(self, src_off, &mut p.failure);
-                check_net6(self, dst_off, &mut p.failure);
-            }
-            Dir::SrcOrDst => {
-                let mut src_fails = Vec::new();
-                check_net6(self, src_off, &mut src_fails);
-                let ja_idx = self.push(Insn::ja(0));
-                let dst_start = self.insns.len();
-                for fp in src_fails {
-                    self.resolve(fp, dst_start);
-                }
-                check_net6(self, dst_off, &mut p.failure);
-                p.success.push(Patch::Ja(ja_idx));
-            }
-        }
-        Ok(p)
+    /// Match the first `prefix_len` bits of an IPv6 address, 16 at a time.
+    fn emit_ip6(&mut self, addr: Ipv6Addr, prefix_len: u8, dir: Dir) -> Result<Patches> {
+        let p = self.emit_ethertype(0x86dd)?;
+        let net = self.net_offset();
+        Ok(self.check_dir(p, (net + 8, net + 24), dir, |cg, off| {
+            let bits = (0..prefix_len as u32).step_by(16);
+            bits.zip(addr.segments())
+                .map(|(bit, seg)| {
+                    cg.push(Insn::ldh_abs(off + bit / 8));
+                    let mut seg = seg as u32;
+                    let left = prefix_len as u32 - bit;
+                    if left < 16 {
+                        let mask = 0xffff << (16 - left) & 0xffff;
+                        cg.push(Insn::and_k(mask));
+                        seg &= mask;
+                    }
+                    cg.eq(seg)
+                })
+                .collect()
+        }))
     }
 
     // ── port ─────────────────────────────────────────────────────────────────
 
     fn emit_port(&mut self, port: u16, dir: Dir, proto: Option<Proto>) -> Result<Patches> {
-        let mut p = self.emit_port_prereqs(proto)?;
-        let base = self.net_offset();
-        // With X = IHL*4 (from MSH), transport header is at X + base.
-        // Source port: transport+0, destination port: transport+2.
-        let src_port_off = base; // IND: P[X + base + 0]
-        let dst_port_off = base + 2; // IND: P[X + base + 2]
-        let k = port as u32;
-
-        match dir {
-            Dir::Src => {
-                self.push(Insn::ldh_ind(src_port_off));
-                let i = self.push(Insn::jeq_k(k, 0, 0xff));
-                p.failure.push(Patch::Jf(i));
-            }
-            Dir::Dst => {
-                self.push(Insn::ldh_ind(dst_port_off));
-                let i = self.push(Insn::jeq_k(k, 0, 0xff));
-                p.failure.push(Patch::Jf(i));
-            }
-            Dir::SrcAndDst => {
-                self.push(Insn::ldh_ind(src_port_off));
-                let i1 = self.push(Insn::jeq_k(k, 0, 0xff));
-                self.push(Insn::ldh_ind(dst_port_off));
-                let i2 = self.push(Insn::jeq_k(k, 0, 0xff));
-                p.failure.extend([Patch::Jf(i1), Patch::Jf(i2)]);
-            }
-            Dir::SrcOrDst => {
-                self.push(Insn::ldh_ind(src_port_off));
-                let i_src = self.push(Insn::jeq_k(k, 0xff, 0));
-                self.push(Insn::ldh_ind(dst_port_off));
-                let i_dst = self.push(Insn::jeq_k(k, 0, 0xff));
-                p.success.push(Patch::Jt(i_src));
-                p.failure.push(Patch::Jf(i_dst));
-            }
-        }
-        Ok(p)
+        let p = self.emit_port_prereqs(proto)?;
+        // X = IHL*4, so the transport header is at X + net_offset.
+        let net = self.net_offset();
+        Ok(self.check_dir(p, (net, net + 2), dir, |cg, off| {
+            cg.push(Insn::ldh_ind(off));
+            vec![cg.eq(port as u32)]
+        }))
     }
 
     fn emit_portrange(
@@ -1114,42 +942,15 @@ impl Codegen {
         dir: Dir,
         proto: Option<Proto>,
     ) -> Result<Patches> {
-        let mut p = self.emit_port_prereqs(proto)?;
-        let base = self.net_offset();
-        let src_port_off = base;
-        let dst_port_off = base + 2;
-
-        // Check lo <= A <= hi: jge lo (fail if A < lo), then jgt hi (fail if A > hi).
-        let check_range = |cg: &mut Codegen, off: u32, fail: &mut Vec<Patch>| {
+        let p = self.emit_port_prereqs(proto)?;
+        let net = self.net_offset();
+        Ok(self.check_dir(p, (net, net + 2), dir, |cg, off| {
             cg.push(Insn::ldh_ind(off));
-            // A >= lo? if not (A < lo) → fail
-            let i_lo = cg.push(Insn::jge_k(lo as u32, 0, 0xff)); // jf=fail
-            fail.push(Patch::Jf(i_lo));
-            // A <= hi? jgt hi → fail (A > hi)
-            let i_hi = cg.push(Insn::jgt_k(hi as u32, 0xff, 0)); // jt=fail
-            fail.push(Patch::Jt(i_hi));
-        };
-
-        match dir {
-            Dir::Src => check_range(self, src_port_off, &mut p.failure),
-            Dir::Dst => check_range(self, dst_port_off, &mut p.failure),
-            Dir::SrcAndDst => {
-                check_range(self, src_port_off, &mut p.failure);
-                check_range(self, dst_port_off, &mut p.failure);
-            }
-            Dir::SrcOrDst => {
-                let mut src_fails = Vec::new();
-                check_range(self, src_port_off, &mut src_fails);
-                let ja_idx = self.push(Insn::ja(0));
-                let dst_start = self.insns.len();
-                for fp in src_fails {
-                    self.resolve(fp, dst_start);
-                }
-                check_range(self, dst_port_off, &mut p.failure);
-                p.success.push(Patch::Ja(ja_idx));
-            }
-        }
-        Ok(p)
+            vec![
+                Patch::Jf(cg.push(Insn::jge_k(lo as u32, 0, 0))),
+                Patch::Jt(cg.push(Insn::jgt_k(hi as u32, 0, 0))),
+            ]
+        }))
     }
 
     /// Emit prerequisites for a port/portrange filter.
@@ -1200,8 +1001,7 @@ impl Codegen {
             let (v4, v6) = self.load_ip_version();
             to_v6 = Some(Patch::Jt(self.push(Insn::jeq_k(v6, 0xff, 0))));
             if known_l4.is_none() {
-                let i_is_ip4 = self.push(Insn::jeq_k(v4, 0, 0xff)); // jf → FAIL
-                p.failure.push(Patch::Jf(i_is_ip4));
+                p.failure.push(self.eq(v4));
             }
         }
 
@@ -1210,7 +1010,7 @@ impl Codegen {
         if !known_v6 {
             if known_l4.is_none() {
                 self.push(Insn::ldb_abs(net_off + 9)); // IP protocol byte
-                self.emit_l4_set_check(want, &mut p.failure)?;
+                p.failure.push(self.emit_l4_set_check(want));
             }
             if have.is_none() {
                 // Non-first fragments lack the L4 header at the expected offset.
@@ -1227,7 +1027,7 @@ impl Codegen {
         }
         if !known_v4 {
             self.push(Insn::ldb_abs(net_off + 6)); // IPv6 next header
-            self.emit_l4_set_check(want, &mut p.failure)?;
+            p.failure.push(self.emit_l4_set_check(want));
             if have.is_none() {
                 self.push(Insn::ldx_imm(40)); // IPv6 header is always 40 bytes
             }
@@ -1246,112 +1046,47 @@ impl Codegen {
     /// protocol / next-header byte).
     /// For [`L4Set::TcpOrUdp`], the TCP jeq's jt is resolved immediately to
     /// jump past the UDP check so it doesn't leak into the success patches.
-    fn emit_l4_set_check(&mut self, want: L4Set, failure: &mut Vec<Patch>) -> Result<()> {
+    fn emit_l4_set_check(&mut self, want: L4Set) -> Patch {
         match want {
-            L4Set::One(n) => {
-                let i = self.push(Insn::jeq_k(n as u32, 0, 0xff));
-                failure.push(Patch::Jf(i));
-            }
+            L4Set::One(n) => self.eq(n as u32),
             L4Set::TcpOrUdp => {
-                // Accept TCP (6) or UDP (17): jt on TCP shortcut jumps past UDP check.
-                let i_tcp = self.push(Insn::jeq_k(6, 0xff, 0));
-                let i_udp = self.push(Insn::jeq_k(17, 0, 0xff));
-                failure.push(Patch::Jf(i_udp));
-                let after = self.insns.len();
-                self.resolve(Patch::Jt(i_tcp), after);
+                let is_tcp = Patch::Jt(self.push(Insn::jeq_k(6, 0, 0)));
+                let fail = self.eq(17);
+                self.resolve(is_tcp, self.insns.len());
+                fail
             }
         }
-        Ok(())
     }
 
-    // ── Ethernet host ─────────────────────────────────────────────────────────
+    // ── Ethernet addresses ────────────────────────────────────────────────────
 
     fn emit_ether_host(&mut self, addr: &MacAddr, dir: Dir) -> Result<Patches> {
         if self.link == LinkType::RawIp {
-            return Err(Error::CodegenError {
-                message: "ether host cannot be used with RawIp link type".into(),
-            });
+            return unsupported("ether host cannot be used with RawIp link type");
         }
-        let check_mac = |cg: &mut Codegen, offset: u32, fail: &mut Vec<Patch>| {
-            let word = u32::from_be_bytes([addr.0[0], addr.0[1], addr.0[2], addr.0[3]]);
-            cg.push(Insn::ldw_abs(offset));
-            let i1 = cg.push(Insn::jeq_k(word, 0, 0xff));
-            fail.push(Patch::Jf(i1));
-            let half = u32::from_be_bytes([0, 0, addr.0[4], addr.0[5]]);
-            cg.push(Insn::ldh_abs(offset + 4));
-            let i2 = cg.push(Insn::jeq_k(half, 0, 0xff));
-            fail.push(Patch::Jf(i2));
-        };
-
-        let mut p = Patches::default();
-        match dir {
-            Dir::Src => check_mac(self, 6, &mut p.failure),
-            Dir::Dst => check_mac(self, 0, &mut p.failure),
-            Dir::SrcAndDst => {
-                check_mac(self, 0, &mut p.failure);
-                check_mac(self, 6, &mut p.failure);
-            }
-            Dir::SrcOrDst => {
-                let mut src_fails = Vec::new();
-                check_mac(self, 0, &mut src_fails); // dst MAC at offset 0
-                let ja_idx = self.push(Insn::ja(0));
-                let src_start = self.insns.len();
-                for fp in src_fails {
-                    self.resolve(fp, src_start);
-                }
-                check_mac(self, 6, &mut p.failure); // src MAC at offset 6
-                p.success.push(Patch::Ja(ja_idx));
-            }
-        }
-        Ok(p)
+        let [a, b, c, d, e, f] = addr.0;
+        Ok(self.check_dir(Patches::default(), (6, 0), dir, |cg, off| {
+            cg.push(Insn::ldw_abs(off));
+            let word = cg.eq(u32::from_be_bytes([a, b, c, d]));
+            cg.push(Insn::ldh_abs(off + 4));
+            vec![word, cg.eq(u16::from_be_bytes([e, f]) as u32)]
+        }))
     }
-
-    // ── Ethernet multicast ────────────────────────────────────────────────────
 
     fn emit_ether_multicast(&mut self) -> Result<Patches> {
         if self.link == LinkType::RawIp {
-            return Err(Error::CodegenError {
-                message: "ether multicast cannot be used with RawIp link type".into(),
-            });
+            return unsupported("ether multicast cannot be used with RawIp link type");
         }
-        // Destination MAC is at offset 0; check bit 0 of its first byte.
+        // Bit 0 of the first byte of the destination MAC.
         self.push(Insn::ldb_abs(0));
-        let idx = self.push(Insn::jset_k(0x01, 0, 0xff)); // bit set → fall through; else fail
-        Ok(Patches {
-            success: vec![],
-            failure: vec![Patch::Jf(idx)],
-        })
-    }
-
-    // ── IP broadcast / multicast ──────────────────────────────────────────────
-
-    fn emit_ip_broadcast(&mut self) -> Result<Patches> {
-        let mut p = self.ip4_guard()?;
-        // Check destination IP == 255.255.255.255 (limited broadcast).
-        let dst_off = self.net_offset() + 16;
-        let q = self.check_word(dst_off, 0xffffffff);
-        p.failure.extend(q.failure);
-        Ok(p)
-    }
-
-    fn emit_ip_multicast(&mut self) -> Result<Patches> {
-        let mut p = self.ip4_guard()?;
-        // Destination IP & 0xf0000000 == 0xe0000000 (224.0.0.0/4).
-        let dst_off = self.net_offset() + 16;
-        self.push(Insn::ldw_abs(dst_off));
-        self.push(Insn::and_k(0xf000_0000));
-        let idx = self.push(Insn::jeq_k(0xe000_0000, 0, 0xff));
-        p.failure.push(Patch::Jf(idx));
-        Ok(p)
+        Ok(Patch::Jf(self.push(Insn::jset_k(0x01, 0, 0))).into())
     }
 
     fn emit_ip6_multicast(&mut self) -> Result<Patches> {
         let mut p = self.emit_ethertype(0x86dd)?;
-        // First byte of destination IPv6 address == 0xff.
-        // IPv6 dst starts at net_offset + 24.
-        let dst_off = self.net_offset() + 24;
-        let q = self.check_byte(dst_off, 0xff);
-        p.failure.extend(q.failure);
+        // First byte of the destination address.
+        self.push(Insn::ldb_abs(self.net_offset() + 24));
+        p.failure.push(self.eq(0xff));
         Ok(p)
     }
 
@@ -1366,8 +1101,7 @@ impl Codegen {
             let tci_off = self.ether_proto_offset().unwrap_or(14) + 2;
             self.push(Insn::ldh_abs(tci_off));
             self.push(Insn::and_k(0x0fff)); // VLAN ID is lower 12 bits
-            let idx = self.push(Insn::jeq_k(vid as u32, 0, 0xff));
-            p.failure.push(Patch::Jf(idx));
+            p.failure.push(self.eq(vid as u32));
         }
         Ok(p)
     }
@@ -1375,32 +1109,22 @@ impl Codegen {
     // ── MPLS ──────────────────────────────────────────────────────────────────
 
     fn emit_mpls(&mut self, label: Option<u32>) -> Result<Patches> {
+        let Some(off) = self.ether_proto_offset() else {
+            return unsupported("mpls cannot be matched on RawIp captures");
+        };
         // MPLS unicast ethertype is 0x8847; multicast is 0x8848.
-        // Emit: ethertype == 0x8847 OR ethertype == 0x8848.
-        if let Some(off) = self.ether_proto_offset() {
-            self.push(Insn::ldh_abs(off));
-            let i_unicast = self.push(Insn::jeq_k(0x8847, 0xff, 0)); // match → label check
-            let i_mcast = self.push(Insn::jeq_k(0x8848, 0, 0xff)); // no match → fail
-            self.resolve(Patch::Jt(i_unicast), self.insns.len());
-            let mut p = Patches {
-                success: vec![],
-                failure: vec![Patch::Jf(i_mcast)],
-            };
-            if let Some(lbl) = label {
-                // MPLS label stack entry is at ether_proto_offset + 2.
-                // Label is the top 20 bits of the 32-bit label stack entry.
-                let lse_off = off + 2;
-                self.push(Insn::ldw_abs(lse_off));
-                self.push(Insn::rsh_k(12));
-                let idx = self.push(Insn::jeq_k(lbl, 0, 0xff));
-                p.failure.push(Patch::Jf(idx));
-            }
-            Ok(p)
-        } else {
-            Err(Error::CodegenError {
-                message: "mpls cannot be matched on RawIp captures".into(),
-            })
+        self.push(Insn::ldh_abs(off));
+        let is_unicast = Patch::Jt(self.push(Insn::jeq_k(0x8847, 0, 0)));
+        let mut p = Patches::from(self.eq(0x8848));
+        self.resolve(is_unicast, self.insns.len());
+        if let Some(label) = label {
+            // The label is the top 20 bits of the 32-bit label stack entry,
+            // which follows the ethertype.
+            self.push(Insn::ldw_abs(off + 2));
+            self.push(Insn::rsh_k(12));
+            p.failure.push(self.eq(label));
         }
+        Ok(p)
     }
 
     // ── PPPoE session ─────────────────────────────────────────────────────────
@@ -1413,8 +1137,7 @@ impl Codegen {
             // Absolute offset: ether_proto_offset + 4.
             let sid_off = self.ether_proto_offset().unwrap_or(12) + 4;
             self.push(Insn::ldh_abs(sid_off));
-            let idx = self.push(Insn::jeq_k(id as u32, 0, 0xff));
-            p.failure.push(Patch::Jf(idx));
+            p.failure.push(self.eq(id as u32));
         }
         Ok(p)
     }
@@ -1422,231 +1145,108 @@ impl Codegen {
     // ── length predicates ─────────────────────────────────────────────────────
 
     fn emit_len(&mut self, op: CmpOp, value: u32) -> Result<Patches> {
-        self.push(Insn {
-            code: BPF_LD | BPF_LEN,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        });
-        self.emit_cmp(op, value)
+        self.push(Insn::stmt(BPF_LD | BPF_LEN, 0));
+        Ok(self.emit_cmp(op, BPF_K, value))
     }
 
     // ── raw byte access ───────────────────────────────────────────────────────
 
+    /// Compare a packet field with a constant, or with another field.
     fn emit_byte_access(&mut self, ba: &ByteAccess) -> Result<Patches> {
-        match &ba.rhs {
-            CmpRhs::Const(value) => self.emit_byte_access_const(ba, *value),
-            CmpRhs::Load(rhs_load) => self.emit_byte_access_load(ba, rhs_load),
-        }
-    }
-
-    fn emit_byte_access_const(&mut self, ba: &ByteAccess, value: u32) -> Result<Patches> {
-        match ba.layer {
-            Layer::Raw => {
-                if self.link == LinkType::RawIp {
-                    return Err(Error::CodegenError {
-                        message: "raw link-layer byte access cannot be used with RawIp link type"
-                            .into(),
-                    });
+        let rhs = match &ba.rhs {
+            CmpRhs::Const(value) => {
+                if ba.layer == Layer::Raw && self.link == LinkType::RawIp {
+                    return unsupported(
+                        "raw link-layer byte access cannot be used with RawIp link type",
+                    );
                 }
-                let off = ba.offset as u32;
-                self.load_sized(off, ba.size, false);
+                self.load_field(ba.layer, ba.offset as u32, ba.size, false);
+                self.emit_alu_ops(&ba.alu_ops)?;
+                return Ok(self.emit_cmp(ba.op, BPF_K, *value));
             }
-            Layer::Net => {
-                let off = self.net_offset() + ba.offset as u32;
-                self.load_sized(off, ba.size, false);
-            }
-            Layer::Trans => {
-                self.push(Insn::ldx_msh(self.net_offset()));
-                let off = self.net_offset() + ba.offset as u32;
-                self.load_sized(off, ba.size, true);
-            }
-        }
+            CmpRhs::Load(rhs) => rhs,
+        };
 
+        self.load_field(ba.layer, ba.offset as u32, ba.size, false);
         self.emit_alu_ops(&ba.alu_ops)?;
-        self.emit_cmp(ba.op, value)
+        // The left side waits in X, or in M[0] if a transport-layer load needs
+        // X for the header length.
+        let x_is_ihl = ba.layer == Layer::Trans;
+        let use_mem = x_is_ihl || rhs.layer == Layer::Trans;
+        self.push(if use_mem { Insn::st(0) } else { Insn::tax() });
+        self.load_field(rhs.layer, rhs.offset as u32, rhs.size, x_is_ihl);
+        if use_mem {
+            self.push(Insn::ldx_mem(0));
+        }
+        // A = right, X = left: test `A op X` with the operator turned round.
+        let op = match ba.op {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            CmpOp::Eq | CmpOp::Ne | CmpOp::BitAnd => ba.op,
+        };
+        Ok(self.emit_cmp(op, BPF_X, 0))
     }
 
     fn emit_alu_ops(&mut self, ops: &[(ArithOp, u32)]) -> Result<()> {
-        for &(aop, operand) in ops {
-            match aop {
-                ArithOp::And => {
-                    self.push(Insn::and_k(operand));
+        for &(op, operand) in ops {
+            let code = match op {
+                ArithOp::And => BPF_AND,
+                ArithOp::Or => BPF_OR,
+                ArithOp::Xor => BPF_XOR,
+                ArithOp::Add => BPF_ADD,
+                ArithOp::Sub => BPF_SUB,
+                ArithOp::Mul => BPF_MUL,
+                ArithOp::Div if operand == 0 => {
+                    return unsupported("division by zero in byte-access expression")
                 }
-                ArithOp::Or => {
-                    self.push(Insn::or_k(operand));
-                }
-                ArithOp::Xor => {
-                    self.push(Insn::xor_k(operand));
-                }
-                ArithOp::Add => {
-                    self.push(Insn::add_k(operand));
-                }
-                ArithOp::Sub => {
-                    self.push(Insn::sub_k(operand));
-                }
-                ArithOp::Mul => {
-                    self.push(Insn::mul_k(operand));
-                }
-                ArithOp::Div => {
-                    if operand == 0 {
-                        return Err(Error::CodegenError {
-                            message: "division by zero in byte-access expression".into(),
-                        });
-                    }
-                    self.push(Insn::div_k(operand));
-                }
+                ArithOp::Div => BPF_DIV,
                 ArithOp::Mod => {
-                    return Err(Error::CodegenError {
-                        message: "modulo (%) is not supported in byte-access expressions".into(),
-                    });
+                    return unsupported("modulo (%) is not supported in byte-access expressions")
                 }
-                ArithOp::Shl => {
-                    self.push(Insn::lsh_k(operand));
-                }
-                ArithOp::Shr => {
-                    self.push(Insn::rsh_k(operand));
-                }
-            }
+                ArithOp::Shl => BPF_LSH,
+                ArithOp::Shr => BPF_RSH,
+            };
+            self.push(Insn::stmt(BPF_ALU | code | BPF_K, operand));
         }
         Ok(())
     }
 
-    /// Emit code for an expr-vs-expr byte-access comparison (`lhs op rhs_load`).
-    ///
-    /// Strategy:
-    /// - If neither side is transport-layer, use TAX to shuttle the LHS value
-    ///   into X (no scratch memory needed since MSH is not required).
-    /// - If either side is transport-layer, use scratch memory slot 0 to
-    ///   preserve the LHS value across the MSH + indirect load of the RHS.
-    fn emit_byte_access_load(&mut self, ba: &ByteAccess, rhs: &ByteLoad) -> Result<Patches> {
+    /// Load a packet field into A. A transport-layer field needs the IPv4
+    /// header length in X, which is loaded unless `x_is_ihl`.
+    fn load_field(&mut self, layer: Layer, offset: u32, size: AccessSize, x_is_ihl: bool) {
         let net = self.net_offset();
-        let lhs_trans = ba.layer == Layer::Trans;
-        let rhs_trans = rhs.layer == Layer::Trans;
-
-        if lhs_trans || rhs_trans {
-            // At least one side needs MSH; use scratch memory for LHS.
-
-            // Load LHS into A.
-            if lhs_trans {
-                self.push(Insn::ldx_msh(net));
-                let off = net + ba.offset as u32;
-                self.load_sized(off, ba.size, true);
-            } else {
-                let off = self.layer_offset(ba.layer, ba.offset as u32);
-                self.load_sized(off, ba.size, false);
-            }
-            self.emit_alu_ops(&ba.alu_ops)?;
-            // Save LHS to scratch M[0].
-            self.push(Insn::st(0));
-
-            // Load RHS into A.  If LHS was Trans, X still holds IHL*4 from the
-            // MSH above — no need to reload it.
-            if rhs_trans {
-                if !lhs_trans {
-                    self.push(Insn::ldx_msh(net));
-                }
-                let off = net + rhs.offset as u32;
-                self.load_sized(off, rhs.size, true);
-            } else {
-                let off = self.layer_offset(rhs.layer, rhs.offset as u32);
-                self.load_sized(off, rhs.size, false);
-            }
-
-            // Restore LHS from scratch into X, then compare A (RHS) vs X (LHS).
-            self.push(Insn::ldx_mem(0));
-        } else {
-            // Neither side needs MSH; use TAX for a shorter sequence.
-            let lhs_off = self.layer_offset(ba.layer, ba.offset as u32);
-            self.load_sized(lhs_off, ba.size, false);
-            self.emit_alu_ops(&ba.alu_ops)?;
-            self.push(Insn::tax());
-            let rhs_off = self.layer_offset(rhs.layer, rhs.offset as u32);
-            self.load_sized(rhs_off, rhs.size, false);
-            // A = RHS, X = LHS — fall through to emit_cmp_x below.
+        let (mode, base) = match layer {
+            Layer::Raw => (BPF_ABS, 0),
+            Layer::Net => (BPF_ABS, net),
+            Layer::Trans => (BPF_IND, net),
+        };
+        if layer == Layer::Trans && !x_is_ihl {
+            self.push(Insn::ldx_msh(net));
         }
-
-        self.emit_cmp_x(ba.op)
+        let size = match size {
+            AccessSize::Byte => BPF_B,
+            AccessSize::Half => BPF_H,
+            AccessSize::Word => BPF_W,
+        };
+        self.push(Insn::stmt(BPF_LD | size | mode, base + offset));
     }
 
-    /// Compute the absolute packet byte offset for `layer` + `offset`.
-    fn layer_offset(&self, layer: Layer, offset: u32) -> u32 {
-        match layer {
-            Layer::Raw => offset,
-            Layer::Net | Layer::Trans => self.net_offset() + offset,
-        }
+    /// Test `A op k`, or `A op X` if `src` is `BPF_X`.
+    fn emit_cmp(&mut self, op: CmpOp, src: u16, k: u32) -> Patches {
+        // BPF has no `!=`, `<` or `<=`: those fail when the opposite is true.
+        let (jump, fail): (_, fn(usize) -> Patch) = match op {
+            CmpOp::Eq => (BPF_JEQ, Patch::Jf),
+            CmpOp::Ne => (BPF_JEQ, Patch::Jt),
+            CmpOp::Gt => (BPF_JGT, Patch::Jf),
+            CmpOp::Le => (BPF_JGT, Patch::Jt),
+            CmpOp::Ge => (BPF_JGE, Patch::Jf),
+            CmpOp::Lt => (BPF_JGE, Patch::Jt),
+            CmpOp::BitAnd => (BPF_JSET, Patch::Jf),
+        };
+        fail(self.push(Insn::jump(BPF_JMP | jump | src, k, 0, 0))).into()
     }
-
-    fn load_sized(&mut self, off: u32, size: AccessSize, indirect: bool) {
-        let insn = match (size, indirect) {
-            (AccessSize::Byte, false) => Insn::ldb_abs(off),
-            (AccessSize::Half, false) => Insn::ldh_abs(off),
-            (AccessSize::Word, false) => Insn::ldw_abs(off),
-            (AccessSize::Byte, true) => Insn::ldb_ind(off),
-            (AccessSize::Half, true) => Insn::ldh_ind(off),
-            (AccessSize::Word, true) => Insn::ldw_ind(off),
-        };
-        self.push(insn);
-    }
-
-    fn emit_cmp(&mut self, op: CmpOp, value: u32) -> Result<Patches> {
-        let (insn, fail_field) = match op {
-            CmpOp::Eq => (Insn::jeq_k(value, 0, 0xff), PatchField::Jf),
-            CmpOp::Ne => (Insn::jeq_k(value, 0xff, 0), PatchField::Jt), // equal → fail
-            CmpOp::Gt => (Insn::jgt_k(value, 0, 0xff), PatchField::Jf),
-            CmpOp::Ge => (Insn::jge_k(value, 0, 0xff), PatchField::Jf),
-            CmpOp::Lt => (Insn::jge_k(value, 0xff, 0), PatchField::Jt), // ge → fail → lt succeeds
-            CmpOp::Le => (Insn::jgt_k(value, 0xff, 0), PatchField::Jt), // gt → fail → le succeeds
-            CmpOp::BitAnd => (Insn::jset_k(value, 0, 0xff), PatchField::Jf), // not set → fail
-        };
-        let idx = self.push(insn);
-        let patch = match fail_field {
-            PatchField::Jt => Patch::Jt(idx),
-            PatchField::Jf => Patch::Jf(idx),
-        };
-        Ok(Patches {
-            success: vec![],
-            failure: vec![patch],
-        })
-    }
-
-    /// Emit an X-register comparison for an expr-vs-expr test.
-    ///
-    /// At the call site: A = RHS value, X = LHS value.
-    /// We want to test `LHS op RHS`, i.e. `X op A`.
-    fn emit_cmp_x(&mut self, op: CmpOp) -> Result<Patches> {
-        // A=RHS, X=LHS. Rewrite `X op A` in terms of BPF's `A op X`:
-        //   X == A  ↔  A == X     → jeq_x, fail=jf
-        //   X != A  ↔  A != X     → jeq_x (inverted), fail=jt
-        //   X <  A  ↔  A >  X     → jgt_x, fail=jf
-        //   X <= A  ↔  A >= X     → jge_x, fail=jf
-        //   X >  A  ↔  NOT(A>=X)  → jge_x (inverted), fail=jt
-        //   X >= A  ↔  NOT(A>X)   → jgt_x (inverted), fail=jt
-        //   X &  A  ↔  A &  X     → jset_x, fail=jf
-        let (insn, fail_field) = match op {
-            CmpOp::Eq => (Insn::jeq_x(0, 0xff), PatchField::Jf),
-            CmpOp::Ne => (Insn::jeq_x(0xff, 0), PatchField::Jt),
-            CmpOp::Lt => (Insn::jgt_x(0, 0xff), PatchField::Jf),
-            CmpOp::Le => (Insn::jge_x(0, 0xff), PatchField::Jf),
-            CmpOp::Gt => (Insn::jge_x(0xff, 0), PatchField::Jt),
-            CmpOp::Ge => (Insn::jgt_x(0xff, 0), PatchField::Jt),
-            CmpOp::BitAnd => (Insn::jset_x(0, 0xff), PatchField::Jf),
-        };
-        let idx = self.push(insn);
-        let patch = match fail_field {
-            PatchField::Jt => Patch::Jt(idx),
-            PatchField::Jf => Patch::Jf(idx),
-        };
-        Ok(Patches {
-            success: vec![],
-            failure: vec![patch],
-        })
-    }
-}
-
-enum PatchField {
-    Jt,
-    Jf,
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
