@@ -272,6 +272,18 @@ As in libpcap, "after it" means the rest of the filter text, not only the operan
 
 After `mpls`, only `ip` and `ip6` and what builds on them can be matched: they need the label to be the last of the stack, and are told apart by the IP version. After `pppoes`, they are the PPP protocols 0x0021 and 0x0057, and `ether[...]` starts at the PPP header. Combinations that cannot occur, such as `mpls and arp`, `mpls and vlan` and `pppoes and vlan`, are a `CodegenError`.
 
+**Live capture on Linux.** Before a received frame reaches an `AF_PACKET` socket, Linux moves its outermost VLAN tag from the packet data to metadata. A program from `compile` looks for the tag in the data, where capture files have it, so on such a socket `vlan` misses the frame and `not vlan` accepts it. For a filter to attach with `SO_ATTACH_FILTER`, use `codegen::compile_linux_live` (Linux 3.8 or later):
+
+```rust
+use pktbaffle::{codegen::compile_linux_live, parse, LinkType};
+
+let prog = compile_linux_live(&parse("vlan 100 and udp port 53")?, LinkType::Ethernet)?;
+```
+
+As libpcap does for a live handle, the first `vlan` of the filter then looks in both places. Use the result nowhere else: capture files, the software VM, macOS, Windows and XDP have no such metadata. [pkttap](#pkttap) picks the right one for filter strings.
+
+If the tag was in the metadata, the headers after it have not moved, so raw offsets differ between the two: in `vlan and ether[12:2] = 0x800`, libpcap and pktbaffle read the EtherType of a received frame, but the TPID of one that still has its tag.
+
 libpcap has no `vlan` or `mpls` for `LinkType::LinuxSll`; pktbaffle accepts them and expects the tag or label in the packet data.
 
 ### Broadcast and multicast
@@ -430,7 +442,7 @@ ip6 and tcp and (dst port 80 or dst port 443)
 
 Produces a `bpf::Program` — the original Berkeley Packet Filter format. This is the format required by:
 
-- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`)
+- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`; a filter with `vlan` needs [`compile_linux_live`](#vlan-and-mpls))
 - macOS `/dev/bpf*` via `BIOCSETF`
 - Windows Npcap via `pcap_setfilter`
 - All `pcap_compile`-compatible APIs

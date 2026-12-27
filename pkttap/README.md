@@ -239,6 +239,8 @@ let mut cap = Capture::live("eth0")
     .open()?;
 ```
 
+On Linux, compile a live filter that contains `vlan` with `pktbaffle::codegen::compile_linux_live`, as `.filter()` does: the kernel removes the VLAN tag from the frames it receives, and only that program looks for it in the packet metadata.
+
 This is useful when you want to compile the filter once and reuse it across multiple captures, or when you build the `bpf::Program` by hand.
 
 ### Capture statistics
