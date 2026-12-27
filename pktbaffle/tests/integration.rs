@@ -2542,3 +2542,33 @@ fn bare_proto_rejects_protocol_names() {
         assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
     }
 }
+
+/// Every numeric field accepts its maximum and names the field, the value and
+/// the maximum when rejecting more. (The lexer rejects numbers over 32 bits.)
+#[test]
+fn every_numeric_field_is_bounded() {
+    for (prefix, what, max) in [
+        ("vlan", "VLAN tag", 4095u64),
+        ("mpls", "MPLS label", 0xf_ffff),
+        ("pppoes", "PPPoE session number", 0xffff),
+        ("proto", "IP protocol number", 0xff),
+        ("ip proto", "IP protocol number", 0xff),
+        ("ip6 proto", "IP protocol number", 0xff),
+        ("ip protochain", "IP protocol number", 0xff),
+        ("ether proto", "EtherType", 0xffff),
+        ("port", "port number", 0xffff),
+        ("tcp dst port", "port number", 0xffff),
+        ("portrange 1-", "port number", 0xffff),
+        ("net 0.0.0.0/", "IPv4 prefix length", 32),
+        ("net ::/", "IPv6 prefix length", 128),
+    ] {
+        let f = format!("{prefix} {max}");
+        assert!(pktbaffle::parse(&f).is_ok(), "{f:?} must parse");
+        for n in [max + 1, 0xffff_ffff] {
+            let f = format!("{prefix} {n}");
+            let err = pktbaffle::parse(&f).expect_err(&f).to_string();
+            let want = format!("{what} {n} greater than maximum {max}");
+            assert!(err.contains(&want), "{f:?}: {err}");
+        }
+    }
+}

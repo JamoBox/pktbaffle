@@ -459,8 +459,7 @@ impl Parser<'_> {
             Some(Token::Proto) => {
                 self.advance();
                 // Numbers only: libpcap rejects `proto tcp`.
-                let n = u8::try_from(self.parse_u32()?)
-                    .map_err(|_| self.err("IP protocol number out of range (0–255)"))?;
+                let n = self.parse_num("IP protocol number", u8::MAX)?;
                 Ok(Primitive::AnyIpProto(n))
             }
 
@@ -489,30 +488,12 @@ impl Parser<'_> {
             // ── encapsulation primitives ─────────────────────────────────────
             Some(Token::Vlan) => {
                 self.advance();
-                let id = if let Some(&Token::Num(n)) = self.cur_tok() {
-                    if n > 4095 {
-                        return Err(self.err(format!("VLAN tag {n} greater than maximum 4095")));
-                    }
-                    self.advance();
-                    Some(n as u16)
-                } else {
-                    None
-                };
+                let id = self.parse_optional_num("VLAN tag", 4095)?;
                 Ok(Primitive::Vlan { id })
             }
             Some(Token::Mpls) => {
                 self.advance();
-                let label = if let Some(&Token::Num(n)) = self.cur_tok() {
-                    if n > 1_048_575 {
-                        return Err(
-                            self.err(format!("MPLS label {n} greater than maximum 1048575"))
-                        );
-                    }
-                    self.advance();
-                    Some(n as u32)
-                } else {
-                    None
-                };
+                let label = self.parse_optional_num("MPLS label", 0xf_ffff)?;
                 Ok(Primitive::Mpls { label })
             }
             Some(Token::Pppoed) => {
@@ -521,17 +502,7 @@ impl Parser<'_> {
             }
             Some(Token::Pppoes) => {
                 self.advance();
-                let session_id = if let Some(&Token::Num(n)) = self.cur_tok() {
-                    if n > 0xffff {
-                        return Err(
-                            self.err(format!("pppoes session ID {n} out of range (max 65535)"))
-                        );
-                    }
-                    self.advance();
-                    Some(n as u16)
-                } else {
-                    None
-                };
+                let session_id = self.parse_optional_num("PPPoE session number", u16::MAX)?;
                 Ok(Primitive::PppoeSession { session_id })
             }
 
@@ -627,15 +598,7 @@ impl Parser<'_> {
                     Some(Token::Ip6)  => { self.advance(); 0x86dd }
                     Some(Token::Arp)  => { self.advance(); 0x0806 }
                     Some(Token::Rarp) => { self.advance(); 0x8035 }
-                    _ => {
-                        let n = self.parse_u32()?;
-                        if n > 0xffff {
-                            return Err(self.err(format!(
-                                "EtherType {n} out of range (0–65535)"
-                            )));
-                        }
-                        n as u16
-                    }
+                    _ => self.parse_num("EtherType", u16::MAX)?,
                 };
                 Ok(Primitive::EtherProto(ethertype))
             }
@@ -736,17 +699,14 @@ impl Parser<'_> {
 
     /// The length after the `/` of `addr/len`, which the caller just consumed;
     /// `max` is 32 or 128.
-    fn parse_prefix_len(&mut self, family: &str, max: u64) -> Result<u8> {
+    fn parse_prefix_len(&mut self, family: &str, max: u8) -> Result<u8> {
         let slash = self.tokens[self.pos - 1].offset;
-        match self.advance() {
-            Some(&Token::Num(n)) if n <= max => Ok(n as u8),
-            Some(&Token::Num(n)) => Err(self.err(format!(
-                "{family} prefix length {n} out of range (0\u{2013}{max})"
-            ))),
-            _ => Err(self.err(format!(
-                "expected a prefix length after '/' at offset {slash}"
-            ))),
-        }
+        self.parse_optional_num(&format!("{family} prefix length"), max)?
+            .ok_or_else(|| {
+                self.err(format!(
+                    "expected a prefix length after '/' at offset {slash}"
+                ))
+            })
     }
 
     fn parse_net(&mut self, dir: Dir) -> Result<Primitive> {
@@ -840,16 +800,16 @@ impl Parser<'_> {
 
     fn parse_port(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
         Ok(Primitive::Port {
-            port: self.parse_u16()?,
+            port: self.parse_port_num()?,
             dir,
             proto,
         })
     }
 
     fn parse_portrange(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
-        let lo = self.parse_u16()?;
+        let lo = self.parse_port_num()?;
         self.expect(&Token::Minus)?;
-        let hi = self.parse_u16()?;
+        let hi = self.parse_port_num()?;
         Ok(Primitive::PortRange { lo, hi, dir, proto })
     }
 
@@ -1078,39 +1038,46 @@ impl Parser<'_> {
                 self.advance();
                 112
             }
-            _ => {
-                let n = self.parse_u32()?;
-                if n > 0xff {
-                    return Err(self.err("IP protocol number out of range (0–255)"));
-                }
-                n as u8
-            }
+            _ => self.parse_num("IP protocol number", u8::MAX)?,
         };
         Ok(n)
     }
 
-    fn parse_u32(&mut self) -> Result<u32> {
-        let tok_desc = format!("{:?}", self.cur_tok());
-        match self.advance() {
-            Some(Token::Num(n)) => {
-                let n = *n;
-                if n > u32::MAX as u64 {
-                    Err(self.err("integer literal too large (max u32)"))
-                } else {
-                    Ok(n as u32)
-                }
-            }
-            _ => Err(self.err(format!("expected integer literal, got {}", tok_desc))),
+    /// Parse a number up to `max`. Numeric fields narrow here and not with
+    /// `as`, so none can wrap into a different valid value (#161).
+    fn parse_num<T>(&mut self, what: &str, max: T) -> Result<T>
+    where
+        T: TryFrom<u64> + PartialOrd + std::fmt::Display,
+    {
+        let n = match self.cur_tok() {
+            Some(&Token::Num(n)) => n,
+            tok => return Err(self.err(format!("expected integer literal, got {tok:?}"))),
+        };
+        self.advance();
+        match T::try_from(n) {
+            Ok(v) if v <= max => Ok(v),
+            // libpcap's wording for `vlan`, `mpls` and `pppoes`.
+            _ => Err(self.err(format!("{what} {n} greater than maximum {max}"))),
         }
     }
 
-    fn parse_u16(&mut self) -> Result<u16> {
-        let n = self.parse_u32()?;
-        if n > 0xffff {
-            Err(self.err("value out of range for a port number (0–65535)"))
-        } else {
-            Ok(n as u16)
+    /// [`Self::parse_num`], or `None` if the next token is not a number.
+    fn parse_optional_num<T>(&mut self, what: &str, max: T) -> Result<Option<T>>
+    where
+        T: TryFrom<u64> + PartialOrd + std::fmt::Display,
+    {
+        match self.cur_tok() {
+            Some(Token::Num(_)) => self.parse_num(what, max).map(Some),
+            _ => Ok(None),
         }
+    }
+
+    fn parse_u32(&mut self) -> Result<u32> {
+        self.parse_num("integer", u32::MAX)
+    }
+
+    fn parse_port_num(&mut self) -> Result<u16> {
+        self.parse_num("port number", u16::MAX)
     }
 
     // ── Constant offset expressions inside `[...]` — precedence: | ^ & shr+shl +- */
