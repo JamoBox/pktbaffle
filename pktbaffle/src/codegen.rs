@@ -39,6 +39,13 @@
 //!   "X holds the transport-header offset" fact; any that writes the
 //!   accumulator, the "A holds the L4 protocol number" fact.
 //!
+//! # ARP and RARP
+//!
+//! An IPv4 `host` or `net` matches the addresses of ARP and RARP too. The
+//! largest expressions with nothing else in them are emitted twice, for IPv4
+//! and for the others, unless the path or an operand of the same AND leaves
+//! only one of those.
+//!
 //! # Encapsulation
 //!
 //! `vlan`, `mpls` and `pppoes` move the headers ([`Encap`]) for everything
@@ -51,7 +58,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use crate::ast::*;
 use crate::bpf::*;
 use crate::error::{Error, Result};
-use crate::optimizer::{optimize_wide, targets, writes_a};
+use crate::optimizer::{never_accepts, optimize_wide, targets, writes_a};
 
 // ── Link type ────────────────────────────────────────────────────────────────
 
@@ -201,6 +208,17 @@ enum Work<'e> {
         entry_facts: Facts,
         x_writes_before: u64,
     },
+    /// The expression has been emitted for IPv4; the same again for ARP.
+    ArpLeg {
+        expr: &'e Expr,
+        not_ip4: Vec<Patch>,
+        entry_facts: Facts,
+    },
+    ArpDone {
+        ip4: Patches,
+        not_arp: Patch,
+        entry_facts: Facts,
+    },
 }
 
 // ── L4 protocol sets ──────────────────────────────────────────────────────────
@@ -339,6 +357,20 @@ struct GuardSet {
     /// Not a guard: past its ethertype guard, the expression starts by loading
     /// the L4 protocol number, which OR arms can share.
     l4_load: bool,
+    /// The packet is IPv4 or IPv6.
+    ip: bool,
+    /// The packet is IPv4, ARP or RARP: what `host` and `net` match (#140).
+    ip4_addr: bool,
+    /// Not a guard: the expression starts with an IPv4 `host` or `net`, so an
+    /// ethertype guard can go first without loading anything earlier.
+    ip4_addr_first: bool,
+    /// Not a guard: nothing but IPv4 `host`s and `net`s is tested, in any
+    /// combination.
+    only_ip4_addrs: bool,
+    /// Not a guard: the expression is an OR of such terms, none of them `src
+    /// and dst`, or one of them. Each may have `ip`, `arp` or `rarp` in front,
+    /// all the same: that is `ethertype`.
+    ip4_addr_list: bool,
     /// Not a guard: the expression contains an encapsulation keyword, so what
     /// follows it tests other headers.
     shifts: bool,
@@ -356,6 +388,13 @@ impl GuardSet {
         self.ethertype = self.ethertype.or(other.ethertype);
         self.l4 = self.l4.or(other.l4);
         self.port_prereqs = self.port_prereqs.or(other.port_prereqs);
+        self.ip |= other.ip;
+        self.ip4_addr |= other.ip4_addr;
+        // `host 1.2.3.4 and tcp` cannot match ARP.
+        if self.ip && self.ip4_addr {
+            self.ethertype = self.ethertype.or(Some(0x0800));
+        }
+        self.only_ip4_addrs &= other.only_ip4_addrs;
         // `tcp and port 80` needs the same prologue as `tcp port 80`.
         if let (Some(n), Some(set)) = (self.l4, self.port_prereqs) {
             if set.contains(n) {
@@ -378,6 +417,13 @@ impl GuardSet {
             l4_first: self.l4_first && other.l4_first,
             // Different ethertype guards would overwrite the shared load.
             l4_load: self.l4_load && other.l4_load && self.ethertype == other.ethertype,
+            ip: self.ip && other.ip,
+            ip4_addr: self.ip4_addr && other.ip4_addr,
+            ip4_addr_first: self.ip4_addr_first,
+            only_ip4_addrs: self.only_ip4_addrs && other.only_ip4_addrs,
+            ip4_addr_list: self.ip4_addr_list
+                && other.ip4_addr_list
+                && self.ethertype == other.ethertype,
             shifts: other.shifts,
         }
     }
@@ -423,10 +469,20 @@ fn required_guards(expr: &Expr, memo: &mut GuardMemo) -> GuardSet {
                 let r = done.pop().expect("operand");
                 let mut left = || done.pop().expect("left operand");
                 let g = match e {
-                    Expr::And(..) => left().union(r),
+                    Expr::And(l, _) => {
+                        // `arp host A`; the list flag of `r` with that ethertype.
+                        let list = r.ip4_addr_list && r.ethertype.is_none() && is_ip4_family(l);
+                        GuardSet {
+                            ip4_addr_list: list,
+                            ..left().union(r)
+                        }
+                    }
                     Expr::Or(..) => left().intersect(r),
                     // A negated check proves nothing about what its parent requires.
-                    _ => GuardSet::shifting(r.shifts),
+                    _ => GuardSet {
+                        only_ip4_addrs: r.only_ip4_addrs,
+                        ..GuardSet::shifting(r.shifts)
+                    },
                 };
                 memo.insert(e, g.clone());
                 done.push(g);
@@ -434,6 +490,12 @@ fn required_guards(expr: &Expr, memo: &mut GuardMemo) -> GuardSet {
         }
     }
     done.pop().expect("one result")
+}
+
+/// True for `ip`, `arp` and `rarp`, which `host` and `net` look into.
+fn is_ip4_family(expr: &Expr) -> bool {
+    use Proto::{Arp, Ip, Rarp};
+    matches!(expr, Expr::Primitive(Primitive::Proto(Ip | Arp | Rarp)))
 }
 
 /// What a protocol primitive tests: the ethertype it pins, if any, and the L4
@@ -460,16 +522,20 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
     match prim {
         Primitive::Proto(p) => (g.ethertype, g.l4) = proto_match(*p),
         Primitive::AnyIpProto(n) => g.l4 = Some(*n),
-        Primitive::Host { addr, .. } => {
-            g.ethertype = Some(match addr {
-                IpAddr::V4(_) => 0x0800,
-                IpAddr::V6(_) => 0x86dd,
-            });
+        Primitive::Host {
+            addr: IpAddr::V4(_),
+            dir,
         }
-        Primitive::Net { .. } | Primitive::IpBroadcast | Primitive::IpMulticast => {
+        | Primitive::Net { dir, .. } => {
+            g.ip4_addr = true;
+            g.ip4_addr_first = true;
+            g.only_ip4_addrs = true;
+            g.ip4_addr_list = *dir != Dir::SrcAndDst;
+        }
+        Primitive::IpBroadcast | Primitive::IpMulticast => {
             g.ethertype = Some(0x0800);
         }
-        Primitive::Net6 { .. } | Primitive::Ip6Multicast => {
+        Primitive::Host { .. } | Primitive::Net6 { .. } | Primitive::Ip6Multicast => {
             g.ethertype = Some(0x86dd);
         }
         Primitive::Port { proto, .. } | Primitive::PortRange { proto, .. } => {
@@ -490,6 +556,8 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         | Primitive::Inbound
         | Primitive::Outbound => {}
     }
+    g.ip =
+        matches!(g.ethertype, Some(0x0800 | 0x86dd)) || g.l4.is_some() || g.port_prereqs.is_some();
     g.l4_first = g.l4.is_some();
     // 44 is the fragment header itself: `emit_l4` does not look through it.
     g.l4_load = g.l4.is_some_and(|n| n != 44);
@@ -657,14 +725,74 @@ impl Codegen {
         let mut guards = GuardMemo::new();
         while let Some(step) = work.pop() {
             match step {
+                Work::Emit(e) if self.wants_arp_leg(required_guards(e, &mut guards)) => {
+                    // Nothing in `e` but IPv4 addresses, which ARP and RARP
+                    // carry too, elsewhere: test the ethertype once, then all
+                    // of `e` at either place.
+                    let entry_facts = self.facts.clone();
+                    let not_ip4 = self.emit_ethertype(0x0800)?.failure;
+                    self.facts.ethertype = Some(0x0800);
+                    work.push(Work::ArpLeg {
+                        expr: e,
+                        not_ip4,
+                        entry_facts,
+                    });
+                    work.push(Work::Emit(e));
+                }
+                Work::ArpLeg {
+                    expr,
+                    not_ip4,
+                    entry_facts,
+                } => {
+                    let mut ip4 = done.pop().expect("IPv4 leg");
+                    ip4.success.push(Patch::Ja(self.push(Insn::ja(0))));
+                    self.resolve_all(not_ip4, self.insns.len());
+                    // Cannot fail: there is an ethertype.
+                    self.load_ip_version(&mut Vec::new());
+                    let is_arp = Patch::Jt(self.push(Insn::jeq_k(0x0806, 0, 0)));
+                    let not_arp = self.eq(0x8035);
+                    self.resolve(is_arp, self.insns.len());
+                    // Or RARP: the addresses are at the same offsets.
+                    self.facts.ethertype = Some(0x0806);
+                    work.push(Work::ArpDone {
+                        ip4,
+                        not_arp,
+                        entry_facts,
+                    });
+                    work.push(Work::Emit(expr));
+                }
+                Work::ArpDone {
+                    ip4,
+                    not_arp,
+                    entry_facts,
+                } => {
+                    let mut p = done.pop().expect("ARP leg");
+                    p.success = concat(p.success, ip4.success);
+                    p.failure = concat(p.failure, ip4.failure);
+                    p.failure.push(not_arp);
+                    // Either leg only loaded A, and proved nothing they share.
+                    self.facts = entry_facts;
+                    done.push(p);
+                }
+                Work::Emit(e) if required_guards(e, &mut guards).ip4_addr_list => {
+                    let et = required_guards(e, &mut guards).ethertype;
+                    done.push(self.emit_ip4_addr_list(e, et)?);
+                }
                 Work::Emit(Expr::Primitive(p)) => done.push(self.emit_primitive(p)?),
                 Work::Emit(e @ Expr::And(left, right)) => {
-                    let hoist_failure = if required_guards(left, &mut guards).l4_first {
+                    let first = required_guards(left, &mut guards);
+                    let hoist_failure = if first.l4_first {
                         let mut g = required_guards(e, &mut guards);
                         // The port prologue replaces a single protocol check;
                         // the arms of `(tcp or udp) and port 53` still need theirs.
                         g.port_prereqs = g.port_prereqs.filter(|_| g.l4.is_some());
                         self.emit_hoist(g)?
+                    } else if first.ip4_addr_first {
+                        let ethertype = required_guards(e, &mut guards).ethertype;
+                        self.emit_hoist(GuardSet {
+                            ethertype,
+                            ..GuardSet::default()
+                        })?
                     } else {
                         Vec::new()
                     };
@@ -811,7 +939,8 @@ impl Codegen {
     /// their failure patches, which join the expression's failure list.
     fn emit_hoist(&mut self, guards: GuardSet) -> Result<Vec<Patch>> {
         let mut failure = Vec::new();
-        if let Some(et) = guards.ethertype {
+        let ip4 = guards.ip4_addr && !self.may_be_arp();
+        if let Some(et) = guards.ethertype.or(ip4.then_some(0x0800)) {
             failure.extend(self.emit_ethertype(et)?.failure);
         }
         if let Some(set) = guards.port_prereqs {
@@ -832,10 +961,10 @@ impl Codegen {
             Primitive::Proto(p) => self.emit_proto(*p),
             Primitive::AnyIpProto(n) => self.emit_l4(*n),
             Primitive::Host { addr, dir } => match *addr {
-                IpAddr::V4(a) => self.emit_ip4(a.into(), None, *dir),
+                IpAddr::V4(a) => self.emit_ip4_addr(a.into(), u32::MAX, *dir),
                 IpAddr::V6(a) => self.emit_ip6(a, 128, *dir),
             },
-            Primitive::Net { net, dir } => self.emit_ip4(net.addr.into(), Some(net.mask), *dir),
+            Primitive::Net { net, dir } => self.emit_ip4_addr(net.addr.into(), net.mask, *dir),
             Primitive::Net6 { net, dir } => self.emit_ip6(net.addr, net.prefix_len, *dir),
             Primitive::Port { port, dir, proto } => self.emit_port(*port, *dir, *proto),
             Primitive::PortRange { lo, hi, dir, proto } => {
@@ -844,8 +973,8 @@ impl Codegen {
             Primitive::EtherHost { addr, dir } => self.emit_ether_host(addr, *dir),
             Primitive::EtherProto(et) => self.emit_ethertype(*et as u32),
             Primitive::EtherMulticast => self.emit_ether_multicast(),
-            Primitive::IpBroadcast => self.emit_ip4(u32::MAX, None, Dir::Dst),
-            Primitive::IpMulticast => self.emit_ip4(0xe000_0000, Some(0xf000_0000), Dir::Dst),
+            Primitive::IpBroadcast => self.emit_ip4_dst(u32::MAX, u32::MAX),
+            Primitive::IpMulticast => self.emit_ip4_dst(0xe000_0000, 0xf000_0000),
             Primitive::Ip6Multicast => self.emit_ip6_multicast(),
             Primitive::Vlan { id } => self.emit_vlan(*id),
             Primitive::Mpls { label } => self.emit_mpls(*label),
@@ -934,9 +1063,8 @@ impl Codegen {
             return unsupported("unsupported protocol over mpls");
         }
         if self.ether_proto_offset().is_none() && !is_ip {
-            return unsupported(format!(
-                "ethertype 0x{et:04x} cannot be matched on RawIp captures"
-            ));
+            // Never true on RawIp, as in libpcap: `ip or arp` is `ip` (#140).
+            return Ok(Patch::Ja(self.push(Insn::ja(0))).into());
         }
         let mut p = Patches::default();
         let (v4, v6) = self.load_ip_version(&mut p.failure);
@@ -1035,17 +1163,104 @@ impl Codegen {
 
     // ── host / network ────────────────────────────────────────────────────────
 
-    /// Match an IPv4 address, under `mask` if there is one.
-    fn emit_ip4(&mut self, addr: u32, mask: Option<u32>, dir: Dir) -> Result<Patches> {
-        let p = self.emit_ethertype(0x0800)?;
+    /// True if the path does not rule out ARP and RARP.
+    fn may_be_arp(&self) -> bool {
+        self.ether_proto_offset().is_some()
+            && self.facts.l4.is_none()
+            && !matches!(self.facts.ethertype, Some(0x0800 | 0x86dd))
+    }
+
+    /// True for an expression to emit once for IPv4 and once for ARP.
+    fn wants_arp_leg(&self, guards: GuardSet) -> bool {
+        guards.only_ip4_addrs
+            && guards.ip4_addr
+            && self.may_be_arp()
+            && !matches!(self.facts.ethertype, Some(0x0806 | 0x8035))
+    }
+
+    /// Check the ethertype unless the path has, and return the offsets of the
+    /// source and destination IPv4 addresses under it.
+    fn ip4_addr_offsets(&mut self, et: Option<u32>) -> Result<(Patches, (u32, u32))> {
+        let et = et.or(self.facts.ethertype);
+        let et = et
+            .filter(|et| matches!(et, 0x0806 | 0x8035))
+            .unwrap_or(0x0800);
+        let p = self.emit_ethertype(et)?;
         let net = self.net_offset();
-        Ok(self.check_dir(p, (net + 12, net + 16), dir, |cg, off| {
-            cg.push(Insn::ldw_abs(off));
-            if let Some(mask) = mask {
-                cg.push(Insn::and_k(mask));
-            }
-            vec![cg.eq(addr & mask.unwrap_or(u32::MAX))]
+        let offsets = match et {
+            0x0800 => (net + 12, net + 16),
+            _ => (net + 14, net + 24), // sender, target
+        };
+        Ok((p, offsets))
+    }
+
+    /// Fail unless the word at `off` is `addr` under `mask`. As in libpcap, an
+    /// empty mask loads nothing, so a truncated packet matches too (#208).
+    fn emit_ip4_word(&mut self, off: u32, addr: u32, mask: u32) -> Option<Patch> {
+        if mask == 0 {
+            return None;
+        }
+        self.push(Insn::ldw_abs(off));
+        if mask != u32::MAX {
+            self.push(Insn::and_k(mask));
+        }
+        Some(self.eq(addr & mask))
+    }
+
+    /// Match an IPv4 address in an IPv4, ARP or RARP packet, whichever the
+    /// path has established (see [`Self::wants_arp_leg`]).
+    fn emit_ip4_addr(&mut self, addr: u32, mask: u32, dir: Dir) -> Result<Patches> {
+        let (p, offsets) = self.ip4_addr_offsets(None)?;
+        Ok(self.check_dir(p, offsets, dir, |cg, off| {
+            cg.emit_ip4_word(off, addr, mask).into_iter().collect()
         }))
+    }
+
+    /// Match the destination address of an IPv4 packet.
+    fn emit_ip4_dst(&mut self, addr: u32, mask: u32) -> Result<Patches> {
+        let mut p = self.emit_ethertype(0x0800)?;
+        let off = self.net_offset() + 16;
+        p.failure.extend(self.emit_ip4_word(off, addr, mask));
+        Ok(p)
+    }
+
+    /// Emit an expression with [`GuardSet::ip4_addr_list`] set. In each run of
+    /// terms with one direction and no mask, every source address goes first,
+    /// then every destination, so that a term costs no loads. That is the order
+    /// libpcap's optimizer arrives at, which decides the verdict on a packet
+    /// that ends between the two.
+    fn emit_ip4_addr_list(&mut self, list: &Expr, et: Option<u32>) -> Result<Patches> {
+        let mut terms = Vec::new();
+        let mut todo = vec![list];
+        while let Some(e) = todo.pop() {
+            match e {
+                Expr::Or(l, r) => todo.extend([&**r, &**l]),
+                Expr::And(_, addr) => todo.push(addr),
+                Expr::Primitive(Primitive::Host {
+                    addr: IpAddr::V4(a),
+                    dir,
+                }) => terms.push((u32::from(*a), u32::MAX, *dir)),
+                Expr::Primitive(Primitive::Net { net, dir }) => {
+                    terms.push((net.addr.into(), net.mask, *dir))
+                }
+                _ => unreachable!("not a list of IPv4 addresses"),
+            }
+        }
+        let (mut p, (src, dst)) = self.ip4_addr_offsets(et)?;
+        if terms.iter().any(|&(_, mask, _)| mask == 0) {
+            return Ok(p);
+        }
+        for run in terms.chunk_by(|a, b| a.1 == u32::MAX && (a.1, a.2) == (b.1, b.2)) {
+            for (off, other) in [(src, Dir::Dst), (dst, Dir::Src)] {
+                for &(addr, mask, _) in run.iter().filter(|(_, _, dir)| *dir != other) {
+                    let next = self.emit_ip4_word(off, addr, mask);
+                    p.success.push(Patch::Ja(self.push(Insn::ja(0))));
+                    self.resolve_all(next.into_iter().collect(), self.insns.len());
+                }
+            }
+        }
+        p.failure.push(Patch::Ja(self.push(Insn::ja(0))));
+        Ok(p)
     }
 
     /// Match the first `prefix_len` bits of an IPv6 address, 16 at a time.
@@ -1482,6 +1697,11 @@ pub(crate) fn generate(expr: &Expr, link: LinkType) -> Result<Vec<Insn>> {
     // Resolve all pending patches.
     cg.resolve_all(patches.success, accept_idx);
     cg.resolve_all(patches.failure, drop_idx);
+
+    if never_accepts(&cg.insns, &cg.targets) {
+        // libpcap's error for `src host A and B` or `tcp and udp`.
+        return unsupported("expression rejects all packets");
+    }
 
     // Every patch must be resolved by now: the passes renumber jump targets,
     // then lay them out as offsets.

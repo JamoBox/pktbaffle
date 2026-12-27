@@ -39,6 +39,9 @@
 //! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
+//! | `tcp host X`, `ip port N`, ... | Accepted as `tcp and host X` | libpcap: "'tcp' modifier applied to host" |
+//! | `vlan (5)`, `mpls (5)`, `pppoes (5)` | `Err(ParseError)` | Write the number without parentheses |
+//! | filters that never match | `Err(CodegenError)` | "expression rejects all packets", as in libpcap, but each finds a few that the other compiles |
 //! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
 
 use pktbaffle::{compile, LinkType, Target};
@@ -994,7 +997,7 @@ mod optimization_budgets {
 
     #[test]
     fn net_ipv4_budget() {
-        assert!(insn_count("net 192.168.0.0/16") <= 16);
+        assert!(insn_count("net 192.168.0.0/16") <= 18); // libpcap 1.10.3: 18, with ARP
     }
 
     #[test]
@@ -1206,6 +1209,38 @@ fn short_dotted_host_and_net_accepted() {
 #[test]
 fn short_dotted_address_without_qualifier_rejected() {
     assert!(try_eth("10.1").is_err(), "libpcap: syntax error");
+}
+
+// ── Inherited qualifiers and lists of ids (#137, #167) ───────────────────────
+// Accepted by libpcap 1.10.3; tests/integration.rs has what they mean, and what
+// it rejects.
+
+#[test]
+fn inherited_qualifiers_accepted_on_both_targets() {
+    for f in [
+        "src host 1.2.3.4 or 1.2.3.5",
+        "port 80 or 443",
+        "tcp dst port 80 or 443",
+        "net 10.0.0.0/8 or 192.168.0.0/16",
+        "ether src aa:bb:cc:dd:ee:ff or 11:22:33:44:55:66",
+        "host (1.2.3.4 or 1.2.3.5)",
+        "tcp dst port (80 or 443)",
+        "port (80)",
+        "net (10.0.0.0/8 or 192.168.0.0/16)",
+        "ip proto (6 or 17)",
+        "ip proto (6)",
+        "ip protochain (6)",
+        "ether proto (0x800)",
+        "portrange (80-90 or 100-110)",
+        "ether host (aa:bb:cc:dd:ee:ff or 11:22:33:44:55:66)",
+        "host (not 1.2.3.4)",
+        "arp src net 10.0.0.0/8 or 11.0.0.0/8",
+        "rarp dst host 1.2.3.4",
+    ] {
+        eth(f);
+        compile(f, LinkType::Ethernet, Target::Extended)
+            .unwrap_or_else(|e| panic!("compile({f:?}, Extended) failed: {e}"));
+    }
 }
 
 // ── Digit-first IPv6 with an embedded IPv4 tail (#192) ───────────────────────

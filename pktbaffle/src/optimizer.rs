@@ -20,8 +20,8 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::bpf::{
-    Insn, BPF_ABS, BPF_IND, BPF_JA, BPF_JMP, BPF_LD, BPF_LDX, BPF_MEM, BPF_MISC, BPF_RET, BPF_ST,
-    BPF_STX, BPF_TXA,
+    Insn, BPF_ABS, BPF_ALU, BPF_IND, BPF_JA, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_LDX, BPF_MEM,
+    BPF_MISC, BPF_RET, BPF_ST, BPF_STX, BPF_TXA, BPF_X,
 };
 
 /// How many scratch slots, from `M[0]` up, programs may use: the eBPF backend
@@ -102,9 +102,7 @@ fn is_packet_load(insn: Insn) -> bool {
 /// True if executing `insn` writes the accumulator.
 pub(crate) fn writes_a(insn: Insn) -> bool {
     let class = insn.code & 0x07;
-    class == BPF_LD
-        || class == crate::bpf::BPF_ALU
-        || (class == BPF_MISC && (insn.code & 0xf8) == BPF_TXA)
+    class == BPF_LD || class == BPF_ALU || (class == BPF_MISC && (insn.code & 0xf8) == BPF_TXA)
 }
 
 /// Retarget every jump that lands on a `ja` to the `ja`'s final destination:
@@ -192,14 +190,95 @@ fn number_values(insns: &[Insn], targets: &[[usize; 2]]) -> (Vec<u32>, Vec<bool>
     (numbers, redundant)
 }
 
+/// True if no packet can reach a `ret` of anything but 0, because every way
+/// there needs one value to equal two constants, or passes and fails the same
+/// test. libpcap rejects such a filter ("expression rejects all packets").
+///
+/// Follows each path in turn. ponytail: gives up, returning false, after a
+/// number of steps linear in the program length; an unsatisfiable filter with
+/// many alternatives then compiles to a program that never matches.
+pub(crate) fn never_accepts(insns: &[Insn], targets: &[[usize; 2]]) -> bool {
+    // Numbers for values, as in `number_values`, but along one path. 0 and 1
+    // are what A and X hold on entry.
+    let mut numbers: HashMap<(u16, u32, u32), u32> = HashMap::new();
+    let mut last = 1;
+    // Outcomes of the tests on the current path: the number of A, the test.
+    let mut known: Vec<(u32, Insn, bool)> = Vec::new();
+    // Where to go on: instruction, `[A, X]`, and how many entries of `known`
+    // are on the path there, plus one to add.
+    let mut todo = vec![(0, [0, 1], 0, None)];
+    let mut steps = 64 * insns.len() + (1 << 16);
+    while let Some((mut i, mut regs, len, entry)) = todo.pop() {
+        known.truncate(len);
+        known.extend(entry);
+        while let Some(&insn) = insns.get(i) {
+            let Some(left) = steps.checked_sub(1 + known.len()) else {
+                return false;
+            };
+            steps = left;
+            let class = insn.code & 0x07;
+            if class == BPF_RET {
+                if insn.k != 0 {
+                    return false;
+                }
+                break;
+            }
+            let [a, x] = regs;
+            let to_a = writes_a(insn);
+            if class == BPF_MISC {
+                regs = [regs[to_a as usize]; 2];
+            } else if to_a || class == BPF_LDX {
+                let mode = insn.code & 0xe0;
+                let base = match class {
+                    BPF_ALU if insn.code & BPF_X == 0 => Some(a),
+                    BPF_LD if mode == BPF_IND => Some(x),
+                    BPF_LD if mode == BPF_ABS && insn.k >= ANCILLARY => None,
+                    BPF_LD | BPF_LDX if mode != BPF_MEM => Some(0),
+                    _ => None,
+                };
+                last += 1;
+                regs[!to_a as usize] = match base {
+                    Some(base) => *numbers.entry((insn.code, insn.k, base)).or_insert(last),
+                    None => last,
+                };
+            }
+            let [jt, jf] = targets[i];
+            if !is_cond_jump(insn) {
+                i = jt;
+                continue;
+            }
+            // Only tests against a constant are followed.
+            let test = Insn::stmt(insn.code, insn.k);
+            let is_k = insn.code & BPF_X == 0;
+            let is_eq = |test: Insn| test.code == BPF_JMP | BPF_JEQ | BPF_K;
+            let outcome = known.iter().find_map(|&(value, t, taken)| {
+                if !is_k || value != a {
+                    None
+                } else if t == test {
+                    Some(taken)
+                } else {
+                    (taken && is_eq(t) && is_eq(test)).then_some(false)
+                }
+            });
+            if outcome.is_none() {
+                let entry = |taken| is_k.then_some((a, test, taken));
+                todo.push((jf, regs, known.len(), entry(false)));
+                known.extend(entry(true));
+            }
+            i = if outcome.unwrap_or(true) { jt } else { jf };
+        }
+    }
+    true
+}
+
 /// Read a packet field that is loaded again after A was overwritten from
 /// scratch memory. Each load is about 9 to 14 instructions once Linux has
 /// expanded the program, which it charges to the socket (#265).
 ///
 /// Rewrites those loads in `insns` and returns, for every other load of the
-/// same field, the slot to store it in, if it is read from there. A load is only rewritten if the field
-/// was loaded on every path to it, so none is moved, and a truncated packet
-/// fails at the same point as before.
+/// same field, the slot to store it in, if it is read from there. A load is
+/// only rewritten if the field was loaded on every path to it, so none is
+/// moved, and a truncated packet fails at the same point as before.
 fn cache_loads(
     insns: &mut [Insn],
     targets: &[[usize; 2]],
@@ -257,11 +336,22 @@ fn cache_loads(
 
     reuses.retain(|(_, at)| !at.is_empty());
     reuses.sort_by_key(|(_, at)| Reverse(at.len()));
-    for ((bit, at), slot) in reuses.into_iter().zip(free) {
+    // Jumps only go forward, so a field needs its slot from its first load to
+    // its last reuse, and fields can share one if those do not overlap. The
+    // source and destination of IPv4 and of ARP share two that way (#140).
+    let mut busy: Vec<(u32, usize, usize)> = Vec::new();
+    for (bit, at) in reuses {
+        let (from, to) = (loads[bit][0], at[at.len() - 1]);
+        let overlaps = |slot| (busy.iter()).any(|&(s, f, t)| s == slot && f <= to && from <= t);
+        let Some(&slot) = free.iter().find(|&&slot| !overlaps(slot)) else {
+            continue;
+        };
+        busy.push((slot, from, to));
         for i in at {
             insns[i] = Insn::stmt(BPF_LD | BPF_MEM, slot);
         }
-        for &i in &loads[bit] {
+        // A later load has no reuse, and may find the slot taken.
+        for &i in loads[bit].iter().filter(|&&i| i < to) {
             stores[i] = Some(slot);
         }
     }
@@ -440,6 +530,53 @@ mod tests {
         // Don't dedup here — the second ldh is needed after a jump.
         // Just verify the function doesn't crash.
         dedup_loads(&mut insns);
+    }
+
+    #[test]
+    fn never_accepts_follows_values_along_paths() {
+        let never = |insns: &[Insn]| {
+            let to: Vec<_> = (0..)
+                .zip(insns)
+                .map(|(i, &insn)| targets(i, insn))
+                .collect();
+            never_accepts(insns, &to)
+        };
+        let (ldh, jeq) = (Insn::ldh_abs(12), |k, jf| Insn::jeq_k(k, 0, jf));
+        // One value cannot be both, even if it is loaded again.
+        assert!(never(&[
+            ldh,
+            jeq(1, 2),
+            jeq(2, 1),
+            ret_accept(),
+            ret_drop()
+        ]));
+        assert!(never(&[
+            ldh,
+            jeq(1, 3),
+            ldh,
+            jeq(2, 1),
+            ret_accept(),
+            ret_drop()
+        ]));
+        // Two fields can, and so can a value after arithmetic.
+        let other = Insn::ldh_abs(14);
+        assert!(!never(&[
+            ldh,
+            jeq(1, 3),
+            other,
+            jeq(2, 1),
+            ret_accept(),
+            ret_drop()
+        ]));
+        let and = Insn::and_k(2);
+        assert!(!never(&[
+            ldh,
+            jeq(3, 3),
+            and,
+            jeq(2, 1),
+            ret_accept(),
+            ret_drop()
+        ]));
     }
 
     #[test]
