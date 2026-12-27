@@ -1482,7 +1482,7 @@ fn ip_and_transport_byte_accesses_accept_and_reject() {
                 "tcp[13] & 2 != 0",
                 "udp[0:2] = 53",
                 "icmp[0] = 8",
-                "tcp[0:2] > udp[2:2]",
+                "tcp[0:2] > tcp[2:2]",
             ] {
                 compile(f, link, target).unwrap_or_else(|e| panic!("{f:?} {link:?}: {e}"));
             }
@@ -1493,6 +1493,8 @@ fn ip_and_transport_byte_accesses_accept_and_reject() {
                 "udp[] = 0",
                 "tcp[13] &",
                 "icmp[0] =",
+                // No packet is both: "expression rejects all packets".
+                "tcp[0:2] > udp[2:2]",
             ] {
                 assert!(compile(f, link, target).is_err(), "{f:?} {link:?}");
             }
