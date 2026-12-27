@@ -61,8 +61,8 @@
 //!    backend tracks facts proven on the fall-through path (ethertype,
 //!    protocol, transport offset) so compound filters check each guard once.
 //! 4. **Optimize** ([`optimizer::optimize`], classic BPF only) — thread
-//!    jumps through `ja` trampolines, drop redundant loads, and remove
-//!    unreachable instructions.
+//!    jumps through `ja` trampolines, drop redundant loads, remove
+//!    unreachable instructions, and lay out the final jump offsets.
 //!
 //! You can stop after any stage if you only need the intermediate
 //! representation. [`parse`] is a convenience wrapper for steps 1–2.

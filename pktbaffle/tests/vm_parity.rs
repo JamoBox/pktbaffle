@@ -1794,3 +1794,174 @@ fn proto_44_matches_the_fragment_header() {
         }
     }
 }
+// ── Filters longer than a conditional jump reaches (#151) ────────────────────
+// jt / jf are 8 bits, so far targets go through a `ja`; these filters used to
+// fail with "too complex". Verdicts are libpcap 1.10.3's (pcap_compile +
+// bpf_filter on the same bytes; DLT_EN10MB, DLT_RAW, DLT_LINUX_SLL).
+
+const ALL_LINKS: &[LinkType] = &[LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll];
+
+/// `term(1) op term(2) op ... op term(n)`.
+fn list(n: u32, op: &str, term: impl Fn(u32) -> String) -> String {
+    let terms: Vec<_> = (1..=n).map(term).collect();
+    terms.join(&format!(" {op} "))
+}
+
+/// Every jump of `filter` stays inside the program, and it gives each Ethernet
+/// frame, re-framed for the link type, the stated verdict.
+fn check_list(links: &[LinkType], filter: &str, frames: &[(Vec<u8>, bool)]) {
+    for &link in links {
+        let prog = compile(filter, link, Target::Classic)
+            .unwrap_or_else(|e| panic!("{link:?} {filter:.60}: {e}"));
+        let insns = prog.instructions();
+        for (i, insn) in insns.iter().enumerate() {
+            let far = match insn.code {
+                0x05 => 1 + insn.k as usize,
+                c if c & 0x07 == 0x05 => 1 + insn.jt.max(insn.jf) as usize,
+                _ => 0,
+            };
+            assert!(i + far < insns.len(), "insn {i}");
+        }
+        for (n, (frame, want)) in frames.iter().enumerate() {
+            let pkt = match link {
+                LinkType::Ethernet => frame.clone(),
+                LinkType::RawIp => frame[14..].to_vec(),
+                LinkType::LinuxSll => [&[0; 14], &frame[12..]].concat(),
+            };
+            let got = pktbaffle::vm::run(insns, &pkt);
+            assert_eq!(got, *want, "{link:?} frame {n}: {filter:.60}");
+        }
+    }
+}
+
+#[test]
+fn long_host_lists() {
+    let ip = |i: u32| [10, 0, (i >> 8) as u8, i as u8];
+    for n in [52, 100, 1000] {
+        let f = list(n, "or", |i| format!("host 10.0.{}.{}", i >> 8, i & 255));
+        let frames = [
+            (tcp(ip(1), IP_A, 1, 2), true),
+            (tcp(IP_A, ip(1), 1, 2), true),
+            (tcp(IP_A, ip(n / 2), 1, 2), true),
+            (udp(ip(n), IP_A, 1, 2), true),
+            (tcp(IP_A, ip(n), 1, 2), true),
+            (tcp(ip(n + 1), IP_A, 1, 2), false),
+            (tcp(IP_A, IP_C, 1, 2), false),
+        ];
+        check_list(ALL_LINKS, &f, &frames);
+        // The same list behind `not`, and as one operand of an `and`.
+        let inverted = frames.clone().map(|(p, want)| (p, !want));
+        check_list(ALL_LINKS, &format!("not ({f})"), &inverted);
+        let and = frames.map(|(p, want)| (p.clone(), want && p[23] == IPPROTO_UDP));
+        check_list(ALL_LINKS, &format!("udp and ({f})"), &and);
+    }
+}
+
+#[test]
+fn long_port_and_net_lists() {
+    let frame = |port| tcp(IP_A, IP_C, 5000, port);
+    let ports = list(100, "or", |i| format!("port {i}"));
+    check_list(
+        ALL_LINKS,
+        &ports,
+        &[
+            (frame(1), true),
+            (udp(IP_A, IP_C, 50, 5000), true),
+            (frame(100), true),
+            (frame(101), false),
+            (eth_ipv4_icmp(IP_A, IP_C, 8, 0), false),
+        ],
+    );
+    let not_ports = list(30, "and", |i| format!("not port {}", 1000 + i));
+    check_list(
+        ALL_LINKS,
+        &not_ports,
+        &[
+            (frame(1001), false),
+            (udp(IP_A, IP_C, 1015, 5000), false),
+            (frame(1030), false),
+            (frame(1031), true),
+            (eth_ipv4_icmp(IP_A, IP_C, 8, 0), true),
+        ],
+    );
+    let nets = list(37, "or", |i| format!("net 10.{i}.0.0/16"));
+    check_list(
+        ALL_LINKS,
+        &nets,
+        &[
+            (tcp([10, 1, 2, 3], IP_A, 1, 2), true),
+            (tcp(IP_A, [10, 18, 2, 3], 1, 2), true),
+            (tcp(IP_A, [10, 37, 2, 3], 1, 2), true),
+            (tcp(IP_A, [10, 38, 2, 3], 1, 2), false),
+        ],
+    );
+}
+
+#[test]
+fn long_ipv6_host_list() {
+    let ip = |i: u8| {
+        let mut a = IPV6_A;
+        a[15] = i;
+        a
+    };
+    let f = list(16, "or", |i| format!("host 2001:db8::{i:x}"));
+    let frames = [
+        (eth_ipv6_tcp(ip(1), ip(99), 1, 2, 0), true),
+        (eth_ipv6_tcp(ip(99), ip(8), 1, 2, 0), true),
+        (eth_ipv6_tcp(ip(99), ip(16), 1, 2, 0), true),
+        (eth_ipv6_tcp(ip(99), ip(17), 1, 2, 0), false),
+        (tcp(IP_A, IP_C, 1, 2), false),
+    ];
+    check_list(ALL_LINKS, &f, &frames);
+}
+
+#[test]
+fn long_lists_that_only_overflow_before_optimization() {
+    let eth = &[LinkType::Ethernet];
+
+    let src_hosts = |n| list(n, "or", |i| format!("src host 10.0.0.{i}"));
+    let from = |i| tcp([10, 0, 0, i], IP_A, 1, 2);
+    let frames = [
+        (from(1), true),
+        (from(60), true),
+        (from(120), true),
+        (from(121), false),
+    ];
+    check_list(eth, &src_hosts(120), &frames);
+    let prog = compile(&src_hosts(86), LinkType::Ethernet, Target::Classic).unwrap();
+    assert!(prog.len() < 100, "{} insns", prog.len());
+
+    let proto = |n| {
+        let mut p = from(1);
+        p[23] = n;
+        p
+    };
+    let frames = [
+        (proto(1), true),
+        (proto(60), true),
+        (proto(120), true),
+        (proto(121), false),
+    ];
+    check_list(eth, &list(120, "or", |i| format!("ip proto {i}")), &frames);
+
+    let mac = |i| eth_ipv4_tcp(MAC_B, [2, 0, 0, 0, 0, i], IP_A, IP_C, 1, 2, 0, 0);
+    let frames = [
+        (mac(1), true),
+        (mac(100), true),
+        (mac(200), true),
+        (mac(201), false),
+    ];
+    let f = list(200, "or", |i| format!("ether src 02:00:00:00:00:{i:02x}"));
+    check_list(eth, &f, &frames);
+
+    // Thresholds 999 down to 800: longer packets match earlier arms.
+    let len = |n: usize| eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_C, 1, 2, 0, n - 54);
+    let frames = [
+        (len(1000), true),
+        (len(900), true),
+        (len(801), true),
+        (len(800), false),
+    ];
+    let f = list(200, "or", |i| format!("len > {}", 1000 - i));
+    check_list(eth, &f, &frames);
+}

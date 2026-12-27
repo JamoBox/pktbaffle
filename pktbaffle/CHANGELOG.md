@@ -235,6 +235,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `src host 1.2.3.4` no longer read IPv6 headers, `ip6` filters compile, and
   `port N` matches IPv6. The parser returns the new `Primitive::AnyIpProto` for
   `proto N`, `esp`, `ah` and `pim`; `Proto::Num` keeps its IPv4-only meaning.
+- **Long classic BPF filters no longer fail with "too complex"** (#151). A
+  conditional jump in classic BPF reaches 255 instructions, and any jump past
+  that, measured before optimisation, was an error: 52 OR-ed hosts, 8 IPv6
+  hosts, 49 ports or 255 repeats of `tcp or`. Far targets now go through a
+  `ja`, as in libpcap 1.10.3, so the only limit left is the kernel's 4096
+  instructions (`BPF_MAXINSNS`): about 1019 hosts, 1016 ports or 127 IPv6
+  hosts on Ethernet. Programs that already compiled are unchanged, except that
+  some with long `!` chains or `not` lists lose a few leftover `ja`s.
 
 ### Added
 
