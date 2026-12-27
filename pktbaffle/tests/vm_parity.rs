@@ -448,6 +448,44 @@ fn tcp_rst_flag() {
     assert!(!run_filter("tcp[13] & 0x04 != 0", &syn));
 }
 
+/// Byte accesses need their header to be there, as in libpcap (#131): `ip` /
+/// `ip6` the IP version; `tcp`, `udp` and `icmp` IPv4, the protocol and not a
+/// later fragment. Otherwise `tcp[13]` reads IPv6 address bytes as TCP flags.
+/// Verdicts are from libpcap 1.10.3.
+#[test]
+fn byte_access_requires_its_header() {
+    // An ACK whose source address has 0x02 where `tcp[13]` lands if X is 0.
+    let src = [0x20, 0x01, 0x0d, 0xb8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_ack = eth_ipv6_tcp(src, IPV6_B, 1234, 80, 0x10);
+    let syn = tcp(IP_A, IP_B, 1234, 80);
+    let mut later_frag = syn.clone();
+    later_frag[21] = 1;
+    let mut udp_syn = syn.clone();
+    udp_syn[23] = IPPROTO_UDP;
+    let arp = eth_arp(IP_A, IP_B);
+    // Which of [v6_ack, syn, later_frag, udp_syn, arp] each filter matches.
+    let pkts = [&v6_ack, &syn, &later_frag, &udp_syn, &arp];
+    for (filter, want) in [
+        ("tcp and tcp[13] & 2 != 0", [0, 1, 0, 0, 0]),
+        ("tcp[13] & 2 != 0", [0, 1, 0, 0, 0]),
+        ("not tcp[13] & 2 != 0", [1, 0, 1, 1, 1]),
+        ("udp[13] & 2 != 0", [0, 0, 0, 1, 0]),
+        ("icmp[13] & 2 != 0", [0, 0, 0, 0, 0]),
+        ("tcp and ip[8] = 32", [0, 0, 0, 0, 0]),
+        ("proto 6 and ip[8] = 64", [0, 1, 1, 0, 0]),
+        ("ip[0] >= 0", [0, 1, 1, 1, 0]),
+        ("ip6[0] >= 0", [1, 0, 0, 0, 0]),
+        ("tcp and ip6[6] = 6", [1, 0, 0, 0, 0]),
+        ("tcp[0:2] < tcp[2:2]", [0, 0, 0, 0, 0]),
+        ("tcp[0:2] > tcp[2:2]", [0, 1, 0, 0, 0]),
+        ("tcp[13] < ip[8]", [0, 1, 0, 0, 0]),
+        ("ether[12] < ip[8]", [0, 1, 1, 1, 0]),
+    ] {
+        let got = pkts.map(|p| run_filter(filter, p) as i32);
+        assert_eq!(got, want, "{filter}");
+    }
+}
+
 // ── Named flag constants ──────────────────────────────────────────────────────
 
 #[test]
@@ -1661,19 +1699,19 @@ fn compiled_programs_contain_only_valid_opcodes() {
 
 // ── Classic programs are capped at BPF_MAXINSNS (4096) insns (#203) ─────────
 // A filter that compiles to exactly 4096 insns still runs correctly in the VM.
-// Hand-derived: `ip[0]` of the test frames is 0x45, so `ip[0] + 1 * n` equals
+// Hand-derived: `ether[14]` of the test frames is 0x45, so `n` times `+1` gives
 // `0x45 + n` and (via the 8-bit `ldb`) never wraps.
 
 #[test]
 fn program_of_exactly_4096_insns_runs() {
     use pktbaffle::bpf::BPF_MAXINSNS;
 
-    let overhead = compile("ip[0]+1 = 0", LinkType::Ethernet, Target::Classic)
+    let overhead = compile("ether[14]+1 = 0", LinkType::Ethernet, Target::Classic)
         .unwrap()
         .len()
         - 1;
     let n = BPF_MAXINSNS - overhead;
-    let f = format!("ip[0]{} = {}", "+1".repeat(n), 0x45 + n);
+    let f = format!("ether[14]{} = {}", "+1".repeat(n), 0x45 + n);
     let prog = compile(&f, LinkType::Ethernet, Target::Classic).unwrap();
     assert_eq!(prog.len(), BPF_MAXINSNS);
     let hit = tcp(IP_A, IP_B, 1234, 80);

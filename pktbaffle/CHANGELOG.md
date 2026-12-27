@@ -243,6 +243,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   instructions (`BPF_MAXINSNS`): about 1019 hosts, 1016 ports or 127 IPv6
   hosts on Ethernet. Programs that already compiled are unchanged, except that
   some with long `!` chains or `not` lists lose a few leftover `ja`s.
+- **Byte accesses check that their header is there** (#131), in both backends,
+  as in libpcap. This is a **behaviour change**: `tcp[13] & 2 != 0` also
+  matched UDP, ARP, IPv6 and later fragments whose bytes happened to fit. `ip[...]`
+  now requires IPv4 and `ip6[...]` IPv6; `tcp[...]`, `udp[...]` and `icmp[...]`
+  require IPv4, that protocol and not a later fragment. They parse as those
+  checks `and` the `Primitive::ByteAccess`. `icmp6[...]` is unchanged (#146).
 
 ### Added
 

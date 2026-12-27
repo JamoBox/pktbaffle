@@ -716,9 +716,9 @@ fn outbound_returns_error() {
 // Target::Extended.  pktbaffle now fails earlier, for Classic only: a
 // deliberate divergence from libpcap (hand-derived expectations below).
 
-/// `ip[0]+1+...+1 = value` with `terms` straight-line `+1` terms (no jumps).
+/// `ether[14]+1+...+1 = value` with `terms` straight-line `+1` terms (no jumps).
 fn plus_one_chain(terms: usize, value: u32) -> String {
-    format!("ip[0]{} = {value}", "+1".repeat(terms))
+    format!("ether[14]{} = {value}", "+1".repeat(terms))
 }
 
 #[test]

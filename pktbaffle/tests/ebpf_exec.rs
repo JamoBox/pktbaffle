@@ -569,6 +569,9 @@ mod parity {
         "udp[2:2] = 53",
         "icmp[0] = 8",
         "tcp[0:2] > tcp[2:2]",
+        "tcp and tcp[13] & 2 != 0",
+        "proto 6 and ip[8] = 64",
+        "ip6[6] = 6",
         // ── combinators
         "tcp and port 80",
         "tcp or udp",

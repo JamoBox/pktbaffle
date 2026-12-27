@@ -243,6 +243,10 @@ pub enum CmpRhs {
 /// The full semantics are: load the value at `(layer, offset, size)`, apply
 /// each `(ArithOp, operand)` in `alu_ops` in sequence to the accumulator,
 /// then compare the result with `op` and `rhs` (a constant or a second load).
+///
+/// This is only the load and the comparison. That the header is there at all
+/// is checked by the primitives the parser puts before it: `tcp[13] = 2` is
+/// `ip proto 6 and ip[6:2] & 0x1fff = 0 and <this>`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ByteAccess {

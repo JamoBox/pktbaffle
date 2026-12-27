@@ -291,7 +291,7 @@ Access arbitrary bytes within the packet with the `proto[offset:size]` syntax.
 - `op` is one of `==`, `!=`, `<`, `<=`, `>`, `>=`, `&` (`& value != 0`).
 
 ```
-ip[9] == 6                # IP protocol field == TCP (equivalent to "tcp")
+ip[9] == 6                # IP protocol field == TCP (equivalent to "ip proto 6")
 ip[8] < 5                 # IP TTL < 5 (nearly-expired)
 ip[6:2] & 0x1fff != 0    # IP fragment offset non-zero (fragmented)
 tcp[13] == 0x02           # TCP flags byte == SYN only
@@ -300,6 +300,8 @@ tcp[0:2] == 80            # TCP source port == 80 (16-bit halfword)
 udp[4:2] > 20             # UDP payload length > 20 bytes
 icmp[0] == 8              # ICMP type == Echo Request (ping)
 ```
+
+As in libpcap, the header has to be there: `ip[...]` matches only IPv4 packets and `ip6[...]` only IPv6; `tcp[...]`, `udp[...]` and `icmp[...]` match only IPv4 packets of that protocol that are not later fragments.
 
 Use named constants for clarity (see [Named constants](#named-constants)):
 

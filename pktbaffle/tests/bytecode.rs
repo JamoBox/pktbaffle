@@ -685,23 +685,24 @@ fn greater_n_equals_len_ge_n() {
 #[test]
 fn tcp_byte_access_uses_ldb_ind() {
     let prog = eth("tcp[0] = 8");
-    // [0] ldxb 4*([14]&0xf)  — MSH loads IP IHL into X
-    // [1] ldb [x + 14]       — BPF_LD | BPF_B | BPF_IND  ← must NOT be LDB_ABS
-    // [2] jeq 8, jf→DROP
-    // [3] ACCEPT
-    // [4] DROP
-    assert_eq!(prog[0], insn(LDX_MSH, 0, 0, 14));
     assert_eq!(
-        prog[1].code, LDB_IND,
-        "tcp[0] must use indirect byte load (ldb [x+k]), got code 0x{:02x}",
-        prog[1].code
+        prog,
+        vec![
+            // IPv4, TCP, not a later fragment, as in libpcap (#131).
+            insn(LDH_ABS, 0, 0, 12),
+            insn(JEQ_K, 0, 9, 0x0800),
+            insn(LDB_ABS, 0, 0, 23),
+            insn(JEQ_K, 0, 7, 6),
+            insn(LDH_ABS, 0, 0, 20),
+            insn(AND_K, 0, 0, 0x1fff),
+            insn(JEQ_K, 0, 4, 0),
+            insn(LDX_MSH, 0, 0, 14),
+            insn(LDB_IND, 0, 0, 14), // must NOT be LDB_ABS
+            insn(JEQ_K, 0, 1, 8),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
     );
-    assert_eq!(prog[1].k, 14, "indirect offset must be net_offset (14)");
-    assert_eq!(prog[2].code, JEQ_K);
-    assert_eq!(prog[2].k, 8);
-    assert_eq!(prog[3], insn(RET_K, 0, 0, ACCEPT));
-    assert_eq!(prog[4], insn(RET_K, 0, 0, DROP));
-    assert_eq!(prog.len(), 5);
 }
 
 // ── peephole optimizer wiring ────────────────────────────────────────────────

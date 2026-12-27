@@ -154,7 +154,7 @@ impl Parser<'_> {
                 });
                 continue;
             }
-            let mut operand = Expr::Primitive(self.parse_primitive()?);
+            let mut operand = self.parse_operand()?;
             // Fold the operand into its level. If no operator follows, the
             // level is complete: close its `(` and fold it, as an operand,
             // into the enclosing level.
@@ -246,6 +246,56 @@ impl Parser<'_> {
                     | Token::LBracket
             )
         )
+    }
+
+    /// Parse a primitive. As in libpcap, a byte access also requires the header
+    /// it reads (#131): `tcp[13] = 2` parses as
+    /// `ip proto 6 and ip[6:2] & 0x1fff = 0 and tcp[13] = 2`.
+    fn parse_operand(&mut self) -> Result<Expr> {
+        let start = self.pos;
+        let prim = self.parse_primitive()?;
+        let mut guards = Vec::new();
+        if matches!(prim, Primitive::ByteAccess(_)) {
+            // Each accessor is a keyword followed by `[`; there may be one on
+            // either side of the comparison.
+            for pair in self.tokens[start..self.pos].windows(2) {
+                if pair[1].token != Token::LBracket {
+                    continue;
+                }
+                let (proto, transport) = match pair[0].token {
+                    Token::Ip => (Proto::Ip, false),
+                    Token::Ip6 => (Proto::Ip6, false),
+                    Token::Tcp => (Proto::Num(6), true),
+                    Token::Udp => (Proto::Num(17), true),
+                    Token::Icmp => (Proto::Icmp, true),
+                    // `icmp6[...]` still reads at an IPv4 offset (#146).
+                    _ => continue,
+                };
+                // Later fragments have no transport header.
+                let first_fragment = transport.then(|| {
+                    Primitive::ByteAccess(ByteAccess {
+                        layer: Layer::Net,
+                        offset: 6,
+                        size: AccessSize::Half,
+                        alu_ops: vec![(ArithOp::And, 0x1fff)],
+                        op: CmpOp::Eq,
+                        rhs: CmpRhs::Const(0),
+                    })
+                });
+                for guard in std::iter::once(Primitive::Proto(proto)).chain(first_fragment) {
+                    // `tcp[0] = tcp[4]` needs them once.
+                    if !guards.contains(&guard) {
+                        guards.push(guard);
+                    }
+                }
+            }
+        }
+        guards.push(prim);
+        Ok(guards
+            .into_iter()
+            .map(Expr::Primitive)
+            .reduce(|l, r| Expr::And(Box::new(l), Box::new(r)))
+            .expect("at least the primitive"))
     }
 
     // ── primitives ───────────────────────────────────────────────────────────
