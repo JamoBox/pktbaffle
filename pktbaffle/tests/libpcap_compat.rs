@@ -875,6 +875,45 @@ fn inbound_and_outbound_compile_where_the_direction_is_known() {
     }
 }
 
+/// A live filter is rejected only if it cannot match with the first tag in the
+/// metadata, nor with it in the data.
+#[test]
+fn live_filters_that_never_match_are_rejected() {
+    let live = |filter| {
+        let expr = pktbaffle::parse(filter).unwrap();
+        pktbaffle::codegen::compile_linux_live(&expr, LinkType::Ethernet)
+    };
+    // libpcap 1.10.3 compiles these for a live handle.
+    for filter in [
+        "vlan and not vlan",
+        "vlan 1 and vlan 2",
+        "vlan 1 and not vlan 1",
+        "ip and vlan and ip",
+        "ether proto 0x8100 and vlan",
+        "ether proto 0x0800 and vlan",
+        "not ether proto 0x8100 and vlan",
+        "inbound or outbound",
+        "vlan and (inbound and outbound or tcp)",
+    ] {
+        live(filter).unwrap_or_else(|e| panic!("{filter}: {e}"));
+    }
+    // It rejects these ("expression rejects all packets"), but not the last two.
+    for filter in [
+        "inbound and outbound",
+        "not (inbound or outbound)",
+        "inbound and vlan and outbound",
+        "vlan and ip and ip6",
+        "ip and vlan and ip6",
+        "ether proto 0x0800 and vlan and vlan",
+    ] {
+        let e = live(filter).unwrap_err().to_string();
+        assert!(
+            e.contains("expression rejects all packets"),
+            "{filter}: {e}"
+        );
+    }
+}
+
 // ── Classic programs over BPF_MAXINSNS (4096) are an error (#203) ────────────
 // libpcap 1.10.3 `pcap_compile` returns the oversized program (4207 insns for
 // the issue's 4200-term filter) and only fails at `pcap_setfilter`; the Linux
