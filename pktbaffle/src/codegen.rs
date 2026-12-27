@@ -942,6 +942,8 @@ impl Codegen {
         dir: Dir,
         proto: Option<Proto>,
     ) -> Result<Patches> {
+        // The parser already swaps reversed bounds; a hand-built AST may not.
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
         let p = self.emit_port_prereqs(proto)?;
         let net = self.net_offset();
         Ok(self.check_dir(p, (net, net + 2), dir, |cg, off| {

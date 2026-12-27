@@ -2233,3 +2233,48 @@ fn largest_numeric_fields_match_like_libpcap() {
     ];
     check_verdicts(&[LinkType::Ethernet], MAX_LINK_VERDICTS, &frames);
 }
+
+// ── Reversed `portrange` on every link type and target (#153) ────────────────
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`].
+const REVERSED_PORTRANGE_VERDICTS: &[(&str, [u8; 6])] = &[
+    ("tcp portrange 90-80", [0, 1, 1, 0, 1, 0]),
+    ("dst portrange 90-81", [0, 0, 1, 0, 0, 0]),
+    ("src portrange 90-80", [0, 0, 0, 0, 1, 0]),
+    ("not tcp portrange 90-80", [1, 0, 0, 1, 0, 1]),
+    ("sctp portrange 90-80", [0, 0, 0, 0, 0, 1]),
+    ("sctp dst portrange 90-80", [0, 0, 0, 0, 0, 1]),
+    ("sctp src portrange 90-80", [0, 0, 0, 0, 0, 0]),
+];
+
+#[test]
+fn reversed_portrange_has_libpcap_verdicts() {
+    let mut sctp = vec![0; 12];
+    sctp.extend(ETHERTYPE_IPV4.to_be_bytes());
+    sctp.extend(ip_packet(false, None, 132)); // 1234 -> 80
+    let frames = [
+        tcp(IP_A, IP_B, 1234, 79),
+        tcp(IP_A, IP_B, 1234, 80),
+        eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 90, 0x02),
+        tcp(IP_A, IP_B, 91, 1234),
+        tcp(IP_A, IP_B, 85, 1234),
+        sctp,
+    ];
+    check_verdicts(ALL_LINKS, REVERSED_PORTRANGE_VERDICTS, &frames);
+}
+
+#[test]
+fn hand_built_reversed_portrange_is_swapped() {
+    use pktbaffle::{ast, codegen};
+
+    let range = |lo, hi| {
+        let range = ast::Primitive::PortRange {
+            lo,
+            hi,
+            dir: ast::Dir::Dst,
+            proto: None,
+        };
+        codegen::compile(&ast::Expr::Primitive(range), LinkType::Ethernet).unwrap()
+    };
+    assert_eq!(range(90, 80).instructions(), range(80, 90).instructions());
+}

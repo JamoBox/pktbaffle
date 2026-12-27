@@ -14,8 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Standalone `Insn` Display still prints the raw offset.
 - **Reversed `portrange` bounds are swapped like libpcap** (#153).
   `portrange 100-50` was stored as written and compiled to a never-matching
-  program; libpcap treats it as `portrange 50-100`. Bounds are now normalised
-  in the parser for every `portrange` spelling.
+  program; libpcap treats it as `portrange 50-100`. Bounds are now
+  swapped for every `portrange` spelling and for a hand-built `PortRange`.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a
