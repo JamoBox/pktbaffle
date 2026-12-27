@@ -1201,3 +1201,21 @@ fn direction_after_protocol_rejected() {
             .unwrap_or_else(|e| panic!("compile({f:?}, Extended) failed: {e}"));
     }
 }
+
+// ── Numeric field bounds (#161) ───────────────────────────────────────────────
+
+#[test]
+fn numeric_field_boundaries() {
+    eth("vlan 4095");
+    eth("mpls 1048575");
+    eth("ether proto 0xffff");
+    for f in [
+        "vlan 4096",
+        "vlan 65636",
+        "mpls 1048576",
+        "proto 256",
+        "ether proto 65536",
+    ] {
+        assert!(try_eth(f).is_err(), "{f:?} must be rejected");
+    }
+}

@@ -2471,3 +2471,74 @@ fn dangling_direction_connectives_are_errors() {
         assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
     }
 }
+
+// ── Numeric field bounds (#161) ───────────────────────────────────────────────
+// libpcap 1.10.3 rejects vlan > 4095 and mpls > 1048575, and out-of-range
+// protocol numbers must not silently wrap into a different valid value.
+
+#[test]
+fn out_of_range_numeric_fields_are_rejected() {
+    for f in [
+        "vlan 4096",
+        "vlan 65536",
+        "vlan 65636",
+        "vlan 4294967297",
+        "mpls 1048576",
+        "mpls 4294967296",
+        "mpls 4294967297",
+        "proto 256",
+        "proto 262",
+        "proto 0x10006",
+        "ether proto 0x10800",
+        "ether proto 65536",
+        "ip proto 262",
+    ] {
+        for target in [Target::Classic, Target::Extended] {
+            assert!(
+                compile(f, LinkType::Ethernet, target).is_err(),
+                "{f:?} must be rejected on {target:?}"
+            );
+        }
+    }
+    let vlan_err = compile("vlan 65636", LinkType::Ethernet, Target::Classic)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        vlan_err.contains("VLAN tag 65636 greater than maximum 4095"),
+        "got: {vlan_err}"
+    );
+    let mpls_err = compile("mpls 1048576", LinkType::Ethernet, Target::Classic)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mpls_err.contains("MPLS label 1048576 greater than maximum 1048575"),
+        "got: {mpls_err}"
+    );
+}
+
+#[test]
+fn numeric_field_boundaries_still_compile() {
+    for f in [
+        "vlan 4095",
+        "mpls 1048575",
+        "ether proto 0xffff",
+        "proto 255",
+        "ip proto 255",
+    ] {
+        for target in [Target::Classic, Target::Extended] {
+            assert!(
+                compile(f, LinkType::Ethernet, target).is_ok(),
+                "{f:?} must compile on {target:?}"
+            );
+        }
+    }
+}
+
+/// Bare `proto` takes a number only; libpcap 1.10.3 gives a syntax error for
+/// the names.
+#[test]
+fn bare_proto_rejects_protocol_names() {
+    for f in ["proto tcp", "proto udp", "proto icmp", "proto ah"] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
+    }
+}

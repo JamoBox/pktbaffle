@@ -458,8 +458,10 @@ impl Parser<'_> {
 
             Some(Token::Proto) => {
                 self.advance();
-                let n = self.parse_u32()?;
-                Ok(Primitive::AnyIpProto(n as u8))
+                // Numbers only: libpcap rejects `proto tcp`.
+                let n = u8::try_from(self.parse_u32()?)
+                    .map_err(|_| self.err("IP protocol number out of range (0–255)"))?;
+                Ok(Primitive::AnyIpProto(n))
             }
 
             // ── additional IP protocol keywords ──────────────────────────────
@@ -488,6 +490,9 @@ impl Parser<'_> {
             Some(Token::Vlan) => {
                 self.advance();
                 let id = if let Some(&Token::Num(n)) = self.cur_tok() {
+                    if n > 4095 {
+                        return Err(self.err(format!("VLAN tag {n} greater than maximum 4095")));
+                    }
                     self.advance();
                     Some(n as u16)
                 } else {
@@ -498,6 +503,11 @@ impl Parser<'_> {
             Some(Token::Mpls) => {
                 self.advance();
                 let label = if let Some(&Token::Num(n)) = self.cur_tok() {
+                    if n > 1_048_575 {
+                        return Err(
+                            self.err(format!("MPLS label {n} greater than maximum 1048575"))
+                        );
+                    }
                     self.advance();
                     Some(n as u32)
                 } else {
@@ -617,7 +627,15 @@ impl Parser<'_> {
                     Some(Token::Ip6)  => { self.advance(); 0x86dd }
                     Some(Token::Arp)  => { self.advance(); 0x0806 }
                     Some(Token::Rarp) => { self.advance(); 0x8035 }
-                    _ => self.parse_u32()? as u16,
+                    _ => {
+                        let n = self.parse_u32()?;
+                        if n > 0xffff {
+                            return Err(self.err(format!(
+                                "EtherType {n} out of range (0–65535)"
+                            )));
+                        }
+                        n as u16
+                    }
                 };
                 Ok(Primitive::EtherProto(ethertype))
             }
