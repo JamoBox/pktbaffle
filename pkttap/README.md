@@ -910,7 +910,7 @@ tcp and port 22                    # SSH
 not port 22                        # everything except SSH
 (port 80 or port 443) and tcp      # web traffic
 vlan 100                           # VLAN 100
-inbound and tcp                    # TCP not sent by this host (live on Linux, or a cooked capture)
+inbound and tcp                    # TCP not sent by this host (live on Linux, or a cooked pcap file)
 tcp[tcpflags] & tcp-syn != 0       # SYN packets (new connections)
 len > 1200                         # large packets
 ether host aa:bb:cc:dd:ee:ff       # specific MAC address
