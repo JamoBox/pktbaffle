@@ -3,6 +3,10 @@
 //! Each instruction is 64 bits: opcode (8), regs (8), offset (16), imm (32).
 //! Registers are encoded as `(dst & 0xf) | ((src & 0xf) << 4)` in the `regs` byte.
 
+use std::collections::VecDeque;
+
+use crate::error::{Error, Result};
+
 // ── Instruction classes (low 3 bits of opcode) ──────────────────────────────
 pub const BPF_LD: u8 = 0x00;
 pub const BPF_LDX: u8 = 0x01;
@@ -325,5 +329,202 @@ impl Program {
             out.extend_from_slice(&insn.to_le_bytes());
         }
         out
+    }
+}
+// ── Jump linking ─────────────────────────────────────────────────────────────
+
+/// Age, in instructions, at which a way to a jump target is renewed by a relay.
+/// Half of `i16::MAX`: the other half is room for the relays of one group.
+const RELAY_SPACING: usize = i16::MAX as usize / 2;
+
+/// Fill in every jump's `off`, inserting `ja` relays where a distance does not
+/// fit in an `i16` (#200).
+///
+/// `jumps` holds `(jump index, target index)` for every jump in `insns`, in any
+/// order; targets are absolute and forward. A program in which every distance
+/// fits comes back with only the offsets filled in. Otherwise it is rebuilt
+/// from the end: whatever follows the write position is final, so an offset is
+/// known as soon as it is written. When the nearest way to a still-wanted
+/// target gets `RELAY_SPACING` old, a `ja` to it is added (grouped with others
+/// nearly as old, behind a `ja` over the group where code falls through), and
+/// all earlier jumps to that target share it. Linear in the output length.
+///
+/// Relays may separate any two instructions, so `insns` must not contain the
+/// two-slot `lddw`. Fails if so many targets are live at once that their
+/// relays cannot stay in range.
+pub(crate) fn link_jumps(mut insns: Vec<Insn>, jumps: &[(usize, usize)]) -> Result<Vec<Insn>> {
+    if jumps
+        .iter()
+        .all(|&(from, to)| to - from - 1 <= i16::MAX as usize)
+    {
+        for &(from, to) in jumps {
+            insns[from].off = (to - from - 1) as i16;
+        }
+        return Ok(insns);
+    }
+
+    let len = insns.len();
+    let mut target = vec![0; len]; // 0: not a jump
+    let mut first = vec![len; len]; // earliest jump to each instruction
+    for &(from, to) in jumps {
+        target[from] = to;
+        first[to] = first[to].min(from);
+    }
+
+    // `out` is the program backwards, and positions below are indices into it.
+    let mut out: Vec<Insn> = Vec::with_capacity(len + len / 64);
+    let mut latest = vec![0; len]; // nearest way to each target so far
+    let mut ageing = VecDeque::new(); // (position, target), oldest first
+    for i in (0..len).rev() {
+        // Relays between instructions `i` and `i + 1`.
+        let start = out.len();
+        if matches!(ageing.front(), Some(&(pos, _)) if start - pos >= RELAY_SPACING) {
+            // Take those nearly as old too, to share one `ja` over the group.
+            while let Some(&(pos, to)) = ageing.front() {
+                if pos + RELAY_SPACING - RELAY_SPACING / 16 > start {
+                    break;
+                }
+                ageing.pop_front();
+                if first[to] <= i {
+                    let relay = Insn::ja(offset(out.len(), latest[to])?);
+                    latest[to] = out.len();
+                    ageing.push_back((out.len(), to));
+                    out.push(relay);
+                }
+            }
+            if out.len() - start > RELAY_SPACING / 2 {
+                return Err(too_far());
+            }
+            let falls_through =
+                !matches!(insns[i].code, c if c == BPF_JMP | BPF_JA || c == BPF_JMP | BPF_EXIT);
+            if falls_through && out.len() > start {
+                out.push(Insn::ja(offset(out.len(), start - 1)?));
+            }
+        }
+
+        let mut insn = insns[i];
+        if target[i] != 0 {
+            insn.off = offset(out.len(), latest[target[i]])?;
+        }
+        if first[i] < len {
+            latest[i] = out.len();
+            ageing.push_back((out.len(), i));
+        }
+        out.push(insn);
+    }
+    out.reverse();
+    Ok(out)
+}
+
+/// `off` of a jump written at position `from` to position `to < from` of a
+/// program being built backwards.
+fn offset(from: usize, to: usize) -> Result<i16> {
+    i16::try_from(from - to - 1).map_err(|_| too_far())
+}
+
+fn too_far() -> Error {
+    Error::CodegenError {
+        message: "filter expression is too complex: eBPF jump offset overflow".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `len` instructions that record their own index in `imm`, with a
+    /// conditional jump wherever `jumps` says.
+    fn program(len: usize, jumps: &[(usize, usize)]) -> Vec<Insn> {
+        let mut insns: Vec<_> = (0..len).map(|i| Insn::mov64_imm(R0, i as i32)).collect();
+        for &(from, _) in jumps {
+            insns[from] = Insn::jeq_imm(R4, from as i32, 0);
+        }
+        insns[len - 1] = Insn::exit();
+        insns
+    }
+
+    /// Link, then check that both edges of every instruction still lead where
+    /// they did and that no relay is dead code (the kernel rejects that).
+    /// Returns the number of instructions added.
+    fn link_and_check(len: usize, jumps: &[(usize, usize)]) -> usize {
+        let insns = program(len, jumps);
+        let out = link_jumps(insns.clone(), jumps).unwrap();
+
+        // The original instruction that execution at `pc` reaches.
+        let land = |mut pc: usize| {
+            while out[pc].code == BPF_JMP | BPF_JA {
+                pc += 1 + usize::try_from(out[pc].off).unwrap();
+            }
+            pc
+        };
+        let at: Vec<usize> = (0..out.len())
+            .filter(|&pc| out[pc].code != BPF_JMP | BPF_JA)
+            .collect();
+        assert_eq!(at.len(), len, "original instructions, once each");
+        for &(from, to) in jumps {
+            let pc = at[from];
+            let off = usize::try_from(out[pc].off).unwrap();
+            assert_eq!(land(pc + 1 + off), at[to], "jump {from} -> {to}");
+        }
+        for i in 0..len - 1 {
+            assert_eq!(land(at[i] + 1), at[i + 1], "fall-through of {i}");
+        }
+
+        let mut reached = vec![false; out.len()];
+        reached[0] = true;
+        for (pc, insn) in out.iter().enumerate() {
+            assert!(reached[pc], "unreachable instruction at {pc}");
+            if insn.code == BPF_JMP | BPF_EXIT {
+                continue;
+            }
+            if insn.code != BPF_JMP | BPF_JA {
+                reached[pc + 1] = true;
+            }
+            if insn.code & 7 == BPF_JMP {
+                reached[pc + 1 + insn.off as usize] = true;
+            }
+        }
+        out.len() - len
+    }
+
+    const MAX: usize = i16::MAX as usize;
+
+    #[test]
+    fn a_jump_of_32767_needs_no_relay() {
+        assert_eq!(link_and_check(MAX + 10, &[(0, MAX + 1)]), 0);
+    }
+
+    #[test]
+    fn a_jump_of_32768_gets_a_relay() {
+        // Renewed every half range: twice a `ja` over and a relay.
+        assert_eq!(link_and_check(MAX + 10, &[(0, MAX + 2)]), 4);
+    }
+
+    #[test]
+    fn a_relay_can_need_a_further_relay() {
+        let added = link_and_check(10 * MAX, &[(0, 10 * MAX - 1)]);
+        assert!((18..50).contains(&added), "{added}");
+    }
+
+    #[test]
+    fn jumps_to_one_target_share_its_relays() {
+        let len = 200_000;
+        let jumps: Vec<_> = (0..len - 1).step_by(10).map(|i| (i, len - 1)).collect();
+        let added = link_and_check(len, &jumps);
+        assert!(added < 30, "{added}");
+    }
+
+    #[test]
+    fn overlapping_jumps_to_many_targets() {
+        let jumps: Vec<_> = (0..1000).map(|i| (i, 100_000 + 7 * i)).collect();
+        link_and_check(120_000, &jumps);
+    }
+
+    #[test]
+    fn too_many_live_targets_is_an_error() {
+        let n = 3 * MAX;
+        let jumps: Vec<_> = (0..n).map(|i| (i, n + i)).collect();
+        let out = link_jumps(program(2 * n + 1, &jumps), &jumps);
+        assert!(matches!(out, Err(Error::CodegenError { .. })));
     }
 }
