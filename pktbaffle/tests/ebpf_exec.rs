@@ -583,11 +583,11 @@ mod parity {
     // ── Packet corpus ───────────────────────────────────────────────────────
 
     /// Ethernet / MPLS (label, bottom-of-stack, TTL 64) / IPv4 header.
-    fn eth_mpls(label: u32) -> Vec<u8> {
+    fn eth_mpls(ethertype: u16, label: u32) -> Vec<u8> {
         let mut p = Vec::new();
         p.extend_from_slice(&MAC_B);
         p.extend_from_slice(&MAC_A);
-        p.extend_from_slice(&0x8847u16.to_be_bytes());
+        p.extend_from_slice(&ethertype.to_be_bytes());
         p.extend_from_slice(&((label << 12) | (1 << 8) | 64).to_be_bytes());
         p.extend_from_slice(&tcp(IP_A, IP_B, 1234, 80)[14..34]);
         p
@@ -690,8 +690,9 @@ mod parity {
                 "ipv4_mcast_tcp",
                 eth_ipv4_tcp(MAC_MCAST, MAC_A, IP_A, [224, 0, 0, 1], 1234, 80, 0x02, 100),
             ),
-            ("mpls_100", eth_mpls(100)),
-            ("mpls_200", eth_mpls(200)),
+            ("mpls_100", eth_mpls(0x8847, 100)),
+            ("mpls_200", eth_mpls(0x8847, 200)),
+            ("mpls_mcast_100", eth_mpls(0x8848, 100)),
             ("pppoes_7", eth_pppoe(0x8864, 7)),
             ("pppoed", eth_pppoe(0x8863, 0)),
             ("ipv4_frag_tcp", ipv4_non_first_fragment()),
