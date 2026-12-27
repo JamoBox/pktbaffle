@@ -747,6 +747,26 @@ fn extended_program_over_4096_insns_still_compiles() {
     assert!(p.len() > 4096, "{} insns", p.len());
 }
 
+// ── Long lists compile, as in libpcap 1.10.3 (#151) ──────────────────────────
+// Jumps over more than 255 instructions used to be "too complex".
+
+#[test]
+fn long_lists_compile() {
+    let hosts = |n: u32| {
+        let host = |i| format!("host 10.0.{}.{}", i >> 8, i & 255);
+        (1..=n).map(host).collect::<Vec<_>>().join(" or ")
+    };
+    eth(&hosts(1000));
+    // libpcap compiles this too; pktbaffle stops at BPF_MAXINSNS (see above).
+    let err = try_eth(&hosts(1100)).unwrap_err().to_string();
+    assert!(err.contains("BPF_MAXINSNS"), "{err}");
+
+    // Arms and jumps the optimizer removes leave nothing behind.
+    let bytes = |f: &str| eth(f).to_le_bytes();
+    assert_eq!(bytes(&vec!["tcp"; 1000].join(" or ")), bytes("tcp"));
+    assert_eq!(bytes(&format!("{}tcp", "!".repeat(5000))), bytes("tcp"));
+}
+
 // ── Optimization budgets ─────────────────────────────────────────────────────
 //
 // Upper bounds on instruction counts for common filter patterns.

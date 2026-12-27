@@ -998,25 +998,20 @@ fn byte_access_chained_alu_ops() {
     last_two_are_ret(&result.unwrap());
 }
 
-// ── Codegen robustness: jump offset overflow must return Err, not panic ───────
+// ── Codegen robustness: jumps longer than 255 instructions ────────────────────
 
 #[test]
-fn deeply_nested_not_returns_error_not_panic() {
-    // A deeply-nested chain of NOT operators generates a BPF program whose
-    // jump offsets exceed u8::MAX.  Before the fix this caused a panic via
-    // debug_assert! in codegen::offset().  After the fix it must return a
-    // CodegenError gracefully.
-    //
-    // Minimised fuzz crash input: "::!::!::!::!::!::!::!::"
-    let result = compile(
+fn deeply_nested_not_compiles() {
+    // Minimised fuzz crash input: a chain of NOTs whose jumps span more than
+    // the 8 bits of jt / jf. It panicked, then was an Err; far targets now go
+    // through a `ja` (#151), as libpcap 1.10.3 does for long filters. (It rejects
+    // this one: `::!::` is a syntax error there.)
+    compile(
         "::!::!::!::!::!::!::!::",
         LinkType::Ethernet,
         Target::Classic,
-    );
-    assert!(
-        result.is_err(),
-        "a filter that generates a jump offset > 255 must return Err, not panic"
-    );
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1033,17 +1028,15 @@ fn deeply_nested_not_extended_does_not_panic() {
 }
 
 #[test]
-fn very_complex_filter_does_not_panic() {
-    // A long OR chain can also push jump offsets past 255.  Ensure it
-    // returns Err rather than panicking on any link type and target.
+fn very_complex_filter_compiles() {
+    // A long OR chain pushes jump offsets past 255, which was an Err until
+    // #151. libpcap 1.10.3 compiles it on every link type.
     let long_or = (0u16..200)
         .map(|p| format!("port {p}"))
         .collect::<Vec<_>>()
         .join(" or ");
     for &link in &[LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
-        let r = compile(&long_or, link, Target::Classic);
-        // Either compiles fine or returns a CodegenError — must never panic.
-        let _ = r;
+        compile(&long_or, link, Target::Classic).unwrap();
     }
 }
 
@@ -1678,6 +1671,10 @@ fn compile_time_is_linear_in_chain_length() {
     for target in [Target::Classic, Target::Extended] {
         assert_linear(&format!("{target:?} or"), 8000, |n| {
             run(target, chain("tcp", "or", n))
+        });
+        // Not collapsed by the optimizer, so far jumps remain (#151).
+        assert_linear(&format!("{target:?} or hosts"), 2000, |n| {
+            run(target, chain("host 10.0.0.1", "or", n))
         });
         assert_linear(&format!("{target:?} and"), 8000, |n| {
             run(target, chain("tcp", "and", n))

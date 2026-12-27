@@ -224,6 +224,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now. Write the network address (`net 192.168.1.0/24`) or `net 0.0.0.0/0` /
   `net ::/0` for match-all. Nets whose address fits the mask (`net 10.1/24`,
   `net 10.0.0.0 mask 255.0.255.0`, `net fe80::/10`) are unchanged.
+- **Long classic BPF filters no longer fail with "too complex"** (#151). A
+  conditional jump in classic BPF reaches 255 instructions, and any jump past
+  that, measured before optimisation, was an error: 52 OR-ed hosts, 8 IPv6
+  hosts, 49 ports or 255 repeats of `tcp or`. Far targets now go through a
+  `ja`, as in libpcap 1.10.3, so the only limit left is the kernel's 4096
+  instructions (`BPF_MAXINSNS`): about 1019 hosts, 1016 ports or 127 IPv6
+  hosts on Ethernet. Programs that already compiled are unchanged, except that
+  some with long `!` chains or `not` lists lose a few leftover `ja`s.
 
 ### Added
 

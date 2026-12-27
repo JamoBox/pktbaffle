@@ -42,7 +42,7 @@ use crate::bpf::{
     Insn, Program, BPF_ACCEPT, BPF_DROP, BPF_LD, BPF_LDX, BPF_LEN, BPF_MAXINSNS, BPF_MISC, BPF_TAX,
 };
 use crate::error::{Error, Result};
-use crate::optimizer::optimize;
+use crate::optimizer::{optimize_wide, targets};
 
 // ── Link type ────────────────────────────────────────────────────────────────
 
@@ -79,14 +79,14 @@ impl LinkType {
 
 // ── Patch bookkeeping ─────────────────────────────────────────────────────────
 
-/// A slot in an instruction that needs its jump offset filled in later.
+/// A jump target of an instruction that is not known yet.
 #[derive(Debug, Clone, Copy)]
 enum Patch {
-    /// Patch the `jt` field of `insns[idx]`.
+    /// The `jt` target of `insns[idx]`.
     Jt(usize),
-    /// Patch the `jf` field of `insns[idx]`.
+    /// The `jf` target of `insns[idx]`.
     Jf(usize),
-    /// Patch the `k` field of a JA instruction at `insns[idx]`.
+    /// The target of the JA instruction at `insns[idx]`.
     Ja(usize),
 }
 
@@ -410,6 +410,9 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
 
 struct Codegen {
     insns: Vec<Insn>,
+    /// Absolute jump targets of each instruction, parallel to `insns`. The
+    /// offsets in `insns` are placeholders until the optimizer lays them out.
+    targets: Vec<[usize; 2]>,
     link: LinkType,
     /// Predicates proven on the current fall-through path.
     facts: Facts,
@@ -427,6 +430,7 @@ impl Codegen {
     fn new(link: LinkType) -> Self {
         Self {
             insns: Vec::new(),
+            targets: Vec::new(),
             link,
             facts: Facts {
                 // RawIp frames have no link-layer header: IPv4 is implicit.
@@ -461,44 +465,23 @@ impl Codegen {
         }
         let idx = self.insns.len();
         self.insns.push(insn);
+        self.targets.push(targets(idx, insn));
         idx
     }
 
     // Resolve a patch to point to `target_idx`.
-    fn resolve(&mut self, patch: Patch, target_idx: usize) -> Result<()> {
+    fn resolve(&mut self, patch: Patch, target_idx: usize) {
         match patch {
-            Patch::Jt(i) => {
-                self.insns[i].jt = Self::offset(i, target_idx)?;
-            }
-            Patch::Jf(i) => {
-                self.insns[i].jf = Self::offset(i, target_idx)?;
-            }
-            Patch::Ja(i) => {
-                let off = Self::offset(i, target_idx)? as u32;
-                self.insns[i].k = off;
-            }
+            Patch::Jt(i) => self.targets[i][0] = target_idx,
+            Patch::Jf(i) => self.targets[i][1] = target_idx,
+            Patch::Ja(i) => self.targets[i] = [target_idx; 2],
         }
-        Ok(())
     }
 
-    fn resolve_all(&mut self, patches: Vec<Patch>, target_idx: usize) -> Result<()> {
+    fn resolve_all(&mut self, patches: Vec<Patch>, target_idx: usize) {
         for p in patches {
-            self.resolve(p, target_idx)?;
+            self.resolve(p, target_idx);
         }
-        Ok(())
-    }
-
-    fn offset(from: usize, to: usize) -> Result<u8> {
-        debug_assert!(to > from, "BPF jump target must be forward");
-        let diff = to - from - 1;
-        if diff > 255 {
-            return Err(Error::CodegenError {
-                message:
-                    "filter expression is too complex: BPF jump offset exceeds 255 instructions"
-                        .into(),
-            });
-        }
-        Ok(diff as u8)
     }
 
     // ── expression dispatch ──────────────────────────────────────────────────
@@ -556,7 +539,7 @@ impl Codegen {
                     let (left_p, vlan_bump) = done.pop().expect("AND left operand");
                     // Resolve left's explicit success jumps to the start of right.
                     let right_start = self.insns.len();
-                    self.resolve_all(left_p.success, right_start)?;
+                    self.resolve_all(left_p.success, right_start);
                     if vlan_bump {
                         self.vlan_depth += 1;
                     }
@@ -603,7 +586,7 @@ impl Codegen {
                     let ja_idx = self.push(Insn::ja(0));
                     let right_start = self.insns.len();
                     // Left's failures now try the right branch.
-                    self.resolve_all(left_p.failure, right_start)?;
+                    self.resolve_all(left_p.failure, right_start);
                     work.push(Work::OrDone {
                         left_success: left_p.success,
                         ja_idx,
@@ -652,7 +635,7 @@ impl Codegen {
                     // (fall-through past JA). inner_p.success patches and the
                     // new JA become NOT's failure.
                     let not_succ_start = self.insns.len();
-                    self.resolve_all(inner_p.failure, not_succ_start)?;
+                    self.resolve_all(inner_p.failure, not_succ_start);
                     let mut failure = inner_p.success;
                     failure.push(Patch::Ja(ja_idx));
                     // Fall-through is the success path.
@@ -936,7 +919,7 @@ impl Codegen {
                 let dst_start = self.insns.len();
                 // Resolve src failures to dst start.
                 for fp in src_fails {
-                    self.resolve(fp, dst_start)?;
+                    self.resolve(fp, dst_start);
                 }
                 check_ip6_addr(self, dst_off, &mut p.failure);
                 p.success.push(Patch::Ja(ja_idx));
@@ -1027,7 +1010,7 @@ impl Codegen {
                 let ja_idx = self.push(Insn::ja(0));
                 let dst_start = self.insns.len();
                 for fp in src_fails {
-                    self.resolve(fp, dst_start)?;
+                    self.resolve(fp, dst_start);
                 }
                 check_net6(self, dst_off, &mut p.failure);
                 p.success.push(Patch::Ja(ja_idx));
@@ -1113,7 +1096,7 @@ impl Codegen {
                 let ja_idx = self.push(Insn::ja(0));
                 let dst_start = self.insns.len();
                 for fp in src_fails {
-                    self.resolve(fp, dst_start)?;
+                    self.resolve(fp, dst_start);
                 }
                 check_range(self, dst_port_off, &mut p.failure);
                 p.success.push(Patch::Ja(ja_idx));
@@ -1243,7 +1226,7 @@ impl Codegen {
 
             // ── IPv6 path ──────────────────────────────────────────────────────
             let ip6_start = self.insns.len();
-            self.resolve(Patch::Jt(i_is_ip6), ip6_start)?;
+            self.resolve(Patch::Jt(i_is_ip6), ip6_start);
 
             self.push(Insn::ldb_abs(ip6_nh_off));
             self.emit_l4_set_check(want, &mut p.failure)?;
@@ -1251,7 +1234,7 @@ impl Codegen {
 
             // Both paths converge here; resolve IPv4 JA to this position.
             let port_check_start = self.insns.len();
-            self.resolve(Patch::Ja(ja_skip_ip6), port_check_start)?;
+            self.resolve(Patch::Ja(ja_skip_ip6), port_check_start);
             self.facts.ports_ready = Some(want);
         }
 
@@ -1274,7 +1257,7 @@ impl Codegen {
                 let i_udp = self.push(Insn::jeq_k(17, 0, 0xff));
                 failure.push(Patch::Jf(i_udp));
                 let after = self.insns.len();
-                self.resolve(Patch::Jt(i_tcp), after)?;
+                self.resolve(Patch::Jt(i_tcp), after);
             }
         }
         Ok(())
@@ -1313,7 +1296,7 @@ impl Codegen {
                 let ja_idx = self.push(Insn::ja(0));
                 let src_start = self.insns.len();
                 for fp in src_fails {
-                    self.resolve(fp, src_start)?;
+                    self.resolve(fp, src_start);
                 }
                 check_mac(self, 6, &mut p.failure); // src MAC at offset 6
                 p.success.push(Patch::Ja(ja_idx));
@@ -1693,13 +1676,12 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
     cg.push(Insn::ret_k(BPF_DROP));
 
     // Resolve all pending patches.
-    cg.resolve_all(patches.success, accept_idx)?;
-    cg.resolve_all(patches.failure, drop_idx)?;
+    cg.resolve_all(patches.success, accept_idx);
+    cg.resolve_all(patches.failure, drop_idx);
 
-    // Peephole passes run last: they rewrite and renumber concrete jump
-    // offsets, so every patch must already be resolved.
-    let mut insns = cg.insns;
-    optimize(&mut insns);
+    // Every patch must be resolved by now: the passes renumber jump targets,
+    // then lay them out as offsets.
+    let insns = optimize_wide(&cg.insns, cg.targets);
 
     // The kernel rejects longer programs at SO_ATTACH_FILTER (EINVAL); fail
     // here with a reason. libpcap only fails later, at pcap_setfilter.
