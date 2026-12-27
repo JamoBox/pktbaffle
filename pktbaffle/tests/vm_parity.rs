@@ -2122,3 +2122,43 @@ fn dst_first_direction_qualifiers_match_like_libpcap() {
         &tcp(IP_C, IP_B, 1234, 80)
     ));
 }
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`].
+const DST_FIRST_VERDICTS: &[(&str, [u8; 8])] = &[
+    ("dst or src host 1.2.3.4", [1, 1, 1, 0, 0, 0, 0, 0]),
+    ("dst and src host 1.2.3.4", [1, 0, 0, 0, 0, 0, 0, 0]),
+    ("dst or src port 80", [1, 1, 1, 0, 1, 0, 1, 0]),
+    ("dst and src port 80", [1, 0, 0, 0, 0, 0, 0, 0]),
+    ("dst or src net 10.0.0.0/8", [0, 1, 1, 0, 0, 0, 0, 0]),
+    ("not dst or src net 10.0.0.0/8", [1, 0, 0, 1, 1, 1, 1, 1]),
+    ("ip6 dst or src host 2001:db8::1", [0, 0, 0, 0, 0, 1, 0, 0]),
+    ("ip6 dst and src host 2001:db8::2", [0, 0, 0, 0, 0, 0, 1, 0]),
+    ("tcp dst and src portrange 80-90", [1, 1, 0, 0, 0, 1, 0, 0]),
+    ("not tcp dst or src port 80", [0, 0, 0, 1, 1, 1, 0, 1]),
+];
+
+/// The same on DLT_EN10MB only.
+const ETHER_DST_FIRST_VERDICTS: &[(&str, [u8; 3])] = &[
+    ("ether dst and src host aa:bb:cc:dd:ee:ff", [1, 0, 0]),
+    ("ether dst or src host aa:bb:cc:dd:ee:ff", [1, 1, 0]),
+];
+
+#[test]
+fn dst_first_qualifiers_have_libpcap_verdicts() {
+    let x = [1, 2, 3, 4];
+    let frames = [
+        tcp(x, x, 80, 80),
+        tcp(x, IP_B, 80, 90),
+        tcp(IP_B, x, 1234, 80),
+        tcp(IP_A, IP_C, 1234, 22),
+        udp(IP_A, IP_C, 80, 53),
+        eth_ipv6_tcp(IPV6_A, IPV6_B, 85, 90, 0x02),
+        eth_ipv6_tcp(IPV6_B, IPV6_B, 1234, 80, 0x02),
+        eth_arp(IP_A, IP_C),
+    ];
+    check_verdicts(ALL_LINKS, DST_FIRST_VERDICTS, &frames);
+
+    let frames = [(MAC_A, MAC_A), (MAC_A, MAC_B), (MAC_B, MAC_B)]
+        .map(|(dst, src)| eth_ipv4_tcp(dst, src, IP_A, IP_B, 1234, 80, 0x02, 0));
+    check_verdicts(&[LinkType::Ethernet], ETHER_DST_FIRST_VERDICTS, &frames);
+}
