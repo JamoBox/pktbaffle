@@ -1442,9 +1442,28 @@ mod long_programs {
         );
     }
 
+    // ── One primitive over 32K instructions ──────────────────────────────────
+
+    #[test]
+    fn a_single_oversized_primitive_gets_relays_inside_it() {
+        use Verdict::{Match, NoMatch};
+        // `ip[0]` is 0x45; its own bounds check has to jump over every `+1`.
+        check(
+            "ip[0]+1+1...",
+            40_000,
+            |n| format!("ip[0]{} = {}", "+1".repeat(n), 0x45 + n),
+            |_| {
+                vec![
+                    ("ipv4", tcp(IP_A, IP_B, 1, 2), Match),
+                    ("truncated", vec![0; 14], NoMatch),
+                ]
+            },
+        );
+    }
+
     // ── Fall-through across relay islands ────────────────────────────────────
 
-    /// A relay island sits on the fall-through path (`ja over; relays...`), so
+    /// A group of relays sits on the fall-through path (`ja over; relays...`), so
     /// a bug in its skip distance only shows for a packet whose path falls
     /// through one. Sweeping every term finds the one next to each island.
     #[test]
