@@ -4,7 +4,7 @@ All notable changes to **pktbaffle** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-27
 
 ### Fixed
 
@@ -362,6 +362,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and UDP only, and `not port 80` matched SCTP port 80. `sctp and port 80`,
   which never matched, now does. Write `(tcp or udp) and port 80` for the old
   meaning.
+- **Docs: `ether multicast` works** (#212). The README said it always accepts.
+- **Docs: the README's disassembly and AST samples are real output** (#214), and
+  a test keeps them so.
+- **Docs: `LinkType::LinuxSll` is SLL v1 only** (#182). The rustdoc claimed SLL2.
 
 ### Added
 

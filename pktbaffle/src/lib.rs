@@ -80,7 +80,7 @@
 //! |---|---|---|
 //! | [`LinkType::Ethernet`] | 14-byte Ethernet II | `AF_PACKET` / `pcap` |
 //! | [`LinkType::RawIp`] | None — packet starts at IP | `SOCK_RAW` + `IPPROTO_*` |
-//! | [`LinkType::LinuxSll`] | 16-byte Linux SLL | `any` interface in `pcap` |
+//! | [`LinkType::LinuxSll`] | 16-byte Linux SLL (not SLL2) | `any` interface in `pcap` |
 //!
 //! # Feature flags
 //!

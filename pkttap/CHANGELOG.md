@@ -4,7 +4,7 @@ All notable changes to **pkttap** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-27
 
 ### Added
 
@@ -22,8 +22,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `not vlan` rejects them (#143). The kernel moves the tag out of the packet
   data, where the filter looked for it. Callers of `filter_program` need
   `pktbaffle::codegen::compile_linux_live` for this.
-- Filter strings follow the changes in pktbaffle, several of which change what
-  an existing filter matches; see its changelog.
+- Filter strings follow the changes in pktbaffle 0.3.0, several of which change
+  what an existing filter matches; see its changelog.
 
 ## [0.4.0] - 2026-10-02
 

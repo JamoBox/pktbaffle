@@ -32,7 +32,7 @@
 //!
 //! | Feature | Behaviour | Notes |
 //! |---------|-----------|-------|
-//! | `gateway host` | `Err(CodegenError)` | Requires ARP/routing table at compile time |
+//! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
 //! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
 //! | `ip[0] = ip[1] + 1`, `ip[0] + ip[1] = 3`, `1 = ip[0]`, `ip[ip[0]] = 0` | `Err(ParseError)` | Arithmetic is limited to constants applied to one field on the left (#169, #152) |
 //! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
