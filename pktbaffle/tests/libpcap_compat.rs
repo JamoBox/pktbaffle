@@ -179,6 +179,15 @@ fn udp_dst_port() {
     eth("udp dst port 123");
 }
 
+#[test]
+fn not_before_a_qualified_primitive() {
+    eth("not ip host 10.0.0.1");
+    eth("not ip src 10.0.0.1");
+    eth("not ip6 net 2001:db8::/32");
+    eth("not tcp dst port 80");
+    eth("not sctp src portrange 1-5");
+}
+
 // ── Syntax parity: portrange primitives ──────────────────────────────────────
 // pcap-filter(7): portrange, src portrange, dst portrange, proto portrange
 
