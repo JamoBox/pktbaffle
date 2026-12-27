@@ -507,6 +507,120 @@ fn byte_access_requires_its_header() {
     }
 }
 
+/// Accessors and arithmetic of #141, #145, #146 and #186.
+#[test]
+fn byte_access_verdicts_match_libpcap() {
+    /// `p` with the transport header at `at` starting with `l4`.
+    fn l4(mut p: Vec<u8>, at: usize, l4: &[u8]) -> Vec<u8> {
+        p[at..at + l4.len()].copy_from_slice(l4);
+        p
+    }
+    let v4 = |proto, start: &[u8]| (0x0800, l4(ip_packet(false, None, proto), 20, start));
+    let v6 = |ext, proto, at, start: &[u8]| (0x86dd, l4(ip_packet(true, ext, proto), at, start));
+    let arp = |op| {
+        let mut p = eth_arp(IP_A, IP_B)[14..].to_vec();
+        p[7] = op;
+        p
+    };
+    let syn = [0, 80, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x02];
+    let mut later_igmp = v4(2, &[0x11]);
+    later_igmp.1[7] = 1;
+    let mut short_icmp6 = v6(None, 58, 40, &[128]);
+    short_icmp6.1.truncate(40);
+    let mut short_arp = arp(2);
+    short_arp.truncate(7);
+    let packets: [(u16, Vec<u8>); 17] = [
+        v4(6, &syn),
+        v4(1, &[8]),
+        v4(2, &[0x11]),
+        later_igmp,
+        v4(9, &[0x11]),
+        v4(103, &[0x20]),
+        v4(112, &[0x21]),
+        v4(132, &[0, 80]),
+        v6(None, 6, 40, &syn),
+        v6(None, 58, 40, &[128]),
+        v6(None, 58, 40, &[135]),
+        // An echo request inside a fragment header.
+        v6(Some((44, 0)), 58, 48, &[128]),
+        short_icmp6,
+        (0x0806, arp(1)),
+        (0x0806, arp(2)),
+        (0x0806, short_arp),
+        (0x8035, arp(3)),
+    ];
+
+    // Per packet, from libpcap 1.10.3 (`pcap_compile`, `pcap_offline_filter`),
+    // the same for EN10MB and LINUX_SLL, and for RAW without the last four.
+    #[rustfmt::skip]
+    let table = [
+        ("ip[0] + 1 * 2 = 0x47",                                    "xxxxxxxx........."),
+        ("ip[0] & 0xf << 2 = 0x14",                                 "................."),
+        ("ip[0] & 0xf << 2 = 4",                                    "xxxxxxxx........."),
+        ("ip[0] | 1 & 2 = 0x45",                                    "xxxxxxxx........."),
+        ("ip[0] ^ 1 | 1 = 0x44",                                    "xxxxxxxx........."),
+        ("tcp[12] & 0xf0 >> 2 = 0x10",                              "x................"),
+        ("tcp[12] & 0xf0 >> 2 = 20",                                "................."),
+        ("(tcp[12] & 0xf0) >> 2 = 20",                              "x................"),
+        ("not (tcp[12] & 0xf0) >> 2 = 20",                          ".xxxxxxxxxxxxxxxx"),
+        ("tcp[tcpflags] & (tcp-syn|tcp-ack) = (tcp-syn|tcp-ack)",   "................."),
+        ("tcp and tcp[tcpflags] & (tcp-syn|tcp-ack) = tcp-syn",     "x................"),
+        ("arp[7] = 2",                                              "..............x.."),
+        ("arp[7] = 1",                                              ".............x..."),
+        ("arp[6:2] = 2",                                            "..............x.."),
+        ("not arp[7] = 2",                                          "xxxxxxxxxxxxxx..x"),
+        ("rarp[7] = 3",                                             "................x"),
+        ("igmp[0] = 0x11",                                          "..x.............."),
+        ("igmp[0] = 0x12",                                          "................."),
+        ("not igmp[0] = 0x11",                                      "xx.xxxxxxxxxxxxxx"),
+        ("igrp[0] = 0x11",                                          "....x............"),
+        ("pim[0] = 0x20",                                           ".....x..........."),
+        ("vrrp[0] = 0x21",                                          "......x.........."),
+        ("sctp[0:2] = 80",                                          ".......x........."),
+        ("icmp[0] = 8",                                             ".x..............."),
+        ("icmp6[0] = 128",                                          ".........x......."),
+        ("icmp6[icmp6type] = 135",                                  "..........x......"),
+        ("icmp6[0] = 0x60",                                         "................."),
+        ("icmp6[0] = 8",                                            "................."),
+        ("not icmp6[0] = 128",                                      "xxxxxxxxx.xx.xxxx"),
+        ("icmp6[0] > ip6[7]",                                       ".........xx......"),
+        ("ip[2 * 3 ^ 1] = 0",                                       "xxxxxxxx........."),
+        ("ip[8 + ((0 - 1) >> 31)] = 1",                             ".x..............."),
+    ];
+    for (filter, want) in table {
+        for (link, header) in [
+            (LinkType::Ethernet, Some(12)),
+            (LinkType::LinuxSll, Some(14)),
+            (LinkType::RawIp, None),
+        ] {
+            let prog = match compile(filter, link, Target::Classic) {
+                Ok(prog) => prog,
+                // RAW has no ARP; here it is an error and not a never-match.
+                Err(_) if link == LinkType::RawIp && filter.contains("arp") => continue,
+                Err(e) => panic!("compile({filter:?}): {e}"),
+            };
+            let run = |(ethertype, p): &(u16, Vec<u8>)| {
+                let mut frame = Vec::new();
+                if let Some(n) = header {
+                    frame.resize(n, 0);
+                    frame.extend(ethertype.to_be_bytes());
+                } else if *ethertype != 0x0800 && *ethertype != 0x86dd {
+                    return '.';
+                }
+                frame.extend(p);
+                if pktbaffle::vm::run(prog.instructions(), &frame) {
+                    'x'
+                } else {
+                    '.'
+                }
+            };
+            let got: String = packets.iter().map(run).collect();
+            let n = if header.is_some() { 17 } else { 13 };
+            assert_eq!(got[..n], want[..n], "{filter} on {link:?}");
+        }
+    }
+}
+
 // ── Named flag constants ──────────────────────────────────────────────────────
 
 #[test]
@@ -556,10 +670,10 @@ fn ip_ttl_via_nested_offset_expressions() {
 
 #[test]
 fn ip_ttl_via_folded_offset_expressions() {
-    // Constant-folded offsets that stay in range are unchanged by the
-    // overflow checks (#134): each of these is ip[8], the TTL (64).
+    // Each of these is ip[8], the TTL (64), in libpcap's unsigned 32-bit
+    // arithmetic (#186).
     let pkt = tcp(IP_A, IP_B, 1234, 80);
-    for offset in ["1<<3", "16/2", "-4/-2+6", "(1<<30)/(1<<27)"] {
+    for offset in ["1<<3", "16/2", "-4/-2+8", "(1<<30)/(1<<27)", "0-4294967288"] {
         assert!(run_filter(&format!("ip[{offset}] = 64"), &pkt), "{offset}");
         assert!(
             !run_filter(&format!("ip[{offset}] = 128"), &pkt),

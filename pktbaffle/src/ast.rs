@@ -175,7 +175,7 @@ pub enum Primitive {
     Inbound,
     /// Outbound direction — not expressible in standard BPF; codegen returns an error.
     Outbound,
-    /// Raw byte access comparison: `expr[offset:size] op value`.
+    /// Raw byte access comparison: `proto[offset:size] op value`.
     ByteAccess(ByteAccess),
 }
 
@@ -223,7 +223,8 @@ pub enum Layer {
     Raw,
     /// Offset from the start of the network-layer (IP) header.
     Net,
-    /// Offset from the start of the transport-layer header.
+    /// Offset from the end of the IPv4 header, whose length is read from the
+    /// packet. `icmp6[n]` is not this but [`Layer::Net`] at `40 + n`.
     Trans,
 }
 
@@ -232,6 +233,8 @@ pub enum Layer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ByteLoad {
     pub layer: Layer,
+    /// Added to the start of the layer modulo 2^32, as in libpcap: `ip[-1]` is
+    /// the byte before the IP header.
     pub offset: i32,
     pub size: AccessSize,
 }
@@ -260,6 +263,7 @@ pub enum CmpRhs {
 #[non_exhaustive]
 pub struct ByteAccess {
     pub layer: Layer,
+    /// See [`ByteLoad::offset`].
     pub offset: i32,
     pub size: AccessSize,
     /// ALU operations applied to the loaded value before comparison.
