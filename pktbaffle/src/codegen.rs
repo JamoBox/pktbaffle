@@ -64,7 +64,7 @@ pub enum LinkType {
 
 impl LinkType {
     /// Byte offset where the IP header begins.
-    pub(crate) fn net_offset(self) -> u32 {
+    fn net_offset(self) -> u32 {
         match self {
             LinkType::Ethernet => 14,
             LinkType::RawIp => 0,
@@ -73,7 +73,7 @@ impl LinkType {
     }
 
     /// Byte offset of the Ethernet-type / protocol field, if present.
-    pub(crate) fn ether_proto_offset(self) -> Option<u32> {
+    fn ether_proto_offset(self) -> Option<u32> {
         match self {
             LinkType::Ethernet => Some(12),
             LinkType::LinuxSll => Some(14),
@@ -107,7 +107,7 @@ struct Patches {
 /// `a` and `b` in one list, appending the shorter to the longer: a chain
 /// accumulates one long list, and copying it at every level was quadratic
 /// (#202). Order is irrelevant: every patch in a list resolves to one target.
-pub(crate) fn concat<T>(mut a: Vec<T>, mut b: Vec<T>) -> Vec<T> {
+fn concat<T>(mut a: Vec<T>, mut b: Vec<T>) -> Vec<T> {
     if a.len() < b.len() {
         std::mem::swap(&mut a, &mut b);
     }
@@ -350,7 +350,7 @@ fn required_guards(expr: &Expr, memo: &mut GuardMemo) -> GuardSet {
 
 /// What a protocol primitive tests: the ethertype it pins, if any, and the L4
 /// protocol number. A number without an ethertype matches IPv4 and IPv6.
-pub(crate) fn proto_match(proto: Proto) -> (Option<u32>, Option<u8>) {
+fn proto_match(proto: Proto) -> (Option<u32>, Option<u8>) {
     match proto {
         Proto::Ip => (Some(0x0800), None),
         Proto::Ip6 => (Some(0x86dd), None),
@@ -721,7 +721,7 @@ impl Codegen {
             Primitive::Ip6ProtoChain(n) => self.emit_proto(Proto::Ip6Proto(*n)),
             Primitive::Len { op, value } => self.emit_len(*op, *value),
             Primitive::Inbound | Primitive::Outbound => Err(Error::CodegenError {
-                message: "inbound/outbound direction cannot be expressed in standard BPF".into(),
+                message: "inbound/outbound direction cannot be expressed in BPF".into(),
             }),
             Primitive::ByteAccess(ba) => self.emit_byte_access(ba),
         }
@@ -1379,10 +1379,11 @@ impl Codegen {
         // Emit: ethertype == 0x8847 OR ethertype == 0x8848.
         if let Some(off) = self.ether_proto_offset() {
             self.push(Insn::ldh_abs(off));
-            let i_unicast = self.push(Insn::jeq_k(0x8847, 0xff, 0)); // match → success branch
+            let i_unicast = self.push(Insn::jeq_k(0x8847, 0xff, 0)); // match → label check
             let i_mcast = self.push(Insn::jeq_k(0x8848, 0, 0xff)); // no match → fail
+            self.resolve(Patch::Jt(i_unicast), self.insns.len());
             let mut p = Patches {
-                success: vec![Patch::Jt(i_unicast)],
+                success: vec![],
                 failure: vec![Patch::Jf(i_mcast)],
             };
             if let Some(lbl) = label {
@@ -1497,9 +1498,7 @@ impl Codegen {
                 }
                 ArithOp::Mod => {
                     return Err(Error::CodegenError {
-                        message:
-                            "modulo (%) is not supported in classic BPF byte-access expressions"
-                                .into(),
+                        message: "modulo (%) is not supported in byte-access expressions".into(),
                     });
                 }
                 ArithOp::Shl => {
@@ -1667,6 +1666,24 @@ enum PatchField {
 /// [`BPF_MAXINSNS`] (4096) instructions, the most the
 /// kernel accepts for `SO_ATTACH_FILTER`.
 pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
+    let insns = generate(expr, link)?;
+
+    // The kernel rejects longer programs at SO_ATTACH_FILTER (EINVAL); fail
+    // here with a reason. libpcap only fails later, at pcap_setfilter.
+    if insns.len() > BPF_MAXINSNS {
+        return Err(Error::CodegenError {
+            message: format!(
+                "filter expression is too complex: classic BPF program is {} instructions, \
+                 over the BPF_MAXINSNS limit of {BPF_MAXINSNS}",
+                insns.len()
+            ),
+        });
+    }
+    Ok(Program::new(insns))
+}
+
+/// [`compile`] without the length limit.
+pub(crate) fn generate(expr: &Expr, link: LinkType) -> Result<Vec<Insn>> {
     let mut cg = Codegen::new(link);
     let patches = cg.emit_expr(expr)?;
 
@@ -1682,19 +1699,5 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
 
     // Every patch must be resolved by now: the passes renumber jump targets,
     // then lay them out as offsets.
-    let insns = optimize_wide(&cg.insns, cg.targets);
-
-    // The kernel rejects longer programs at SO_ATTACH_FILTER (EINVAL); fail
-    // here with a reason. libpcap only fails later, at pcap_setfilter.
-    if insns.len() > BPF_MAXINSNS {
-        return Err(Error::CodegenError {
-            message: format!(
-                "filter expression is too complex: classic BPF program is {} instructions, \
-                 over the BPF_MAXINSNS limit of {BPF_MAXINSNS}",
-                insns.len()
-            ),
-        });
-    }
-
-    Ok(Program::new(insns))
+    Ok(optimize_wide(&cg.insns, cg.targets))
 }

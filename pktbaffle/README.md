@@ -440,7 +440,7 @@ for insn in cbpf.instructions() {
 
 ### Extended BPF (`Target::Extended`)
 
-Produces an `ebpf::Program` for modern Linux kernel attachment points (XDP, TC, cgroup filters). eBPF programs use 64-bit registers and have a richer instruction set.
+Produces an `ebpf::Program` for modern Linux kernel attachment points (XDP, TC, cgroup filters). The program is translated from the classic one for the same filter, so both targets match the same packets.
 
 ```rust
 let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended)?;
@@ -649,6 +649,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 
 - **No optimizer** — redundant protocol checks across `and` operands are not eliminated. The generated programs are correct but not minimal.
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
+- **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of about 2000 IPv4 hosts and rejects one of 2300.
 - **`inbound` / `outbound`** — these direction primitives cannot be expressed in BPF and produce a `CodegenError`.
 - **`ether multicast`** — parsed but generates a stub that always accepts; use `ip multicast` or `ip6 multicast` instead.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.

@@ -33,10 +33,7 @@
 //! [`FILTERS`] lists filters; each is compiled for both backends and run on
 //! every packet of [`corpus`], on a little- and a big-endian host. The verdicts
 //! must equal the cBPF VM's. To add a test, add one string to `FILTERS` (and a
-//! packet to `corpus` if needed). Divergences that are caused by *other* open
-//! issues are listed in [`KNOWN`] with the issue number; the test fails both
-//! on an unlisted divergence and on a stale `KNOWN` entry that no longer
-//! diverges, so the list cannot rot.
+//! packet to `corpus` if needed).
 
 mod common;
 
@@ -471,8 +468,7 @@ mod parity {
     use pktbaffle::{compile, LinkType, Target};
 
     /// The table: one string per filter. Each is run against every packet in
-    /// [`corpus`] on both hosts and must agree with the cBPF VM, apart from
-    /// the divergences recorded in [`KNOWN`].
+    /// [`corpus`] on both hosts and must agree with the cBPF VM.
     const FILTERS: &[&str] = &[
         // ── protocols
         "tcp",
@@ -539,6 +535,7 @@ mod parity {
         "vlan 0144", // octal 100 (#157)
         "vlan 100 and ip",
         "vlan and tcp port 80",
+        "vlan and ip[9] = 6",
         "mpls",
         "mpls 100",
         "mpls 200",
@@ -641,7 +638,7 @@ mod parity {
         p
     }
 
-    /// Named packets every filter is run against. Names are used by [`KNOWN`].
+    /// Named packets every filter is run against.
     fn corpus() -> Vec<(&'static str, Vec<u8>)> {
         let full = tcp(IP_A, IP_B, 1234, 80);
         vec![
@@ -694,6 +691,7 @@ mod parity {
                 eth_ipv4_tcp(MAC_MCAST, MAC_A, IP_A, [224, 0, 0, 1], 1234, 80, 0x02, 100),
             ),
             ("mpls_100", eth_mpls(100)),
+            ("mpls_200", eth_mpls(200)),
             ("pppoes_7", eth_pppoe(0x8864, 7)),
             ("pppoed", eth_pppoe(0x8863, 0)),
             ("ipv4_frag_tcp", ipv4_non_first_fragment()),
@@ -704,81 +702,8 @@ mod parity {
         ]
     }
 
-    // ── Known divergences ───────────────────────────────────────────────────
-
-    const ANY: &str = "*";
-
     /// Mutations per corpus packet in the differential fuzz.
     const FUZZ_ROUNDS: usize = 200;
-
-    /// A divergence between eBPF and cBPF that belongs to another open issue.
-    struct Known {
-        filter: &'static str,
-        packet: &'static str,
-        /// `None`: both hosts.
-        host: Option<Endian>,
-        issue: &'static str,
-    }
-
-    const fn known(filter: &'static str, packet: &'static str, issue: &'static str) -> Known {
-        Known {
-            filter,
-            packet,
-            host: None,
-            issue,
-        }
-    }
-
-    /// Every divergence below is *expected* until its issue is fixed; the
-    /// parity tests fail if an entry stops diverging, so fix the issue and
-    /// delete the row. Where the cBPF oracle (not eBPF) is the buggy side the
-    /// issue is noted as such.
-    const KNOWN: &[Known] = &[
-        // ── #132: 64-bit JMP against a sign-extended imm32 breaks every
-        // constant with bit 31 set (192.x.x.x, 255.255.255.255, aa:bb:cc:dd, ...).
-        known("host 192.168.1.1", ANY, "#132"),
-        known("src and dst host 192.168.1.1", ANY, "#132"),
-        known("src host 192.168.1.1", ANY, "#132"),
-        known("net 192.168.1.0 mask 255.255.255.0", ANY, "#132"),
-        known("src net 192.168.0.0/16", ANY, "#132"),
-        known("ip broadcast", ANY, "#132"),
-        known("ip multicast", ANY, "#132"),
-        known("ether broadcast", ANY, "#132"),
-        known("ether host aa:bb:cc:dd:ee:ff", ANY, "#132"),
-        known("ether src aa:bb:cc:dd:ee:ff", ANY, "#132"),
-        known("ether host aa:bb:cc:dd:ee:ff and ip", ANY, "#132"),
-        known("ip[12:4] = 0xc0a80101", ANY, "#132"),
-        known("ether[6:4] = 0xaabbccdd", ANY, "#132"),
-        // ── #133: no offset shift after `vlan`.
-        known("vlan 100 and ip", "vlan100_tcp80", "#133"),
-        known("vlan and tcp port 80", "vlan100_tcp80", "#133"),
-        // ── #147: the cBPF *oracle* ignores the label of unicast MPLS.
-        known("mpls 200", "mpls_100", "#147"),
-        // ── #148: no IPv4 non-first-fragment guard on port/portrange.
-        known("port 80", "ipv4_frag_tcp", "#148"),
-        known("tcp port 80", "ipv4_frag_tcp", "#148"),
-        known("dst port 80", "ipv4_frag_tcp", "#148"),
-        known("src port 1234", "ipv4_frag_tcp", "#148"),
-        known("portrange 1000-2000", "ipv4_frag_tcp", "#148"),
-        known("tcp portrange 80-90", "ipv4_frag_tcp", "#148"),
-        known("src portrange 1000-2000", "ipv4_frag_tcp", "#148"),
-        known("tcp and port 80", "ipv4_frag_tcp", "#148"),
-        known("host 10.0.0.1 and not port 80", "ipv4_frag_tcp", "#148"),
-        // ── #156: a failed bounds check is an ordinary "false", so `not` /
-        // `or` accept truncated packets (cBPF aborts the whole program).
-        known("not arp", "runt_10", "#156"),
-        known("not tcp", "runt_10", "#156"),
-        known("not tcp", "eth_only_14", "#156"),
-        known("host 10.0.0.1 and not port 80", "tcp_truncated_36", "#156"),
-        // ── unfiled: port/portrange demand 4 transport bytes up front, but
-        // cBPF/libpcap load only the port they test. With 2 of the 4 port
-        // bytes present, `src port N` matches in cBPF and drops in eBPF.
-        known("src port 1234", "tcp_truncated_36", "unfiled"),
-        known("portrange 1000-2000", "tcp_truncated_36", "unfiled"),
-        known("src portrange 1000-2000", "tcp_truncated_36", "unfiled"),
-        // ── #172: expr-vs-expr byte access is a compile error in eBPF.
-        known("tcp[0:2] > tcp[2:2]", ANY, "#172"),
-    ];
 
     // ── Machinery ───────────────────────────────────────────────────────────
 
@@ -788,12 +713,6 @@ mod parity {
         host: Endian,
         cbpf: bool,
         ebpf: String,
-    }
-
-    fn covers(k: &Known, d: &Divergence) -> bool {
-        (k.filter == ANY || k.filter == d.filter)
-            && (k.packet == ANY || k.packet == d.packet)
-            && k.host.is_none_or(|h| h == d.host)
     }
 
     fn divergences(host: Endian) -> Vec<Divergence> {
@@ -828,7 +747,6 @@ mod parity {
     fn assert_parity(host: Endian) {
         let unexpected: Vec<String> = divergences(host)
             .iter()
-            .filter(|d| !KNOWN.iter().any(|k| covers(k, d)))
             .map(|d| {
                 format!(
                     "  {:?} on {:?}: cBPF={} eBPF={}",
@@ -838,8 +756,7 @@ mod parity {
             .collect();
         assert!(
             unexpected.is_empty(),
-            "{host:?} host: eBPF disagrees with cBPF ({}). Fix the backend or, if \
-             another open issue causes it, add a KNOWN entry:\n{}",
+            "{host:?} host: eBPF disagrees with cBPF ({}):\n{}",
             unexpected.len(),
             unexpected.join("\n"),
         );
@@ -853,26 +770,6 @@ mod parity {
     #[test]
     fn ebpf_matches_cbpf_on_big_endian_host() {
         assert_parity(Big);
-    }
-
-    /// Every KNOWN entry must still diverge on some host. (Not per host: a bug
-    /// can be masked on one host by another, e.g. both sides wrongly say "no".)
-    #[test]
-    fn known_divergences_are_not_stale() {
-        let all: Vec<Divergence> = divergences(Little)
-            .into_iter()
-            .chain(divergences(Big))
-            .collect();
-        let stale: Vec<String> = KNOWN
-            .iter()
-            .filter(|k| !all.iter().any(|d| covers(k, d)))
-            .map(|k| format!("  {} ({:?} on {:?})", k.issue, k.filter, k.packet))
-            .collect();
-        assert!(
-            stale.is_empty(),
-            "these KNOWN entries no longer diverge - delete them:\n{}",
-            stale.join("\n"),
-        );
     }
 
     /// Guards against a vacuous table: under the oracle every filter must
@@ -917,20 +814,12 @@ mod parity {
         }
     }
 
-    /// IPv4 over Ethernet with a non-zero fragment offset.
-    fn is_ipv4_fragment(pkt: &[u8]) -> bool {
-        pkt.len() >= 22 && pkt[12..14] == [0x08, 0x00] && (pkt[20] & 0x1f != 0 || pkt[21] != 0)
-    }
-
     /// Differential fuzz: mutate corpus packets (random bytes, sometimes
-    /// truncated) and require eBPF == cBPF on both hosts. Filters with a KNOWN
-    /// entry sit out, since KNOWN is keyed by corpus packet; the two other
-    /// known divergences a mutation can reach are skipped below.
+    /// truncated) and require eBPF == cBPF on both hosts.
     #[test]
     fn mutated_packets_agree_with_cbpf() {
         let progs: Vec<_> = FILTERS
             .iter()
-            .filter(|f| !KNOWN.iter().any(|k| k.filter == **f))
             .map(|&f| {
                 let c = compile(f, LinkType::Ethernet, Target::Classic).unwrap();
                 let e = compile(f, LinkType::Ethernet, Target::Extended).unwrap();
@@ -954,12 +843,6 @@ mod parity {
                     pkt.truncate(rng.below(pkt.len() + 1));
                 }
                 for (f, c, e) in &progs {
-                    if (f.contains("port") && is_ipv4_fragment(&pkt)) // #148
-                        || f.starts_with("mpls ")
-                    // #147: cBPF ignores the label
-                    {
-                        continue;
-                    }
                     let want = pktbaffle::vm::run(c.instructions(), &pkt);
                     let want_v = if want {
                         Verdict::Match
@@ -1045,7 +928,7 @@ mod explicit {
     /// `ether proto 0x0800`, `ip[2:2] = 40` and `ether[12:2] = 0x0800`); they
     /// do not depend on the cBPF oracle. Packets a filter would match only
     /// because of another open issue (e.g. `host` on ARP, #140) are left out
-    /// of both lists, as are constants with bit 31 set (#132).
+    /// of both lists.
     #[allow(clippy::type_complexity)]
     const MATRIX: &[(&str, &[&str], &[&str])] = &[
         (
@@ -1102,6 +985,12 @@ mod explicit {
         ("vlan", &["vlan100", "vlan200"], &["tcp80", "arp"]),
         ("vlan 100", &["vlan100"], &["vlan200", "tcp80"]),
         (
+            "vlan 100 and tcp port 80",
+            &["vlan100"],
+            &["vlan200", "tcp80"],
+        ),
+        ("vlan and udp", &[], &["vlan100", "udp53"]),
+        (
             "ether proto 0x0800",
             &["tcp80", "udp53", "icmp"],
             &["arp", "ip6tcp", "vlan100"],
@@ -1124,6 +1013,58 @@ mod explicit {
         ("tcp[0:2] = 1234", &["tcp80"], &["tcp_other"]),
         ("ip6 and tcp port 80", &["ip6tcp"], &["tcp80", "udp53"]),
     ];
+
+    /// Contradictory filters have one possible verdict, but still drop packets
+    /// too short to test. Verdicts from libpcap semantics.
+    #[test]
+    fn filters_with_one_verdict_drop_truncated_packets() {
+        let pkt = named("tcp80");
+        for host in [Little, Big] {
+            for (filter, want) in [
+                ("ip and not ip", Verdict::NoMatch),
+                ("not (ip and not ip)", Verdict::Match),
+            ] {
+                assert_eq!(verdict(filter, &pkt, host), Ok(want), "{filter}");
+                assert_eq!(
+                    verdict(filter, &pkt[..13], host),
+                    Ok(Verdict::NoMatch),
+                    "{filter}"
+                );
+            }
+        }
+    }
+
+    /// #162: offsets past `i16::MAX` read the right byte; those past what the
+    /// kernel verifier allows (65535) are errors, not wrong programs.
+    #[test]
+    fn large_offsets_read_the_right_byte_or_fail() {
+        let mut pkt = named("tcp80");
+        pkt.resize(70_000, 0);
+        for off in [32767, 32768, 40000, 65534] {
+            pkt[off] = 0xaa;
+            let filter = format!("ether[{off}] = 0xaa");
+            assert_eq!(verdict(&filter, &pkt, Little), Ok(Verdict::Match), "{off}");
+            pkt[off] = 0;
+            assert_eq!(
+                verdict(&filter, &pkt, Little),
+                Ok(Verdict::NoMatch),
+                "{off}"
+            );
+        }
+        for filter in [
+            "ether[65535] = 0",
+            "ether[65546] = 0",
+            "ip[65530:4] = 0",
+            "tcp[70000] = 0",
+            "tcp[2147483647] = 0",
+            "udp[2147483644:4] = 0",
+        ] {
+            assert!(
+                compile(filter, LinkType::Ethernet, Target::Extended).is_err(),
+                "{filter}"
+            );
+        }
+    }
 
     #[test]
     fn explicit_verdicts_agree_on_both_hosts() {
@@ -1390,11 +1331,11 @@ mod long_programs {
     // ── `tcp port N` list ────────────────────────────────────────────────────
 
     #[test]
-    fn tcp_port_or_chain_of_2000_matches_like_50() {
+    fn tcp_port_or_chain_of_2500_matches_like_50() {
         use Verdict::{Match, NoMatch};
         check(
-            "2000 tcp ports",
-            2000,
+            "2500 tcp ports",
+            2500,
             |n| {
                 let terms: Vec<_> = (0..n).map(|i| format!("tcp port {}", 1000 + i)).collect();
                 terms.join(" or ")
@@ -1479,8 +1420,8 @@ mod long_programs {
     /// a bug in its skip distance only shows for a packet whose path falls
     /// through one. Sweeping every term finds the one next to each island.
     #[test]
-    fn every_term_of_a_2049_host_list_matches() {
-        let n = 2049;
+    fn every_term_of_a_long_host_list_matches() {
+        let n = 2800;
         let insns = ebpf(&host_list(n));
         assert!(insns.len() > i16::MAX as usize);
         for i in 0..n {

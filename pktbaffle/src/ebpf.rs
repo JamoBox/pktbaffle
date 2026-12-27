@@ -70,12 +70,14 @@ pub const R1: u8 = 1;
 pub const R2: u8 = 2;
 /// Packet data end — loaded from `xdp_md->data_end` in the prologue.
 pub const R3: u8 = 3;
-/// Primary scratch register: loaded packet values and computed results.
+/// Classic accumulator `A`: loaded packet values and computed results.
 pub const R4: u8 = 4;
-/// Address scratch register: bounds-check end pointer and computed base addresses.
+/// Address scratch register: end of the bytes being loaded.
 pub const R5: u8 = 5;
-/// Transport scratch register: transport header pointer used for port checks.
+/// Classic index register `X`: IP header length, or a value to compare with.
 pub const R6: u8 = 6;
+/// Classic scratch slot `M[0]`.
+pub const R7: u8 = 7;
 /// Frame pointer (read-only stack base).
 pub const R10: u8 = 10;
 

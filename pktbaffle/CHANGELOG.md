@@ -249,6 +249,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now requires IPv4 and `ip6[...]` IPv6; `tcp[...]`, `udp[...]` and `icmp[...]`
   require IPv4, that protocol and not a later fragment. They parse as those
   checks `and` the `Primitive::ByteAccess`. `icmp6[...]` is unchanged (#146).
+- **eBPF programs match exactly what the classic ones do.** `Target::Extended`
+  now translates the optimised classic program instead of generating its own
+  code, which also makes programs about 30% smaller. This is a **behaviour
+  change** where the eBPF backend was wrong:
+  - constants of `0x80000000` and up work (`host 192.168.1.1`,
+    `net 192.168.0.0/16`, `ip multicast`, `ether broadcast`; #132). Tests
+    against them use `BPF_JMP32`, which needs Linux 5.1;
+  - `vlan 100 and tcp port 443` looks behind the VLAN tag (#133);
+  - ports are not read from later IPv4 fragments (#148);
+  - a packet too short for the filter is dropped, also under `not` and `or`
+    (#156), and `src port N` no longer needs the destination port to be there;
+  - comparing two packet fields (`tcp[0:2] > tcp[2:2]`) compiles (#172);
+  - offsets from 32768 read the right byte, and those past 65535, which the
+    kernel cannot address, are a `CodegenError` (#162).
+- **`mpls <label>` checks the label of unicast MPLS packets in classic BPF**
+  (#147). It accepted any label for EtherType 0x8847.
 
 ### Added
 
