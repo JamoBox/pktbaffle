@@ -47,7 +47,7 @@ const MAX_PACKET_OFF: u32 = 0xffff;
 /// other than long programs, and for packet offsets past 65535, which eBPF
 /// cannot address.
 pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
-    translate(&codegen::generate(expr, link)?).map(Program::new)
+    translate(&codegen::generate(expr, link, false)?).map(Program::new)
 }
 
 /// Copy a 32-bit value. The verifier applies what it learns about a register

@@ -73,6 +73,12 @@ pub const BPF_DROP: u32 = 0;
 /// (`net.core.optmem_max`).
 pub const BPF_MAXINSNS: usize = 4096;
 
+/// `SKF_AD_OFF + SKF_AD_VLAN_TAG`: a load here gives the VLAN tag that Linux
+/// moved from the packet to its metadata.
+pub(crate) const SKF_AD_VLAN_TAG: u32 = 0xffff_f000 + 44;
+/// `SKF_AD_OFF + SKF_AD_VLAN_TAG_PRESENT`: 1 if there is such a tag, else 0.
+pub(crate) const SKF_AD_VLAN_TAG_PRESENT: u32 = 0xffff_f000 + 48;
+
 /// A single classic BPF instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -358,6 +364,9 @@ fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> 
                 _ => "ld?",
             };
             match mode {
+                // `tcpdump -d` has these names too.
+                BPF_ABS if k == SKF_AD_VLAN_TAG => write!(f, "{:<8} [vlan_tci]", mnem),
+                BPF_ABS if k == SKF_AD_VLAN_TAG_PRESENT => write!(f, "{:<8} [vlanp]", mnem),
                 BPF_ABS => write!(f, "{:<8} [{}]", mnem, k),
                 BPF_IND => write!(f, "{:<8} [x + {}]", mnem, k),
                 BPF_MEM => write!(f, "{:<8} M[{}]", mnem, k),

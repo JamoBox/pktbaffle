@@ -73,7 +73,7 @@ impl FileCapture {
         };
         Ok(Self {
             inner,
-            filter: compile_filter(filter, link_type)?,
+            filter: compile_filter(filter, link_type, false)?,
             link_type,
             idb_link_types: Vec::new(),
             scratch: Vec::new(),
