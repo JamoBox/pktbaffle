@@ -230,8 +230,14 @@ fn cache_loads(
 
     // Linux checks that a slot is stored to before it is read, but takes
     // whatever follows a `ret` to be reached from it.
+    // `kept_after[i]` is the first kept instruction after `i`, found once:
+    // scanning from each `ret` was quadratic over dropped instructions (#202).
+    let mut kept_after = vec![keep.len(); keep.len()];
+    for i in (1..keep.len()).rev() {
+        kept_after[i - 1] = if keep[i] { i } else { kept_after[i] };
+    }
     let next = |i: usize, insn: Insn| match insn.code & 0x07 {
-        BPF_RET => [(i + 1..keep.len()).find(|&j| keep[j]).unwrap_or(keep.len()); 2],
+        BPF_RET => [kept_after[i]; 2],
         _ => targets[i],
     };
 
