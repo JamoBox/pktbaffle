@@ -2,14 +2,6 @@
 
 use pktbaffle::{compile, LinkType, Target};
 
-/// README filters that libpcap accepts and this crate cannot parse yet: a
-/// parenthesised mask needs the arithmetic grammar of #169. They must still
-/// fail, so whoever adds it has to empty this list.
-const BLOCKED_ON_169: [&str; 2] = [
-    "tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)",
-    "tcp and tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn",
-];
-
 #[test]
 fn readme_filter_examples_compile() {
     let mut lines = include_str!("../README.md")
@@ -28,9 +20,7 @@ fn readme_filter_examples_compile() {
             }
             count += 1;
             for target in [Target::Classic, Target::Extended] {
-                let result = compile(filter, LinkType::Ethernet, target);
-                if result.is_err() != BLOCKED_ON_169.contains(&filter) {
-                    let error = result.err();
+                if let Err(error) = compile(filter, LinkType::Ethernet, target) {
                     failed.push(format!("{filter:?} ({target:?}): {error:?}"));
                 }
             }

@@ -569,6 +569,13 @@ mod parity {
         "tcp and tcp[13] & 2 != 0",
         "proto 6 and ip[8] = 64",
         "ip6[6] = 6",
+        "arp[7] = 1",
+        "igmp[0] = 4",
+        "sctp[2:2] = 80",
+        "icmp6[0] = 4",
+        "(tcp[12] & 0xf0) >> 2 = 20",
+        "ip[0] + 1 * 2 = 0x47",
+        "ip[0 - 1] = 0",
         // ── combinators
         "tcp and port 80",
         "tcp or udp",
@@ -616,6 +623,13 @@ mod parity {
     fn ipv6(ext: Option<(u8, u16)>, proto: u8) -> Vec<u8> {
         let mut p = [&MAC_B[..], &MAC_A, &ETHERTYPE_IPV6.to_be_bytes()].concat();
         p.extend(ip_packet(true, ext, proto));
+        p
+    }
+
+    /// Ethernet / IPv4 with `proto`.
+    fn ipv4(proto: u8) -> Vec<u8> {
+        let mut p = [&MAC_B[..], &MAC_A, &ETHERTYPE_IPV4.to_be_bytes()].concat();
+        p.extend(ip_packet(false, None, proto));
         p
     }
 
@@ -667,6 +681,9 @@ mod parity {
                 eth_ipv6_udp(IPV6_A, IPV6_MCAST, 1234, 5353),
             ),
             ("ipv6_icmp6", ipv6_icmp6()),
+            ("ipv6_icmp6_type_4", ipv6(None, 58)),
+            ("ipv4_igmp", ipv4(2)),
+            ("ipv4_sctp", ipv4(132)),
             ("ipv6_esp", ipv6(None, 50)),
             ("ipv6_sctp", ipv6(None, 132)),
             ("ipv6_frag_tcp", ipv6(Some((44, 1)), 6)),

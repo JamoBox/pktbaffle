@@ -40,7 +40,7 @@ fn inner(insns: &[Insn], pkt: &[u8]) -> Option<bool> {
                 let mode = insn.code & 0xe0;
                 a = match mode {
                     BPF_ABS => sized_load(pkt, insn.k, insn.code & 0x18)?,
-                    BPF_IND => sized_load(pkt, x.wrapping_add(insn.k), insn.code & 0x18)?,
+                    BPF_IND => sized_load(pkt, x.checked_add(insn.k)?, insn.code & 0x18)?,
                     BPF_LEN => pkt_len,
                     BPF_IMM => insn.k,
                     BPF_MEM => *scratch.get(insn.k as usize)?,
