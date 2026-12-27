@@ -34,7 +34,7 @@
 //! |---------|-----------|-------|
 //! | `gateway host` | `Err(CodegenError)` | Requires ARP/routing table at compile time |
 //! | `inbound` / `outbound` | `Err(CodegenError)` | Requires kernel/interface context |
-//! | IPv6 extension header traversal | Partial | `ip6 protochain` only walks one level |
+//! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
 //! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
@@ -663,6 +663,15 @@ fn rawip_tcp_port() {
     compile("tcp port 443", LinkType::RawIp, Target::Classic).unwrap();
 }
 
+/// The version nibble selects IPv4 or IPv6 on DLT_RAW, as in libpcap 1.10.3.
+#[test]
+fn rawip_ip6() {
+    for f in ["ip6", "ip6 and tcp", "icmp6", "host 2001:db8::1"] {
+        compile(f, LinkType::RawIp, Target::Classic).unwrap();
+        compile(f, LinkType::RawIp, Target::Extended).unwrap();
+    }
+}
+
 #[test]
 fn linuxsll_host() {
     compile("host 10.0.0.1", LinkType::LinuxSll, Target::Classic).unwrap();
@@ -754,8 +763,8 @@ fn extended_program_over_4096_insns_still_compiles() {
 // refactors don't break them, while still catching pathological regressions.
 //
 // Reference counts (Ethernet link type, Classic BPF target, as of 2026-06):
-//   tcp             →  6 insns  (budget: 10)
-//   udp             →  6 insns  (budget: 10)
+//   tcp             → 11 insns  (budget: 12)
+//   udp             → 11 insns  (budget: 12)
 //   host addr       →  8 insns  (budget: 14)
 //   src host addr   →  6 insns  (budget: 10)
 //   net addr/prefix → 10 insns  (budget: 16)
@@ -784,15 +793,15 @@ mod optimization_budgets {
     #[test]
     fn tcp_budget() {
         assert!(
-            insn_count("tcp") <= 10,
-            "`tcp` must compile to ≤ 10 instructions (got {})",
+            insn_count("tcp") <= 12, // libpcap 1.10.3: 12, IPv4 and IPv6 (#130)
+            "`tcp` must compile to ≤ 12 instructions (got {})",
             insn_count("tcp")
         );
     }
 
     #[test]
     fn udp_budget() {
-        assert!(insn_count("udp") <= 10);
+        assert!(insn_count("udp") <= 12); // as `tcp`
     }
 
     #[test]

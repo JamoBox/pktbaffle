@@ -1687,3 +1687,110 @@ fn program_of_exactly_4096_insns_runs() {
         &udp(IP_A, IP_B, 1234, 53)[..14]
     ));
 }
+
+// ── Dual-stack protocol checks (#130) ────────────────────────────────────────
+
+/// `(filter, IP protocol, verdicts)`. Verdicts are from libpcap 1.10.3
+/// (`pcap_compile` + `bpf_filter`, the same on DLT_EN10MB, DLT_RAW and
+/// DLT_LINUX_SLL) for packets carrying that protocol in: IPv4, IPv6, an IPv6
+/// first fragment, an IPv6 later fragment, IPv6 behind a hop-by-hop header.
+const PROTO_VERDICTS: &[(&str, u8, [bool; 5])] = &[
+    ("tcp", 6, [true, true, true, true, false]),
+    ("udp", 17, [true, true, true, true, false]),
+    ("sctp", 132, [true, true, true, true, false]),
+    ("esp", 50, [true, true, true, true, false]),
+    ("ah", 51, [true, true, true, true, false]),
+    ("pim", 103, [true, true, true, true, false]),
+    ("proto 6", 6, [true, true, true, true, false]),
+    ("proto 47", 47, [true, true, true, true, false]),
+    // `proto N` is dual-stack even where the keyword is IPv4-only.
+    ("proto 1", 1, [true, true, true, true, false]),
+    ("tcp or udp", 6, [true, true, true, true, false]),
+    ("tcp or udp", 17, [true, true, true, true, false]),
+    ("icmp or tcp", 6, [true, true, true, true, false]),
+    ("ip and tcp", 6, [true, false, false, false, false]),
+    ("tcp and ip", 6, [true, false, false, false, false]),
+    (
+        "tcp and host 10.0.0.1",
+        6,
+        [true, false, false, false, false],
+    ),
+    ("ip6 and tcp", 6, [false, true, true, true, false]),
+    ("tcp and ip6", 6, [false, true, true, true, false]),
+    ("ip6 and udp", 17, [false, true, true, true, false]),
+    ("ip proto 6", 6, [true, false, false, false, false]),
+    ("icmp", 1, [true, false, false, false, false]),
+    ("igmp", 2, [true, false, false, false, false]),
+    ("vrrp", 112, [true, false, false, false, false]),
+    ("igrp", 9, [true, false, false, false, false]),
+    ("ip6 proto 6", 6, [false, true, true, true, false]),
+    ("icmp6", 58, [false, true, true, true, false]),
+    // Port checks do not look through the fragment header.
+    ("tcp port 80", 6, [true, true, false, false, false]),
+    ("tcp and port 80", 6, [true, true, false, false, false]),
+    (
+        "(tcp or udp) and port 80",
+        17,
+        [true, true, false, false, false],
+    ),
+    ("tcp and not port 22", 6, [true, true, true, true, false]),
+];
+
+/// Both backends match libpcap on every link type, and none of the filters
+/// accepts the same packets carrying an unrelated protocol (89, OSPF).
+#[test]
+fn protocol_checks_are_dual_stack_like_libpcap() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+
+    let shapes = [
+        (false, None),
+        (true, None),
+        (true, Some((44, 0x0001))),
+        (true, Some((44, 0x0028))),
+        (true, Some((0, 0))),
+    ];
+    let mut bad = Vec::new();
+    for &(filter, proto, want) in PROTO_VERDICTS {
+        for (link, header) in [
+            (LinkType::Ethernet, 12),
+            (LinkType::RawIp, 0),
+            (LinkType::LinuxSll, 14),
+        ] {
+            let cbpf = compile(filter, link, Target::Classic).unwrap();
+            let ebpf = compile(filter, link, Target::Extended).unwrap();
+            for ((v6, ext), want) in shapes.into_iter().zip(want) {
+                for (proto, want) in [(proto, want), (89, false)] {
+                    let mut pkt = vec![0; header];
+                    if header != 0 {
+                        pkt.extend(if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 }.to_be_bytes());
+                    }
+                    pkt.extend(ip_packet(v6, ext, proto));
+                    let c = pktbaffle::vm::run(cbpf.instructions(), &pkt);
+                    let insns = ebpf.as_extended().unwrap().instructions();
+                    let e = run_ebpf(insns, &pkt, Endian::Little) == Ok(Verdict::Match);
+                    if (c, e) != (want, want) {
+                        bad.push(format!(
+                            "{filter:?} {link:?} v6={v6} ext={ext:?} proto={proto}: \
+                             want {want}, cBPF {c}, eBPF {e}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// `proto 44` is the fragment header itself, so it must not share the
+/// looked-through protocol number with `tcp` (verdicts from libpcap 1.10.3).
+#[test]
+fn proto_44_matches_the_fragment_header() {
+    for filter in ["proto 44", "proto 44 or tcp", "tcp or proto 44"] {
+        for (inner, ext, want) in [(17, Some((44, 0)), true), (17, None, false)] {
+            let mut pkt = vec![0; 12];
+            pkt.extend(ETHERTYPE_IPV6.to_be_bytes());
+            pkt.extend(ip_packet(true, ext, inner));
+            assert_eq!(run_filter(filter, &pkt), want, "{filter:?} {ext:?}");
+        }
+    }
+}

@@ -534,7 +534,7 @@ fn instruction_count_low_complexity() {
 fn instruction_count_medium_complexity() {
     // Bounds reflect the guard-eliding codegen: conjuncts reuse the
     // ethertype / protocol facts established by earlier conjuncts, so e.g.
-    // `tcp and port 80` is a single linear 13-instruction check chain.
+    // `tcp and port 80` is the 18-instruction dual-stack `tcp port 80`.
     let cases: &[(&str, usize, usize)] = &[
         ("tcp and port 80", 10, 18),
         ("udp and port 53", 10, 18),
@@ -547,7 +547,8 @@ fn instruction_count_medium_complexity() {
         ("tcp[13] & 0x02 != 0", 4, 35),
         ("tcp[13] & 0x12 = 0x12", 4, 35),
         ("ip[0] & 0x0f > 5", 3, 22),
-        ("tcp and not port 22", 10, 20),
+        // Dual-stack since #130; libpcap 1.10.3 needs 23.
+        ("tcp and not port 22", 10, 24),
         ("ether host aa:bb:cc:dd:ee:ff", 5, 16),
         ("ip multicast", 5, 16),
         ("ip broadcast", 4, 12),
@@ -1014,7 +1015,7 @@ fn linux_sll_link_offsets_are_correct() {
 
 #[test]
 fn rawip_link_compiles_basic_proto_filters() {
-    // RawIp: no ethertype guard, starts directly with IP protocol byte.
+    // RawIp: the IP version nibble stands in for the ethertype.
     for f in &["tcp", "udp", "icmp"] {
         let insns = cbpf_link(f, LinkType::RawIp);
         assert!(!insns.is_empty(), "empty program for {f:?} on RawIp");

@@ -17,6 +17,7 @@ const LDB_ABS: u16 = 0x30;
 const LDH_IND: u16 = 0x48;
 const LDX_MSH: u16 = 0xb1;
 const JA: u16 = 0x05;
+const AND_K: u16 = 0x54;
 const JEQ_K: u16 = 0x15;
 const JSET_K: u16 = 0x45;
 const RET_K: u16 = 0x06;
@@ -38,48 +39,44 @@ fn eth(filter: &str) -> Vec<Insn> {
 // Shape pins
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `tcp and port 80` must be the canonical 13-instruction libpcap layout:
-/// the port prologue reuses the ethertype and protocol checks already made
-/// by `tcp` instead of re-emitting them with a dead IPv6 path.
+/// `tcp and port 80` must be exactly `tcp port 80`: the dual-stack port
+/// prologue covers the protocol check, which is not emitted separately.
 #[test]
-fn tcp_and_port_80_is_canonical_13_instructions() {
+fn tcp_and_port_80_is_tcp_port_80() {
     let prog = eth("tcp and port 80");
-    assert_eq!(
-        prog,
-        vec![
-            insn(LDH_ABS, 0, 0, 12),    // ethertype
-            insn(JEQ_K, 0, 10, 0x0800), // not IPv4 → DROP
-            insn(LDB_ABS, 0, 0, 23),    // IPv4 protocol
-            insn(JEQ_K, 0, 8, 6),       // not TCP → DROP
-            insn(LDH_ABS, 0, 0, 20),    // flags + fragment offset
-            insn(JSET_K, 6, 0, 0x1fff), // non-first fragment → DROP
-            insn(LDX_MSH, 0, 0, 14),    // X = IHL*4
-            insn(LDH_IND, 0, 0, 14),    // src port
-            insn(JEQ_K, 2, 0, 80),      // match → ACCEPT
-            insn(LDH_IND, 0, 0, 16),    // dst port
-            insn(JEQ_K, 0, 1, 80),      // match → ACCEPT, else DROP
-            insn(RET_K, 0, 0, ACCEPT),
-            insn(RET_K, 0, 0, DROP),
-        ]
-    );
+    assert_eq!(prog.len(), 18); // libpcap 1.10.3: 20
+    assert_eq!(prog, eth("tcp port 80"));
 }
 
-/// `tcp or udp` must share the hoisted ethertype guard and load the
-/// protocol byte once; jump threading removes the OR trampoline.
+/// `tcp` checks IPv4 and IPv6 as libpcap 1.10.3 does (12 instructions there),
+/// looking through one IPv6 fragment header, with a single final comparison.
+fn l4_check(tail: &[Insn]) -> Vec<Insn> {
+    let mut prog = vec![
+        insn(LDH_ABS, 0, 0, 12),
+        insn(JEQ_K, 5, 0, 0x0800),                    // IPv4 → [7]
+        insn(JEQ_K, 0, 4 + tail.len() as u8, 0x86dd), // neither → last insn
+        insn(LDB_ABS, 0, 0, 20),                      // IPv6 next header
+        insn(JEQ_K, 0, 3, 44),                        // no fragment header → tail
+        insn(LDB_ABS, 0, 0, 54),                      // next header inside it
+        insn(JA, 0, 0, 1),                            // → tail
+        insn(LDB_ABS, 0, 0, 23),                      // IPv4 protocol
+    ];
+    prog.extend_from_slice(tail);
+    prog
+}
+
+/// `tcp or udp` must load the protocol once and share it; jump threading
+/// removes the OR trampoline.
 #[test]
-fn tcp_or_udp_is_canonical_7_instructions() {
-    let prog = eth("tcp or udp");
+fn tcp_or_udp_is_canonical_12_instructions() {
     assert_eq!(
-        prog,
-        vec![
-            insn(LDH_ABS, 0, 0, 12),
-            insn(JEQ_K, 0, 4, 0x0800), // not IPv4 → DROP (required by both arms)
-            insn(LDB_ABS, 0, 0, 23),
+        eth("tcp or udp"),
+        l4_check(&[
             insn(JEQ_K, 1, 0, 6),  // TCP → ACCEPT
             insn(JEQ_K, 0, 1, 17), // UDP → ACCEPT, else DROP
             insn(RET_K, 0, 0, ACCEPT),
             insn(RET_K, 0, 0, DROP),
-        ]
+        ])
     );
 }
 
@@ -87,24 +84,27 @@ fn tcp_or_udp_is_canonical_7_instructions() {
 /// threaded away entirely.
 #[test]
 fn not_tcp_is_tcp_with_swapped_targets() {
-    let prog = eth("not tcp");
-    assert_eq!(
-        prog,
-        vec![
-            insn(LDH_ABS, 0, 0, 12),
-            insn(JEQ_K, 0, 2, 0x0800), // not IPv4 → ACCEPT
-            insn(LDB_ABS, 0, 0, 23),
-            insn(JEQ_K, 1, 0, 6), // TCP → DROP
-            insn(RET_K, 0, 0, ACCEPT),
-            insn(RET_K, 0, 0, DROP),
-        ]
-    );
+    let ret = |k| insn(RET_K, 0, 0, k);
+    let tcp = l4_check(&[insn(JEQ_K, 0, 1, 6), ret(ACCEPT), ret(DROP)]);
+    assert_eq!(eth("tcp"), tcp);
+    let mut not_tcp = l4_check(&[insn(JEQ_K, 1, 0, 6), ret(ACCEPT), ret(DROP)]);
+    not_tcp[2].jf -= 1; // not IP → ACCEPT
+    assert_eq!(eth("not tcp"), not_tcp);
 }
 
 /// A conjunct that only restates established facts adds no instructions.
 #[test]
 fn redundant_conjuncts_are_free() {
-    assert_eq!(eth("ip and tcp"), eth("tcp"), "'ip and tcp' ≡ 'tcp'");
+    assert_eq!(
+        eth("ip and tcp"),
+        eth("ip proto 6"),
+        "'ip and tcp' ≡ 'ip proto 6'"
+    );
+    assert_eq!(
+        eth("tcp and ip"),
+        eth("ip proto 6"),
+        "'tcp and ip' ≡ 'ip proto 6'"
+    );
     assert_eq!(eth("tcp and tcp"), eth("tcp"), "'tcp and tcp' ≡ 'tcp'");
     assert_eq!(
         eth("ip6 and icmp6"),
@@ -138,11 +138,11 @@ fn or_of_ports_shares_one_prologue() {
 }
 
 /// `tcp and (port 80 or port 443)` runs every guard once and then only the
-/// four port comparisons.
+/// four port comparisons (libpcap 1.10.3: 23 instructions).
 #[test]
-fn tcp_and_port_or_port_is_17_instructions() {
+fn tcp_and_port_or_port_is_22_instructions() {
     let prog = eth("tcp and (port 80 or port 443)");
-    assert_eq!(prog.len(), 17);
+    assert_eq!(prog.len(), 22);
     // One guard each: ethertype, protocol, fragment, MSH.
     assert_eq!(prog.iter().filter(|i| i.code == LDX_MSH).count(), 1);
     assert_eq!(prog.iter().filter(|i| i.code == JSET_K).count(), 1);
@@ -160,7 +160,8 @@ fn tcp_and_port_or_port_is_17_instructions() {
     );
 }
 
-/// Hot paths carry no `ja` trampolines after jump threading.
+/// Compounds carry no `ja` after jump threading beyond the one that joins the
+/// IPv4 and IPv6 paths of the single shared check.
 #[test]
 fn no_ja_trampolines_in_simple_compounds() {
     for filter in [
@@ -170,21 +171,28 @@ fn no_ja_trampolines_in_simple_compounds() {
         "not (tcp and port 80)",
     ] {
         let prog = eth(filter);
-        assert!(
-            prog.iter().all(|i| i.code != JA),
-            "{filter:?} should need no ja after threading: {prog:?}"
+        assert_eq!(
+            prog.iter().filter(|i| i.code == JA).count(),
+            1,
+            "{filter:?} should need no other ja after threading: {prog:?}"
         );
     }
 }
 
-/// On RawIp, `ip` is vacuously true and compiles to a bare accept.
+/// On RawIp, `ip` checks the version nibble, as libpcap 1.10.3 does.
 #[test]
-fn rawip_ip_compiles_to_single_accept() {
-    let prog = compile("ip", LinkType::RawIp, Target::Classic)
-        .unwrap()
-        .instructions()
-        .to_vec();
-    assert_eq!(prog, vec![insn(RET_K, 0, 0, ACCEPT)]);
+fn rawip_ip_checks_version_nibble() {
+    let prog = compile("ip", LinkType::RawIp, Target::Classic).unwrap();
+    assert_eq!(
+        prog.instructions(),
+        [
+            insn(LDB_ABS, 0, 0, 0),
+            insn(AND_K, 0, 0, 0xf0),
+            insn(JEQ_K, 0, 1, 0x40),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
 }
 
 /// The fragment guard and MSH stay present when the prologue is elided into
@@ -292,9 +300,9 @@ mod semantics {
         assert!(matches("tcp and port 80", &tcp4(12345, 80)));
         assert!(!matches("tcp and port 80", &tcp4(81, 12345)));
         assert!(!matches("tcp and port 80", &udp4(80, 12345)));
-        // `tcp` pins IPv4, so IPv6 TCP:80 must not match even though a bare
-        // `port 80` would accept it.
-        assert!(!matches("tcp and port 80", &tcp6(80, 12345)));
+        // `tcp` is dual-stack (libpcap 1.10.3; #130).
+        assert!(matches("tcp and port 80", &tcp6(80, 12345)));
+        assert!(!matches("tcp and port 80", &v6(17, 80, 12345)));
         // Non-first fragment: the elided prologue must keep the frag guard.
         assert!(!matches("tcp and port 80", &v4(6, 80, 443, 0x0005, 0)));
         // IP options: MSH must still locate the transport header.
@@ -350,9 +358,9 @@ mod semantics {
         assert!(matches(f, &udp4(1, 2)));
         assert!(!matches(f, &v4(1, 0, 0, 0, 0))); // ICMP
         assert!(!matches(f, &arp()));
-        // `tcp`/`udp` are IPv4 checks in this dialect; the hoisted guard
-        // must not change that.
-        assert!(!matches(f, &tcp6(1, 2)));
+        // Dual-stack, as in libpcap 1.10.3 (#130).
+        assert!(matches(f, &tcp6(1, 2)));
+        assert!(!matches(f, &v6(58, 0, 0))); // ICMPv6
     }
 
     #[test]
@@ -362,7 +370,9 @@ mod semantics {
         assert!(matches(f, &udp4(1, 53)));
         assert!(!matches(f, &tcp4(53, 1)));
         assert!(!matches(f, &udp4(80, 1)));
-        assert!(!matches(f, &tcp6(80, 1)));
+        // Dual-stack, as in libpcap 1.10.3 (#130).
+        assert!(matches(f, &tcp6(80, 1)));
+        assert!(!matches(f, &tcp6(53, 1)));
     }
 
     #[test]
@@ -443,6 +453,7 @@ mod semantics {
         assert!(!matches_on(f, LinkType::RawIp, &udp4(80, 1)[14..]));
         assert!(!matches_on(f, LinkType::RawIp, &tcp4(81, 82)[14..]));
         assert!(matches_on("ip", LinkType::RawIp, &tcp4(1, 2)[14..]));
+        assert!(!matches_on("ip", LinkType::RawIp, &tcp6(1, 2)[14..]));
     }
 
     // ── compositional equivalence ────────────────────────────────────────────
