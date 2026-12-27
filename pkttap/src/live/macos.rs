@@ -37,37 +37,11 @@ struct BpfStat {
     bs_drop: u32,
 }
 
-/// Query the link type of an interface using getifaddrs / AF_LINK.
-/// This is a pre-open estimate; BIOCGDLT (called inside open()) is authoritative.
-pub fn query_link_type(iface: &str) -> Result<LinkType> {
-    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    let rc = unsafe { libc::getifaddrs(&mut ifap) };
-    if rc < 0 {
-        return Err(super::io_err());
-    }
-    let mut result = LinkType::Ethernet;
-    let mut cur = ifap;
-    while !cur.is_null() {
-        let ifa = unsafe { &*cur };
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        if name == iface && !ifa.ifa_addr.is_null() {
-            let sa_family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
-            if sa_family == libc::AF_LINK {
-                let sdl = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_dl) };
-                // IFT_ETHER=0x06; everything else defaults to Ethernet since
-                // DLT_NULL (loopback) is not yet supported in pktbaffle codegen.
-                result = if sdl.sdl_type == 0x06 {
-                    LinkType::Ethernet
-                } else {
-                    LinkType::Ethernet
-                };
-                break;
-            }
-        }
-        cur = ifa.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(ifap) };
-    Ok(result)
+/// The link type to compile a filter for before the device is open.
+/// [`device_link_type`] is authoritative. Always Ethernet: DLT_NULL (loopback)
+/// is not yet supported in pktbaffle codegen.
+pub fn query_link_type(_iface: &str) -> Result<LinkType> {
+    Ok(LinkType::Ethernet)
 }
 
 #[repr(C)]
@@ -109,20 +83,14 @@ impl MacosLive {
 
         // Set immediate mode so read() returns as soon as a packet arrives
         let one: libc::c_uint = 1;
-        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), BIOCIMMEDIATE, &one) };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCIMMEDIATE, &one) })?;
 
         bind_interface(&fd, iface)?;
         let link_type = device_link_type(&fd);
 
         // Enable promiscuous mode
         if promiscuous {
-            let rc = unsafe { libc::ioctl(fd.as_raw_fd(), BIOCPROMISC) };
-            if rc < 0 {
-                return Err(super::io_err());
-            }
+            super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCPROMISC) })?;
         }
 
         // Attach BPF filter
@@ -155,10 +123,7 @@ impl MacosLive {
     /// read, so this always reflects totals since the device was opened.
     pub fn stats(&mut self) -> Result<CaptureStats> {
         let mut stat: BpfStat = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), BIOCGSTATS, &mut stat as *mut _) };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        super::check(unsafe { libc::ioctl(self.fd.as_raw_fd(), BIOCGSTATS, &mut stat as *mut _) })?;
         Ok(CaptureStats {
             received: stat.bs_recv as u64,
             dropped: stat.bs_drop as u64,
@@ -171,19 +136,7 @@ impl MacosLive {
     /// When non-blocking mode is active, [`Self::next_packet`] returns
     /// `Ok(None)` immediately if no data is ready, rather than blocking.
     pub fn set_nonblocking(&self, nb: bool) -> Result<()> {
-        let flags = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(super::io_err());
-        }
-        let new_flags = if nb {
-            flags | libc::O_NONBLOCK
-        } else {
-            flags & !libc::O_NONBLOCK
-        };
-        let rc = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, new_flags) };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        super::set_nonblocking(self.fd.as_raw_fd(), nb)?;
         Ok(())
     }
 
@@ -213,24 +166,13 @@ impl MacosLive {
             }
 
             // Read a fresh batch from the BPF device
-            let n = unsafe {
-                libc::read(
-                    self.fd.as_raw_fd(),
-                    self.buf.as_mut_ptr() as *mut libc::c_void,
-                    self.buf.len(),
-                )
+            let (buf, len) = (self.buf.as_mut_ptr() as *mut libc::c_void, self.buf.len());
+            let fd = self.fd.as_raw_fd();
+            self.buf_filled = match super::retry(|| unsafe { libc::read(fd, buf, len) }) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) => return Err(e.into()),
             };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    return Ok(None);
-                }
-                return Err(e.into());
-            }
-            self.buf_filled = n as usize;
             self.buf_pos = 0;
         }
     }
@@ -318,10 +260,7 @@ impl MacosInjector {
         // Send frames exactly as given. Without this the kernel rewrites the
         // Ethernet source address to the interface's own MAC.
         let one: libc::c_uint = 1;
-        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSHDRCMPLT, &one) };
-        if rc < 0 {
-            return Err(super::io_err());
-        }
+        super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSHDRCMPLT, &one) })?;
 
         set_filter(
             &fd,
@@ -338,23 +277,9 @@ impl MacosInjector {
 
     /// Transmit `frame` unmodified with one `write()` on the BPF device.
     pub fn send(&self, frame: &[u8]) -> Result<usize> {
-        loop {
-            let n = unsafe {
-                libc::write(
-                    self.fd.as_raw_fd(),
-                    frame.as_ptr() as *const libc::c_void,
-                    frame.len(),
-                )
-            };
-            if n < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e.into());
-            }
-            return Ok(n as usize);
-        }
+        let (buf, len) = (frame.as_ptr() as *const libc::c_void, frame.len());
+        let fd = self.fd.as_raw_fd();
+        Ok(super::retry(|| unsafe { libc::write(fd, buf, len) })?)
     }
 }
 
@@ -367,10 +292,7 @@ fn bind_interface(fd: &OwnedFd, iface: &str) -> Result<()> {
     for (i, &b) in bytes.iter().enumerate().take(libc::IFNAMSIZ) {
         ifreq.ifr_name[i] = b as libc::c_char;
     }
-    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSETIF, &ifreq) };
-    if rc < 0 {
-        return Err(super::io_err());
-    }
+    super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSETIF, &ifreq) })?;
     Ok(())
 }
 
@@ -392,10 +314,7 @@ fn set_filter(fd: &OwnedFd, insns: &[pktbaffle::bpf::Insn]) -> Result<()> {
         bf_len: insns.len() as u32,
         bf_insns: insns.as_ptr(),
     };
-    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSETF, &bpf_prog) };
-    if rc < 0 {
-        return Err(super::io_err());
-    }
+    super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSETF, &bpf_prog) })?;
     Ok(())
 }
 
@@ -424,10 +343,7 @@ fn word_align(n: usize) -> usize {
 /// List network interfaces via getifaddrs.
 pub fn list_interfaces() -> Result<Vec<String>> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    let rc = unsafe { libc::getifaddrs(&mut ifap) };
-    if rc < 0 {
-        return Err(super::io_err());
-    }
+    super::check(unsafe { libc::getifaddrs(&mut ifap) })?;
     let mut names = Vec::new();
     let mut cur = ifap;
     while !cur.is_null() {

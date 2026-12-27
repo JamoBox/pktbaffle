@@ -59,29 +59,24 @@ impl Dump {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         match &mut self.inner {
-            Inner::Pcap(w) => w
-                .write_packet(&PcapPacket {
-                    timestamp: ts,
-                    orig_len: pkt.orig_len(),
-                    data: Cow::Borrowed(pkt.data()),
-                })
-                .map(|_| ())
-                .map_err(Error::Pcap),
-            Inner::PcapNg(w) => w
-                .write_block(&Block::EnhancedPacket(EnhancedPacketBlock {
-                    interface_id: 0,
-                    timestamp: ts,
-                    original_len: pkt.orig_len(),
-                    data: Cow::Borrowed(pkt.data()),
-                    // Vec::new() is guaranteed not to heap-allocate; vec![] is
-                    // semantically identical in current Rust but less explicit.
-                    // This is in the per-packet hot path, so zero-allocation
-                    // behaviour must be preserved.
-                    options: Vec::new(),
-                }))
-                .map(|_| ())
-                .map_err(Error::Pcap),
-        }
+            Inner::Pcap(w) => w.write_packet(&PcapPacket {
+                timestamp: ts,
+                orig_len: pkt.orig_len(),
+                data: Cow::Borrowed(pkt.data()),
+            })?,
+            Inner::PcapNg(w) => w.write_block(&Block::EnhancedPacket(EnhancedPacketBlock {
+                interface_id: 0,
+                timestamp: ts,
+                original_len: pkt.orig_len(),
+                data: Cow::Borrowed(pkt.data()),
+                // Vec::new() is guaranteed not to heap-allocate; vec![] is
+                // semantically identical in current Rust but less explicit.
+                // This is in the per-packet hot path, so zero-allocation
+                // behaviour must be preserved.
+                options: Vec::new(),
+            }))?,
+        };
+        Ok(())
     }
 
     /// Flush any internal buffer to the OS.
@@ -133,17 +128,16 @@ impl DumpBuilder {
                     datalink: link_type_to_datalink(lt),
                     ..Default::default()
                 };
-                let w = PcapWriter::with_header(file, header).map_err(Error::Pcap)?;
+                let w = PcapWriter::with_header(file, header)?;
                 Inner::Pcap(w)
             }
             "pcapng" => {
-                let mut w = PcapNgWriter::new(file).map_err(Error::Pcap)?;
+                let mut w = PcapNgWriter::new(file)?;
                 w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
                     linktype: link_type_to_datalink(lt),
                     snaplen: 65535,
                     options: Vec::new(),
-                }))
-                .map_err(Error::Pcap)?;
+                }))?;
                 Inner::PcapNg(w)
             }
             other => {

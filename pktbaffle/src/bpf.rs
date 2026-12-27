@@ -84,345 +84,200 @@ pub struct Insn {
 }
 
 impl Insn {
+    /// Any instruction but a conditional jump (the kernel's `BPF_STMT`).
+    pub(crate) fn stmt(code: u16, k: u32) -> Self {
+        Self::jump(code, k, 0, 0)
+    }
+
+    /// A conditional jump (the kernel's `BPF_JUMP`).
+    pub(crate) fn jump(code: u16, k: u32, jt: u8, jf: u8) -> Self {
+        Self { code, jt, jf, k }
+    }
+
     /// Load a 32-bit word from the packet at absolute offset `k`.
     #[inline]
     pub fn ldw_abs(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LD | BPF_W | BPF_ABS, k)
     }
 
     /// Load a 16-bit half-word from the packet at absolute offset `k`.
     #[inline]
     pub fn ldh_abs(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_H | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LD | BPF_H | BPF_ABS, k)
     }
 
     /// Load a byte from the packet at absolute offset `k`.
     #[inline]
     pub fn ldb_abs(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_B | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LD | BPF_B | BPF_ABS, k)
     }
 
     /// Load a 32-bit word from the packet at (X + `k`).
     #[inline]
     pub fn ldw_ind(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_W | BPF_IND,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LD | BPF_W | BPF_IND, k)
     }
 
     /// Load a byte from the packet at (X + `k`).
     #[inline]
     pub fn ldb_ind(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_B | BPF_IND,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LD | BPF_B | BPF_IND, k)
     }
 
     /// Load a 16-bit half-word from the packet at (X + `k`).
     #[inline]
     pub fn ldh_ind(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_H | BPF_IND,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LD | BPF_H | BPF_IND, k)
     }
 
     /// BPF_MSH: load `4*(P[k:1] & 0xf)` into X (computes IPv4 IHL).
     #[inline]
     pub fn ldx_msh(k: u32) -> Self {
-        Self {
-            code: BPF_LDX | BPF_B | BPF_MSH,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LDX | BPF_B | BPF_MSH, k)
     }
 
     /// Load 32-bit immediate into X.
     #[inline]
     pub fn ldx_imm(k: u32) -> Self {
-        Self {
-            code: BPF_LDX | BPF_W | BPF_IMM,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LDX | BPF_W | BPF_IMM, k)
     }
 
     /// Load immediate into A.
     #[inline]
     pub fn ld_imm(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_IMM,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LD | BPF_IMM, k)
     }
 
     /// AND accumulator with constant `k`.
     #[inline]
     pub fn and_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_AND | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_AND | BPF_K, k)
     }
 
     /// OR accumulator with constant `k`.
     #[inline]
     pub fn or_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_OR | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_OR | BPF_K, k)
     }
 
     /// RSH accumulator by `k` bits.
     #[inline]
     pub fn rsh_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_RSH | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_RSH | BPF_K, k)
     }
 
     /// ADD constant `k` to accumulator.
     #[inline]
     pub fn add_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_ADD | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_ADD | BPF_K, k)
     }
 
     /// SUB constant `k` from accumulator.
     #[inline]
     pub fn sub_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_SUB | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_SUB | BPF_K, k)
     }
 
     /// MUL accumulator by constant `k`.
     #[inline]
     pub fn mul_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_MUL | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_MUL | BPF_K, k)
     }
 
     /// DIV accumulator by constant `k`.
     #[inline]
     pub fn div_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_DIV | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_DIV | BPF_K, k)
     }
 
     /// LSH accumulator by `k` bits.
     #[inline]
     pub fn lsh_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_LSH | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_LSH | BPF_K, k)
     }
 
     /// XOR accumulator with constant `k`.
     #[inline]
     pub fn xor_k(k: u32) -> Self {
-        Self {
-            code: BPF_ALU | BPF_XOR | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ALU | BPF_XOR | BPF_K, k)
     }
 
     /// Jump: `A == k` → jt, else jf.
     #[inline]
     pub fn jeq_k(k: u32, jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt,
-            jf,
-            k,
-        }
+        Self::jump(BPF_JMP | BPF_JEQ | BPF_K, k, jt, jf)
     }
 
     /// Jump: `A > k` → jt, else jf.
     #[inline]
     pub fn jgt_k(k: u32, jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JGT | BPF_K,
-            jt,
-            jf,
-            k,
-        }
+        Self::jump(BPF_JMP | BPF_JGT | BPF_K, k, jt, jf)
     }
 
     /// Jump: `A >= k` → jt, else jf.
     #[inline]
     pub fn jge_k(k: u32, jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JGE | BPF_K,
-            jt,
-            jf,
-            k,
-        }
+        Self::jump(BPF_JMP | BPF_JGE | BPF_K, k, jt, jf)
     }
 
     /// Jump: `A & k != 0` → jt, else jf.
     #[inline]
     pub fn jset_k(k: u32, jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JSET | BPF_K,
-            jt,
-            jf,
-            k,
-        }
+        Self::jump(BPF_JMP | BPF_JSET | BPF_K, k, jt, jf)
     }
 
     /// Jump: `A == X` → jt, else jf.
     #[inline]
     pub fn jeq_x(jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JEQ | BPF_X,
-            jt,
-            jf,
-            k: 0,
-        }
+        Self::jump(BPF_JMP | BPF_JEQ | BPF_X, 0, jt, jf)
     }
 
     /// Jump: `A > X` → jt, else jf.
     #[inline]
     pub fn jgt_x(jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JGT | BPF_X,
-            jt,
-            jf,
-            k: 0,
-        }
+        Self::jump(BPF_JMP | BPF_JGT | BPF_X, 0, jt, jf)
     }
 
     /// Jump: `A >= X` → jt, else jf.
     #[inline]
     pub fn jge_x(jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JGE | BPF_X,
-            jt,
-            jf,
-            k: 0,
-        }
+        Self::jump(BPF_JMP | BPF_JGE | BPF_X, 0, jt, jf)
     }
 
     /// Jump: `A & X != 0` → jt, else jf.
     #[inline]
     pub fn jset_x(jt: u8, jf: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JSET | BPF_X,
-            jt,
-            jf,
-            k: 0,
-        }
+        Self::jump(BPF_JMP | BPF_JSET | BPF_X, 0, jt, jf)
     }
 
     /// Copy accumulator to X register (`A → X`).
     #[inline]
     pub fn tax() -> Self {
-        Self {
-            code: BPF_MISC | BPF_TAX,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        }
+        Self::stmt(BPF_MISC | BPF_TAX, 0)
     }
 
     /// Store accumulator to scratch memory slot `k` (`M[k] = A`).
     #[inline]
     pub fn st(k: u32) -> Self {
-        Self {
-            code: BPF_ST,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_ST, k)
     }
 
     /// Load X register from scratch memory slot `k` (`X = M[k]`).
     #[inline]
     pub fn ldx_mem(k: u32) -> Self {
-        Self {
-            code: BPF_LDX | BPF_W | BPF_MEM,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_LDX | BPF_W | BPF_MEM, k)
     }
 
     /// Unconditional jump forward by `offset` instructions.
     #[inline]
     pub fn ja(offset: u32) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JA,
-            jt: 0,
-            jf: 0,
-            k: offset,
-        }
+        Self::stmt(BPF_JMP | BPF_JA, offset)
     }
 
     /// Return with immediate value `k`.
     #[inline]
     pub fn ret_k(k: u32) -> Self {
-        Self {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
+        Self::stmt(BPF_RET | BPF_K, k)
     }
 
     /// Encode as 8 raw bytes (little-endian, matching Linux sock_filter).

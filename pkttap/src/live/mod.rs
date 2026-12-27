@@ -10,27 +10,24 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::{
     default_interface, list_interfaces, query_link_type, LinuxInjector as PlatformInjector,
-    LinuxLive as PlatformLive,
+    LinuxLive as Live,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
     default_interface, list_interfaces, query_link_type, MacosInjector as PlatformInjector,
-    MacosLive as PlatformLive,
+    MacosLive as Live,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{
     default_interface, list_interfaces, query_link_type, WindowsInjector as PlatformInjector,
-    WindowsLive as PlatformLive,
+    WindowsLive as Live,
 };
 
 #[cfg(unix)]
-use crate::error::Error;
-use crate::error::Result;
+use std::io;
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::packet::LinkType;
-use crate::packet::PacketRef;
-use crate::stats::CaptureStats;
-use crate::timestamp::TimestampMode;
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -46,53 +43,39 @@ pub(super) fn dlt_to_link_type(dlt: u32) -> LinkType {
     }
 }
 
-/// Wrap `errno` as an `Error`. Used by the Linux and macOS backends.
+/// `errno` as an error, if the syscall returning `rc` failed.
 #[cfg(unix)]
-pub(super) fn io_err() -> Error {
-    std::io::Error::last_os_error().into()
+fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc)
 }
 
-/// Platform-agnostic wrapper around the live capture backend.
-pub struct Live(pub PlatformLive);
-
-impl Live {
-    pub fn open(
-        iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
-        snaplen: u32,
-        promiscuous: bool,
-        timestamp_mode: TimestampMode,
-    ) -> Result<Self> {
-        PlatformLive::open(iface, filter, snaplen, promiscuous, timestamp_mode).map(Live)
+/// Repeat a read or write syscall for as long as signals interrupt it.
+#[cfg(unix)]
+fn retry(mut syscall: impl FnMut() -> libc::ssize_t) -> io::Result<usize> {
+    loop {
+        let n = syscall();
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
+}
 
-    /// Open a live capture reading from a `TPACKET_V3` mmap ring instead of
-    /// `recvmsg()` (Linux only).
-    #[cfg(target_os = "linux")]
-    pub fn open_ring(
-        iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
-        snaplen: u32,
-        promiscuous: bool,
-        timestamp_mode: TimestampMode,
-        ring: &crate::ring::RingConfig,
-    ) -> Result<Self> {
-        PlatformLive::open_ring(iface, filter, snaplen, promiscuous, timestamp_mode, ring).map(Live)
-    }
-
-    pub fn set_nonblocking(&self, nb: bool) -> Result<()> {
-        self.0.set_nonblocking(nb)
-    }
-
-    pub fn next_packet(&mut self) -> Result<Option<PacketRef<'_>>> {
-        self.0.next_packet()
-    }
-
-    pub fn link_type(&self) -> crate::packet::LinkType {
-        self.0.link_type()
-    }
-
-    pub fn stats(&mut self) -> Result<CaptureStats> {
-        self.0.stats()
-    }
+/// Set or clear `O_NONBLOCK`.
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd, nb: bool) -> io::Result<()> {
+    let flags = check(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+    let flags = if nb {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    check(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) })?;
+    Ok(())
 }
