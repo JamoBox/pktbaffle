@@ -44,6 +44,9 @@
 //! | filters that never match | `Err(CodegenError)` | "expression rejects all packets", as in libpcap, but each finds a few that the other compiles |
 //! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
 
+#[cfg(feature = "vm")]
+mod common;
+
 use pktbaffle::{compile, LinkType, Target};
 
 fn eth(filter: &str) -> pktbaffle::Program {
@@ -1436,6 +1439,112 @@ fn double_equals_is_the_same_as_equals() {
             "len == == 60",
         ] {
             assert!(compile(bad, LinkType::Ethernet, target).is_err(), "{bad:?}");
+        }
+    }
+}
+
+// ── and / or precedence (#128) ───────────────────────────────────────────────
+// libpcap 1.10.3 accepts these; `and` and `or` have equal precedence there, so
+// each pair is the same program. Verdicts for every combination are in
+// `vm_parity.rs`.
+#[test]
+fn and_or_have_equal_precedence() {
+    for (flat, grouped) in [
+        (
+            "port 22 or port 80 and host 10.0.0.1",
+            "(port 22 or port 80) and host 10.0.0.1",
+        ),
+        (
+            "tcp or udp and host 10.0.0.1",
+            "(tcp or udp) and host 10.0.0.1",
+        ),
+        ("udp and port 80 or ip6", "(udp and port 80) or ip6"),
+        ("udp or port 80 or ip6", "(udp or port 80) or ip6"),
+    ] {
+        assert_eq!(
+            eth(flat).to_le_bytes(),
+            eth(grouped).to_le_bytes(),
+            "{flat}"
+        );
+    }
+}
+
+// ── Byte accesses (#131) ─────────────────────────────────────────────────────
+// libpcap 1.10.3 accepts each of the first list on DLT_EN10MB, DLT_RAW and
+// DLT_LINUX_SLL and rejects each of the second.
+#[test]
+fn ip_and_transport_byte_accesses_accept_and_reject() {
+    for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+        for target in [Target::Classic, Target::Extended] {
+            for f in [
+                "ip[8] = 64",
+                "ip6[6] = 6",
+                "tcp[13] & 2 != 0",
+                "udp[0:2] = 53",
+                "icmp[0] = 8",
+                "tcp[0:2] > udp[2:2]",
+            ] {
+                compile(f, link, target).unwrap_or_else(|e| panic!("{f:?} {link:?}: {e}"));
+            }
+            for f in [
+                "tcp[0:3] = 0",
+                "ip[0:0] = 0",
+                "ip6[0:8] = 0",
+                "udp[] = 0",
+                "tcp[13] &",
+                "icmp[0] =",
+            ] {
+                assert!(compile(f, link, target).is_err(), "{f:?} {link:?}");
+            }
+        }
+    }
+}
+
+// ── IPv6 fragment header (#164) ──────────────────────────────────────────────
+
+/// Verdicts of libpcap 1.10.3 (`pcap_compile` + `pcap_offline_filter`, the same
+/// on DLT_EN10MB, DLT_RAW and DLT_LINUX_SLL). One string per carried protocol
+/// (6, 17, 58, 132), one digit per packet shape: IPv4, IPv6, IPv6 first
+/// fragment, IPv6 later fragment, IPv6 behind a hop-by-hop header.
+#[cfg(feature = "vm")]
+#[test]
+fn ipv6_fragment_header_verdicts() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+    use common::packets::ip_packet;
+
+    let shapes = [
+        (false, None),
+        (true, None),
+        (true, Some((44, 0x0001))),
+        (true, Some((44, 0x0028))),
+        (true, Some((0, 0))),
+    ];
+    for (filter, want) in [
+        ("ip6 proto 6", ["01110", "00000", "00000", "00000"]),
+        ("ip6 proto 17", ["00000", "01110", "00000", "00000"]),
+        ("icmp6", ["00000", "00000", "01110", "00000"]),
+        ("tcp", ["11110", "00000", "00000", "00000"]),
+        ("udp", ["00000", "11110", "00000", "00000"]),
+        ("sctp", ["00000", "00000", "00000", "11110"]),
+        ("ip6 and not tcp", ["00001", "01111", "01111", "01111"]),
+    ] {
+        let cbpf = eth(filter);
+        let ebpf = compile(filter, LinkType::Ethernet, Target::Extended).unwrap();
+        let insns = ebpf.as_extended().unwrap().instructions();
+        for (proto, want) in [6, 17, 58, 132].into_iter().zip(want) {
+            for ((v6, ext), want) in shapes.into_iter().zip(want.chars()) {
+                let mut packet = vec![0; 12];
+                packet.extend(if v6 { [0x86, 0xdd] } else { [0x08, 0x00] });
+                packet.extend(ip_packet(v6, ext, proto));
+                let c = pktbaffle::vm::run(cbpf.instructions(), &packet);
+                let e = run_ebpf(insns, &packet, Endian::Little) == Ok(Verdict::Match);
+                let want = want == '1';
+                assert_eq!(
+                    (c, e),
+                    (want, want),
+                    "{filter:?} proto={proto} v6={v6} ext={ext:?}"
+                );
+            }
         }
     }
 }

@@ -2060,6 +2060,15 @@ fn optimizer_time_is_linear_in_ja_chain_length() {
         // The first `ja` now jumps straight to the `ret`; the rest are dead.
         assert_eq!(insns, [Insn::ja(0), Insn::ret_k(0xffff_ffff)]);
     });
+
+    // `ja 1` over a `ret`, which leaves a long run of dead instructions behind
+    // the `ret`s: each `ret` used to scan all of it (#202, again after #265).
+    assert_linear("optimize ja/ret chain", 4_000, |n| {
+        let mut insns = [Insn::ja(1), Insn::ret_k(0)].repeat(n);
+        insns.push(Insn::ret_k(0xffff_ffff));
+        pktbaffle::optimizer::optimize(&mut insns);
+        assert_eq!(insns, [Insn::ja(0), Insn::ret_k(0xffff_ffff)]);
+    });
 }
 
 #[test]
@@ -2922,5 +2931,52 @@ fn oversized_shift_in_an_edited_ast_is_a_codegen_error() {
             codegen::compile(&expr, LinkType::Ethernet),
             Err(Error::CodegenError { .. })
         ));
+    }
+}
+
+// ── Byte accesses carry their header checks (#131) ───────────────────────────
+// What libpcap 1.10.3 checks before the load (`tcpdump -d`).
+
+/// The terms of an `and` chain.
+fn and_terms(e: &pktbaffle::ast::Expr) -> Vec<&pktbaffle::ast::Primitive> {
+    use pktbaffle::ast::Expr;
+    match e {
+        Expr::And(a, b) => [and_terms(a), and_terms(b)].concat(),
+        Expr::Primitive(p) => vec![p],
+        other => panic!("not an `and` chain: {other:?}"),
+    }
+}
+
+#[test]
+fn byte_access_parses_as_header_checks_and_access() {
+    use pktbaffle::ast::{Layer, Primitive, Proto};
+
+    for (filter, proto, layer) in [
+        ("ip[8] = 64", Proto::Ip, Layer::Net),
+        ("ip6[6] = 6", Proto::Ip6, Layer::Net),
+        ("tcp[13] = 2", Proto::Num(6), Layer::Trans),
+        ("udp[0:2] = 53", Proto::Num(17), Layer::Trans),
+        ("icmp[0] = 8", Proto::Icmp, Layer::Trans),
+    ] {
+        let expr = ast(filter);
+        let terms = and_terms(&expr);
+        assert_eq!(terms[0], &Primitive::Proto(proto), "{filter}");
+        let Some(Primitive::ByteAccess(access)) = terms.last() else {
+            panic!("{filter}: {terms:?}");
+        };
+        assert_eq!(access.layer, layer, "{filter}");
+        // Transport accesses also require "not a later fragment":
+        // ip[6:2] & 0x1fff = 0.
+        if layer == Layer::Trans {
+            assert_eq!(terms.len(), 3, "{filter}");
+            let fragment_check = ast("ip[6:2] & 0x1fff = 0");
+            assert_eq!(terms[1], and_terms(&fragment_check)[1], "{filter}");
+        } else {
+            assert_eq!(terms.len(), 2, "{filter}");
+        }
+    }
+
+    for filter in ["tcp[0:3] = 0", "ip[0:0] = 0", "udp[] = 0", "tcp[13] &"] {
+        assert!(pktbaffle::parse(filter).is_err(), "{filter}");
     }
 }

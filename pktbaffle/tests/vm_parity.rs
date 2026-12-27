@@ -2842,3 +2842,150 @@ fn double_equals_and_inclusive_lengths() {
         }
     }
 }
+
+// ── Every and / or / not combination of three primitives (#128) ──────────────
+
+/// Verdicts of libpcap 1.10.3 for each filter the loops below build with `and`
+/// / `or`, in loop order: two hex digits per filter, bit `i` set if packet `i`
+/// matched. Made once with `pcap_compile` (optimize = 1) and
+/// `pcap_offline_filter` on these eight packets; DLT_EN10MB, DLT_RAW and
+/// DLT_LINUX_SLL gave the same string. CI has no libpcap, so it is pinned here.
+const AND_OR_NOT_VERDICTS: &str = concat!(
+    "8020401008020401f8f2f4f18f2f4f1fe0b0d0700e0b0d07fefbfdf7efbfdf7f",
+    "8020080240100401eabaaeabd5755d57a8a28a2a54514515fefbefbffdf7df7f",
+    "8040201008040201f8f4f2f18f4f2f1fe0d0b0700e0d0b07fefdfbf7efdfbf7f",
+    "8040080420100201ecdccecdb3733b37c8c48c4c32312313fefdefdffbf7bf7f",
+    "8008200240041001eaaebaabd55d7557a88aa22a54455115feeffbbffddff77f",
+    "8008400420021001eccedccdb33b7337c88cc44c32233113feeffddffbbff77f",
+);
+
+/// All 3! orders of three independent primitives, every `and` / `or` /
+/// juxtaposition between them and every placing of `not`, on the eight packets
+/// that give the primitives every combination of truth values.
+///
+/// libpcap rejects juxtaposed primitives as a syntax error, so it has no
+/// verdict for them: where pktbaffle accepts one (#179) it must mean `and`.
+#[test]
+fn and_or_juxtaposition_not_combinations_match_libpcap() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+
+    // Packet `i`: bit 2 = IPv6, bit 1 = UDP (else TCP), bit 0 = port 80.
+    let packets: Vec<Vec<u8>> = (0..8)
+        .map(|i| {
+            let port = if i & 1 != 0 { 80 } else { 22 };
+            match (i & 4 != 0, i & 2 != 0) {
+                (false, false) => tcp(IP_A, IP_B, 1234, port),
+                (false, true) => udp(IP_A, IP_B, 1234, port),
+                (true, false) => eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, port, 0x02),
+                (true, true) => eth_ipv6_udp(IPV6_A, IPV6_B, 1234, port),
+            }
+        })
+        .collect();
+    let links: Vec<(LinkType, Vec<Vec<u8>>)> = vec![
+        (LinkType::Ethernet, packets.clone()),
+        (
+            LinkType::RawIp,
+            packets.iter().map(|p| p[14..].to_vec()).collect(),
+        ),
+        (
+            LinkType::LinuxSll,
+            packets
+                .iter()
+                .map(|p| {
+                    let mut sll = vec![0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0];
+                    sll.extend_from_slice(&p[12..]);
+                    sll
+                })
+                .collect(),
+        ),
+    ];
+
+    const PRIMITIVES: [&str; 3] = ["udp", "port 80", "ip6"];
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    // `""` is juxtaposition.
+    const OPERATORS: [&str; 3] = ["and", "or", ""];
+
+    let mut bad = Vec::new();
+    let mut checked = 0;
+    for (order_index, order) in ORDERS.into_iter().enumerate() {
+        for (first, op1) in OPERATORS.into_iter().enumerate() {
+            for (second, op2) in OPERATORS.into_iter().enumerate() {
+                for nots in 0..8 {
+                    let [a, b, c] = std::array::from_fn(|i| {
+                        let not = if nots >> i & 1 != 0 { "not " } else { "" };
+                        format!("{not}{}", PRIMITIVES[order[i]])
+                    });
+                    // `udp port 80` side by side is one qualified primitive,
+                    // not juxtaposition, and libpcap rejects `ip6 port 80`.
+                    let qualifies = |left: &str, op: &str, right: &str| {
+                        op.is_empty()
+                            && (left.ends_with("udp") || left.ends_with("ip6"))
+                            && right == "port 80"
+                    };
+                    if qualifies(&a, op1, &b) || qualifies(&b, op2, &c) {
+                        continue;
+                    }
+                    let filter = format!("{a} {op1} {b} {op2} {c}");
+                    // Juxtaposition reads the table's `and` entry.
+                    let (first, second) = (usize::from(first == 1), usize::from(second == 1));
+                    let at = 2 * (((order_index * 2 + first) * 2 + second) * 8 + nots);
+                    let want = u8::from_str_radix(&AND_OR_NOT_VERDICTS[at..at + 2], 16).unwrap();
+                    for (link, packets) in &links {
+                        let (cbpf, ebpf) = match (
+                            compile(&filter, *link, Target::Classic),
+                            compile(&filter, *link, Target::Extended),
+                        ) {
+                            (Ok(c), Ok(e)) => (c, e),
+                            _ if op1.is_empty() || op2.is_empty() => continue,
+                            (c, e) => panic!("{filter:?} {link:?}: {:?} {:?}", c.err(), e.err()),
+                        };
+                        checked += 1;
+                        let insns = ebpf.as_extended().unwrap().instructions();
+                        let mut got = (0u8, 0u8);
+                        for (i, packet) in packets.iter().enumerate() {
+                            got.0 |= u8::from(pktbaffle::vm::run(cbpf.instructions(), packet)) << i;
+                            let e = run_ebpf(insns, packet, Endian::Little) == Ok(Verdict::Match);
+                            got.1 |= u8::from(e) << i;
+                        }
+                        if got != (want, want) {
+                            bad.push(format!(
+                                "{filter:?} {link:?}: want {want:02x}, cBPF {:02x}, eBPF {:02x}",
+                                got.0, got.1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked >= 6 * 4 * 8 * 3, "only {checked} checked");
+    assert!(
+        bad.is_empty(),
+        "{} differ:\n{}",
+        bad.len(),
+        bad[..bad.len().min(20)].join("\n")
+    );
+}
+
+// ── `!` / `not` chains around the old depth limit (#135) ─────────────────────
+
+/// libpcap 1.10.3 gives an even chain the verdicts of `tcp` and an odd one
+/// those of `not tcp`.
+#[test]
+fn not_chains_keep_their_parity() {
+    let packets = [tcp(IP_A, IP_B, 1234, 80), udp(IP_A, IP_B, 1234, 53)];
+    for n in [2, 3, 255, 256, 257] {
+        for not in ["!", "not "] {
+            let filter = format!("{}tcp", not.repeat(n));
+            let got = packets.each_ref().map(|p| run_filter(&filter, p));
+            assert_eq!(got, [n % 2 == 0, n % 2 != 0], "{not:?} x {n}");
+        }
+    }
+}

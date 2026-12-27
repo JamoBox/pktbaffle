@@ -1,3 +1,7 @@
 target/
-corpus/
+# The corpus is ignored but for the committed `seed-*` regression inputs.
+corpus/*
+!corpus/fuzz_compile/
+corpus/fuzz_compile/*
+!corpus/fuzz_compile/seed-*
 artifacts/
