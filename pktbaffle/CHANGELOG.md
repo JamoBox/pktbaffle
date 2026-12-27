@@ -16,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `portrange 100-50` was stored as written and compiled to a never-matching
   program; libpcap treats it as `portrange 50-100`. Bounds are now
   swapped for every `portrange` spelling and for a hand-built `PortRange`.
+- **Form feed (0x0C) is no longer treated as whitespace** (#209). The lexer
+  used `u8::is_ascii_whitespace()`, which includes form feed while libpcap's
+  scanner skips only space, tab, CR and LF. Filters containing 0x0C now return
+  `Err(LexError)` instead of compiling.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a
