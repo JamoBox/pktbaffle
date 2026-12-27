@@ -537,6 +537,41 @@ fn pppoes_with_id() {
     eth("pppoes 100");
 }
 
+/// libpcap 1.10.3 rejects each of the first list ("no VLAN match after MPLS",
+/// "no VLAN support for PPP", "unsupported protocol over mpls", ...) and
+/// accepts the second (#142).
+#[test]
+fn impossible_encapsulations_are_rejected() {
+    for target in [Target::Classic, Target::Extended] {
+        for f in [
+            "mpls and vlan",
+            "mpls or vlan 5",
+            "mpls and arp",
+            "mpls and pppoes",
+            "mpls and pppoed",
+            "mpls and ether proto 0x88cc",
+            "pppoes and vlan",
+            "vlan and pppoes and vlan",
+            "pppoes and ether host aa:bb:cc:dd:ee:ff",
+            "pppoes and ether multicast",
+            "pppoes and mpls and ether broadcast",
+        ] {
+            assert!(compile(f, LinkType::Ethernet, target).is_err(), "{f:?}");
+        }
+        for f in [
+            "vlan and mpls and ip",
+            "vlan and pppoes and tcp",
+            "vlan and pppoes and mpls 5 and ip6",
+            "pppoes and pppoes",
+            "pppoes and arp",
+            "mpls and ether host aa:bb:cc:dd:ee:ff",
+            "mpls and ether[0] = 1",
+        ] {
+            compile(f, LinkType::Ethernet, target).unwrap_or_else(|e| panic!("{f:?}: {e}"));
+        }
+    }
+}
+
 // ── Syntax parity: packet data / byte access ──────────────────────────────────
 // pcap-filter(7): expr relop expr, where expr can use proto[offset:size],
 //                 named field constants (tcpflags, icmptype, etc.)

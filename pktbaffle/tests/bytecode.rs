@@ -159,14 +159,17 @@ fn ip6_multicast_checks_first_dest_byte() {
 
 // ── VLAN ─────────────────────────────────────────────────────────────────────
 
+// The three tag types libpcap 1.10.3 tests (#155).
 #[test]
-fn vlan_any_checks_ethertype_8100() {
+fn vlan_any_checks_tag_ethertypes() {
     let prog = eth("vlan");
     assert_eq!(
         prog,
         vec![
             insn(LDH_ABS, 0, 0, 12),
-            insn(JEQ_K, 0, 1, 0x8100),
+            insn(JEQ_K, 2, 0, 0x8100),
+            insn(JEQ_K, 1, 0, 0x88a8),
+            insn(JEQ_K, 0, 1, 0x9100),
             insn(RET_K, 0, 0, ACCEPT),
             insn(RET_K, 0, 0, DROP),
         ]
@@ -177,20 +180,20 @@ fn vlan_any_checks_ethertype_8100() {
 #[test]
 fn vlan_with_id_masks_tci() {
     let prog = eth("vlan 100");
-    // [0] ldh[12], [1] jeq 0x8100 jf→[6=DROP]
-    // [2] ldh[14], [3] and 0x0fff, [4] jeq 100 jf→[6=DROP]
-    // [5] ACCEPT, [6] DROP
-    assert_eq!(prog[0], insn(LDH_ABS, 0, 0, 12));
-    assert_eq!(prog[1].code, JEQ_K);
-    assert_eq!(prog[1].k, 0x8100);
-    assert_eq!(prog[1].jf, 4); // skip [2,3,4,5] to DROP at [6]
-    assert_eq!(prog[2], insn(LDH_ABS, 0, 0, 14));
-    assert_eq!(prog[3], insn(AND_K, 0, 0, 0x0fff));
-    assert_eq!(prog[4].code, JEQ_K);
-    assert_eq!(prog[4].k, 100);
-    assert_eq!(prog[5], insn(RET_K, 0, 0, ACCEPT));
-    assert_eq!(prog[6], insn(RET_K, 0, 0, DROP));
-    assert_eq!(prog.len(), 7);
+    assert_eq!(
+        prog,
+        vec![
+            insn(LDH_ABS, 0, 0, 12),
+            insn(JEQ_K, 2, 0, 0x8100),
+            insn(JEQ_K, 1, 0, 0x88a8),
+            insn(JEQ_K, 0, 4, 0x9100),
+            insn(LDH_ABS, 0, 0, 14),
+            insn(AND_K, 0, 0, 0x0fff),
+            insn(JEQ_K, 0, 1, 100),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
 }
 
 // ── MPLS ─────────────────────────────────────────────────────────────────────

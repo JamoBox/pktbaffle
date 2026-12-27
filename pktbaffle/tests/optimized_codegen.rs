@@ -501,14 +501,10 @@ mod semantics {
         assert!(matches(f, &arp()));
     }
 
-    // ── contradictory chains keep their (never-matching) semantics ─────────
-
     #[test]
-    fn vlan_then_ip_still_never_matches_plain_frames() {
-        // This dialect does not shift offsets after `vlan`, so `vlan and ip`
-        // cannot match: a plain IPv4 frame fails the vlan check and a tagged
-        // frame fails the ip check. The optimizer must preserve that, not
-        // "fix" it.
+    fn vlan_then_ip_needs_a_whole_tag() {
+        // `ip` is tested behind the tag, so neither a plain IPv4 frame nor one
+        // that merely has the tag's ethertype matches.
         let f = "vlan and ip and tcp port 80";
         assert!(!matches(f, &tcp4(80, 1)));
         let mut tagged = tcp4(80, 1);
@@ -537,6 +533,9 @@ mod semantics {
     /// each primitive compiled alone carries no inherited facts, so any
     /// unsound elision in the compound shows up as a mismatch.
     ///
+    /// `vlan`, `mpls` and `pppoes` are left out: they change what later
+    /// primitives mean (see `ENCAP_VERDICTS` in `vm_parity.rs`).
+    ///
     /// Packets are sized so no in-pool primitive performs an out-of-bounds
     /// load on them; an OOB aborts the whole program rather than just one
     /// arm, which would make the OR comparison invalid.
@@ -563,10 +562,8 @@ mod semantics {
             "sctp port 9899",
             "ether host aa:bb:cc:dd:ee:ff",
             "ether multicast",
-            "vlan",
-            "vlan 100",
-            "mpls",
-            "pppoes",
+            "ether proto 0x8100",
+            "pppoed",
             "ip multicast",
             "ip broadcast",
             "ip6 multicast",
@@ -676,7 +673,7 @@ mod semantics {
             ("ip", "tcp", "port 80"),
             ("tcp", "port 80", "port 443"),
             ("ip6", "icmp6", "len > 50"),
-            ("vlan", "ip", "tcp port 80"),
+            ("ether proto 0x8100", "ip", "tcp port 80"),
             ("port 80", "tcp port 80", "udp"),
             ("host 10.0.0.1", "tcp", "dst port 443"),
             ("net 10.0.0.0/8", "udp port 53", "ip multicast"),
