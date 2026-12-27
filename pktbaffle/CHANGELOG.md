@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`Program` Display prints `ja` targets as absolute instruction indices**
+  (#215). Unconditional jump targets were printed as the raw relative offset
+  while conditional jumps used absolute indices, so disassembly mixed the two.
+  Standalone `Insn` Display still prints the raw offset.
 - **`and` / `or` precedence now matches libpcap** (#128). The parser gave `and`
   higher precedence than `or`; libpcap (`%left OR AND`, pcap-filter(7)) gives
   `and`, `or` and juxtaposition *equal* precedence, left-associative. This is a
