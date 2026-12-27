@@ -271,3 +271,14 @@ pub fn ip_packet(v6: bool, ext: Option<(u8, u16)>, proto: u8) -> Vec<u8> {
     p.extend_from_slice(&[0; 16]);
     p
 }
+
+/// Ethernet / MPLS (label, bottom-of-stack, TTL 64) / IPv4 header.
+pub fn eth_mpls(ethertype: u16, label: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&MAC_B);
+    p.extend_from_slice(&MAC_A);
+    p.extend_from_slice(&ethertype.to_be_bytes());
+    p.extend_from_slice(&((label << 12) | (1 << 8) | 64).to_be_bytes());
+    p.extend_from_slice(&tcp(IP_A, IP_B, 1234, 80)[14..34]);
+    p
+}

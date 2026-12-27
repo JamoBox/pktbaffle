@@ -1417,16 +1417,6 @@ fn accepted_ipv6_nets_still_match() {
 // ── MPLS ethertype and label (#185, #147) ─────────────────────────────────────
 // libpcap 1.10.3 matches only EtherType 0x8847 and checks the label for it.
 
-fn eth_mpls(ethertype: u16, label: u32) -> Vec<u8> {
-    let mut p = Vec::new();
-    p.extend_from_slice(&MAC_B);
-    p.extend_from_slice(&MAC_A);
-    p.extend_from_slice(&ethertype.to_be_bytes());
-    p.extend_from_slice(&((label << 12) | (1 << 8) | 64).to_be_bytes());
-    p.extend_from_slice(&tcp(IP_A, IP_B, 1234, 80)[14..34]);
-    p
-}
-
 #[test]
 fn mpls_matches_unicast_and_checks_label() {
     let unicast_100 = eth_mpls(0x8847, 100);
