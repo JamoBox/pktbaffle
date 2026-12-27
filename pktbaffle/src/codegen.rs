@@ -237,32 +237,34 @@ enum Work<'e> {
 enum L4Set {
     /// Exactly one protocol number.
     One(u8),
-    /// TCP (6) or UDP (17) — the unqualified `port` / `portrange` set.
-    TcpOrUdp,
+    /// TCP (6), UDP (17) or SCTP (132) — the unqualified `port` / `portrange`
+    /// set, as in libpcap (#154).
+    TcpUdpSctp,
 }
 
 impl L4Set {
     fn contains(self, p: u8) -> bool {
         match self {
             L4Set::One(x) => x == p,
-            L4Set::TcpOrUdp => p == 6 || p == 17,
+            L4Set::TcpUdpSctp => matches!(p, 6 | 17 | 132),
         }
     }
 
     fn subset_of(self, other: L4Set) -> bool {
         match (self, other) {
             (L4Set::One(a), o) => o.contains(a),
-            (L4Set::TcpOrUdp, L4Set::TcpOrUdp) => true,
-            (L4Set::TcpOrUdp, L4Set::One(_)) => false,
+            (L4Set::TcpUdpSctp, L4Set::TcpUdpSctp) => true,
+            (L4Set::TcpUdpSctp, L4Set::One(_)) => false,
         }
     }
 
-    /// Smallest representable set containing both, if one exists.
+    /// Smallest representable set containing both, if one exists. It may be
+    /// larger than their union: a proven set only bounds the protocol.
     fn join(a: L4Set, b: L4Set) -> Option<L4Set> {
         if a == b {
             Some(a)
-        } else if a.subset_of(L4Set::TcpOrUdp) && b.subset_of(L4Set::TcpOrUdp) {
-            Some(L4Set::TcpOrUdp)
+        } else if a.subset_of(L4Set::TcpUdpSctp) && b.subset_of(L4Set::TcpUdpSctp) {
+            Some(L4Set::TcpUdpSctp)
         } else {
             None
         }
@@ -272,7 +274,7 @@ impl L4Set {
 /// Map a port-filter protocol qualifier to its L4 protocol set.
 fn l4set_for(proto: Option<Proto>) -> Result<L4Set> {
     match proto {
-        None => Ok(L4Set::TcpOrUdp),
+        None => Ok(L4Set::TcpUdpSctp),
         Some(Proto::Tcp) => Ok(L4Set::One(6)),
         Some(Proto::Udp) => Ok(L4Set::One(17)),
         Some(Proto::Sctp) => Ok(L4Set::One(132)),
@@ -334,8 +336,8 @@ impl Facts {
     /// Facts valid where two paths join: only what holds on both. Both must
     /// be about the same headers.
     fn meet(a: &Facts, b: &Facts) -> Facts {
-        // The proven protocol set at a join is the union of the two paths'
-        // sets, when that union is representable.
+        // The protocol at a join is in the union of the two paths' sets, so
+        // in any set containing both.
         let join = |x: Option<L4Set>, y: Option<L4Set>| L4Set::join(x?, y?);
         Facts {
             net: b.net,
@@ -1421,15 +1423,17 @@ impl Codegen {
 
     /// Emit an L4 protocol match against A (which must already hold the
     /// protocol / next-header byte).
-    /// For [`L4Set::TcpOrUdp`], the TCP jeq's jt is resolved immediately to
-    /// jump past the UDP check so it doesn't leak into the success patches.
+    /// For [`L4Set::TcpUdpSctp`], the first two jeqs' jts are resolved
+    /// immediately to jump past the last check so they don't leak into the
+    /// success patches.
     fn emit_l4_set_check(&mut self, want: L4Set) -> Patch {
         match want {
             L4Set::One(n) => self.eq(n as u32),
-            L4Set::TcpOrUdp => {
+            L4Set::TcpUdpSctp => {
                 let is_tcp = Patch::Jt(self.push(Insn::jeq_k(6, 0, 0)));
-                let fail = self.eq(17);
-                self.resolve(is_tcp, self.insns.len());
+                let is_udp = Patch::Jt(self.push(Insn::jeq_k(17, 0, 0)));
+                let fail = self.eq(132);
+                self.resolve_all(vec![is_tcp, is_udp], self.insns.len());
                 fail
             }
         }

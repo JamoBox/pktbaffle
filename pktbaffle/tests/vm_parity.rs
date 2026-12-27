@@ -2800,6 +2800,50 @@ fn protocol_before_direction_matches_like_libpcap() {
     check_verdicts(ALL_LINKS, PROTO_DIR_VERDICTS, &frames);
 }
 
+// ── Unqualified ports include SCTP (#154) ─────────────────────────────────────
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`], for packets with
+/// ports 1234 -> 80 (or the same bytes): SCTP over IPv4 and IPv6, TCP, UDP over
+/// IPv6, ICMP, ESP over IPv4 and IPv6.
+const UNQUALIFIED_PORT_VERDICTS: &[(&str, [u8; 7])] = &[
+    ("port 80", [1, 1, 1, 1, 0, 0, 0]),
+    ("src port 1234", [1, 1, 1, 1, 0, 0, 0]),
+    ("src port 80", [0, 0, 0, 0, 0, 0, 0]),
+    ("dst port 80", [1, 1, 1, 1, 0, 0, 0]),
+    ("portrange 70-90", [1, 1, 1, 1, 0, 0, 0]),
+    ("not port 80", [0, 0, 0, 0, 1, 1, 1]),
+    ("sctp and port 80", [1, 1, 0, 0, 0, 0, 0]),
+    ("sctp dst port 80", [1, 1, 0, 0, 0, 0, 0]),
+    ("sctp port 80 and portrange 50-1000", [1, 1, 0, 0, 0, 0, 0]),
+    // What is proven about the protocol before `port` still holds.
+    ("(tcp or udp) and port 80", [0, 0, 1, 1, 0, 0, 0]),
+    (
+        "(tcp port 80 or udp port 80) and dst port 80",
+        [0, 0, 1, 1, 0, 0, 0],
+    ),
+    ("(tcp or udp or sctp) and port 80", [1, 1, 1, 1, 0, 0, 0]),
+];
+
+#[test]
+fn unqualified_ports_match_sctp_like_libpcap() {
+    let frames = [
+        (false, 132),
+        (true, 132),
+        (false, 6),
+        (true, 17),
+        (false, 1),
+        (false, 50),
+        (true, 50),
+    ]
+    .map(|(v6, proto)| {
+        let mut p = vec![0; 12];
+        p.extend(if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 }.to_be_bytes());
+        p.extend(ip_packet(v6, None, proto));
+        p
+    });
+    check_verdicts(ALL_LINKS, UNQUALIFIED_PORT_VERDICTS, &frames);
+}
+
 // ── Direction qualifier order (#195) ──────────────────────────────────────────
 
 #[test]
