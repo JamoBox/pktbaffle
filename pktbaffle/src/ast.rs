@@ -101,7 +101,8 @@ pub enum Proto {
     Icmp6,
     Igmp,
     Sctp,
-    /// Raw IPv4 IP-protocol number (0–255).
+    /// IPv4 protocol number (0–255): `ip proto N`. See also
+    /// [`Primitive::AnyIpProto`].
     Num(u8),
     /// IPv6 next-header protocol number.
     Ip6Proto(u8),
@@ -132,6 +133,9 @@ pub enum Primitive {
     Net6 { net: Ipv6Net, dir: Dir },
     /// Match on L4 / L3 protocol.
     Proto(Proto),
+    /// Match on an IP protocol number over IPv4 or IPv6: `proto N`, `esp`,
+    /// `ah`, `pim`.
+    AnyIpProto(u8),
     /// Match on Ethernet MAC address.
     EtherHost { addr: MacAddr, dir: Dir },
     /// Match on Ethernet type field (e.g. 0x0800 for IP).

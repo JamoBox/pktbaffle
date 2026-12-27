@@ -396,21 +396,21 @@ impl Parser<'_> {
             Some(Token::Proto) => {
                 self.advance();
                 let n = self.parse_u32()?;
-                Ok(Primitive::Proto(Proto::Num(n as u8)))
+                Ok(Primitive::AnyIpProto(n as u8))
             }
 
             // ── additional IP protocol keywords ──────────────────────────────
             Some(Token::Ah) => {
                 self.advance();
-                Ok(Primitive::Proto(Proto::Num(51)))
+                Ok(Primitive::AnyIpProto(51))
             }
             Some(Token::Esp) => {
                 self.advance();
-                Ok(Primitive::Proto(Proto::Num(50)))
+                Ok(Primitive::AnyIpProto(50))
             }
             Some(Token::Pim) => {
                 self.advance();
-                Ok(Primitive::Proto(Proto::Num(103)))
+                Ok(Primitive::AnyIpProto(103))
             }
             Some(Token::Igrp) => {
                 self.advance();

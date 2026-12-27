@@ -245,3 +245,29 @@ pub fn eth_ipv6_udp(src_ip: [u8; 16], dst_ip: [u8; 16], src_port: u16, dst_port:
     p.extend_from_slice(&[0x00, 0x00]);
     p
 }
+
+/// Bare IP packet (no link header) with IP protocol `proto` and L4 ports
+/// 1234 -> 80: IPv4, or IPv6 with `ext` = an extension header's own next-header
+/// value (44 = fragment, 0 = hop-by-hop) and bytes 2..4 (fragment offset).
+pub fn ip_packet(v6: bool, ext: Option<(u8, u16)>, proto: u8) -> Vec<u8> {
+    let mut p = if v6 {
+        let mut p = vec![0x60, 0, 0, 0, 0, 28, ext.map_or(proto, |e| e.0), 64];
+        p.extend_from_slice(&IPV6_A);
+        p.extend_from_slice(&IPV6_B);
+        if let Some((_, frag)) = ext {
+            p.extend_from_slice(&[proto, 0]);
+            p.extend_from_slice(&frag.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0, 1]);
+        }
+        p
+    } else {
+        let mut p = vec![0x45, 0, 0, 40, 0, 0, 0, 0, 64, proto, 0, 0];
+        p.extend_from_slice(&IP_A);
+        p.extend_from_slice(&IP_B);
+        p
+    };
+    p.extend_from_slice(&1234u16.to_be_bytes());
+    p.extend_from_slice(&80u16.to_be_bytes());
+    p.extend_from_slice(&[0; 16]);
+    p
+}
