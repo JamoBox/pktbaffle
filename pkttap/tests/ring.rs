@@ -19,6 +19,8 @@ use pkttap::{Capture, FanoutGroup, FanoutMode, RingConfig};
 /// UDP port the live tests filter on; unusual enough not to collide with
 /// whatever else is running on the machine.
 const TEST_PORT: u16 = 45871;
+/// A port of its own, so that other tests' packets don't fill the buffer.
+const BUFFER_TIMEOUT_PORT: u16 = 45874;
 const PAYLOAD: &[u8] = b"pkttap-tpacket-v3-ring-test";
 /// How long a live test waits for its own packets before giving up.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -346,6 +348,30 @@ fn blocking_ring_waits_for_a_packet() {
         "captured frame does not end with the test payload: {data:02x?}"
     );
     reader.join().expect("reader thread");
+}
+
+/// `buffer_timeout` replaces the ring's own `retire_timeout`: a lone packet is
+/// held for about the former, not the latter.
+#[test]
+fn buffer_timeout_replaces_retire_timeout() {
+    let start = Instant::now();
+    let Ok(mut cap) = Capture::live("lo")
+        .filter(format!("udp dst port {BUFFER_TIMEOUT_PORT}").as_str())
+        .buffer_timeout(Duration::from_millis(1500))
+        .ring(RingConfig::new().retire_timeout(Duration::from_millis(5)))
+        .open()
+    else {
+        eprintln!("skipping live ring test: cannot capture on lo");
+        return;
+    };
+
+    let tx = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    tx.send_to(PAYLOAD, format!("127.0.0.1:{BUFFER_TIMEOUT_PORT}"))
+        .expect("send");
+    let pkt = cap.next().expect("ring read failed").expect("a packet");
+    assert!(pkt.data().ends_with(PAYLOAD));
+    let held = start.elapsed();
+    assert!(held > Duration::from_millis(500), "held for only {held:?}");
 }
 
 /// Reading more packets than the ring holds forces every block to be released

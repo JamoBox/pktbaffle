@@ -14,6 +14,7 @@ use std::ffi::{CStr, CString};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use libloading::Library;
 
@@ -24,6 +25,9 @@ use crate::stats::CaptureStats;
 // ── C types ──────────────────────────────────────────────────────────────────
 
 const PCAP_ERRBUF_SIZE: usize = 256;
+
+/// How long Npcap may hold packets back, unless the caller chooses.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 // Opaque pcap session handle.
 #[repr(C)]
@@ -186,7 +190,7 @@ unsafe impl Send for Handle {}
 impl Handle {
     /// Open a live handle on `iface`: a device's description or name, in any
     /// case, or a raw `\Device\` path, which need not be listed.
-    fn open(iface: &str, snaplen: u32, promiscuous: bool) -> Result<Self> {
+    fn open(iface: &str, snaplen: u32, promiscuous: bool, timeout: Duration) -> Result<Self> {
         let lib = npcap()?;
         let is_path = iface.starts_with("\\Device\\") || iface.starts_with("\\\\Device\\");
         let device = if is_path {
@@ -208,7 +212,8 @@ impl Handle {
                 device.as_ptr(),
                 snaplen as i32,
                 promiscuous.into(),
-                100, // 100 ms read timeout; next_packet loops on timeout
+                // next_packet loops when this read timeout expires
+                timeout.as_millis().min(i32::MAX as u128) as i32,
                 errbuf.as_mut_ptr(),
             )
         };
@@ -268,8 +273,10 @@ impl WindowsLive {
         // Windows Npcap embeds timestamps in PcapPkthdr; NIC hardware timestamps
         // are not accessible through the Npcap/WinPcap API.
         _timestamp_mode: crate::timestamp::TimestampMode,
+        buffer_timeout: Option<Duration>,
     ) -> Result<Self> {
-        let handle = Handle::open(iface, snaplen, promiscuous)?;
+        let timeout = buffer_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
+        let handle = Handle::open(iface, snaplen, promiscuous, timeout)?;
         if let Some(prog) = filter {
             handle.set_filter(prog.instructions())?;
         }
@@ -343,7 +350,7 @@ impl WindowsLive {
                     )));
                 }
                 // No packet: "nothing ready" in non-blocking mode, otherwise
-                // the 100 ms read timeout expired — retry.
+                // the read timeout expired — retry.
                 0 if self.nonblocking.load(Ordering::Acquire) => return Ok(None),
                 0 => continue,
                 _ => return Err(self.handle.last_error("pcap_next_ex")),
@@ -384,7 +391,7 @@ pub struct WindowsInjector {
 
 impl WindowsInjector {
     pub fn open(iface: &str) -> Result<Self> {
-        let handle = Handle::open(iface, 65535, false)?;
+        let handle = Handle::open(iface, 65535, false, DEFAULT_READ_TIMEOUT)?;
         handle.set_filter(&[pktbaffle::bpf::Insn::ret_k(pktbaffle::bpf::BPF_DROP)])?;
         Ok(Self {
             link_type: handle.link_type(),
@@ -420,7 +427,7 @@ impl WindowsInjector {
 
 /// Query the link type by opening a temporary capture handle and reading the DLT.
 pub fn query_link_type(iface: &str) -> Result<LinkType> {
-    Ok(Handle::open(iface, 65535, false)?.link_type())
+    Ok(Handle::open(iface, 65535, false, DEFAULT_READ_TIMEOUT)?.link_type())
 }
 
 /// List available network interfaces by their friendly names.

@@ -22,6 +22,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   concatenated files. Packets of later sections got the link types of the first.
 - **A pcapng packet from an interface that the file does not describe is an
   error**, as in libpcap. It was read as Ethernet.
+- **`CaptureBuilder::buffer_timeout` takes effect.** It was ignored. It now sets
+  Npcap's read timeout on Windows, `BIOCSRTIMEOUT` on macOS and the ring's
+  `retire_timeout` on Linux. Without a ring, Linux delivers each packet at once,
+  so there it still has no effect. Captures that don't set it behave as before.
 
 ## [0.5.0] - 2026-12-27
 

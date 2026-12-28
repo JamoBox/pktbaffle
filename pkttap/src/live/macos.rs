@@ -9,6 +9,7 @@
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
@@ -18,6 +19,7 @@ use crate::stats::CaptureStats;
 const BIOCSETIF: libc::c_ulong = 0x8020426c;
 const BIOCSETF: libc::c_ulong = 0x80104267;
 const BIOCIMMEDIATE: libc::c_ulong = 0x80044270;
+const BIOCSRTIMEOUT: libc::c_ulong = 0x8010426d;
 const BIOCPROMISC: libc::c_ulong = 0x20004269;
 const BIOCGBLEN: libc::c_ulong = 0x40044266;
 const BIOCGDLT: libc::c_ulong = 0x4004426a;
@@ -78,12 +80,26 @@ impl MacosLive {
         // macOS BPF embeds kernel timestamps in bpf_hdr; hardware timestamps
         // are not exposed through the BPF device interface.
         _timestamp_mode: crate::timestamp::TimestampMode,
+        buffer_timeout: Option<Duration>,
     ) -> Result<Self> {
         let fd = open_bpf_device()?;
 
-        // Set immediate mode so read() returns as soon as a packet arrives
-        let one: libc::c_uint = 1;
-        super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCIMMEDIATE, &one) })?;
+        match buffer_timeout {
+            // read() returns when the buffer is full or the timeout expires,
+            // with nothing if there was no packet; next_packet then reads again.
+            Some(d) => {
+                let tv = libc::timeval {
+                    tv_sec: d.as_secs() as libc::time_t,
+                    tv_usec: d.subsec_micros() as libc::suseconds_t,
+                };
+                super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSRTIMEOUT, &tv) })?;
+            }
+            // Immediate mode: read() returns as soon as a packet arrives
+            None => {
+                let one: libc::c_uint = 1;
+                super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCIMMEDIATE, &one) })?;
+            }
+        }
 
         bind_interface(&fd, iface)?;
         let link_type = device_link_type(&fd);
@@ -406,12 +422,16 @@ mod tests {
             | num as libc::c_ulong
     }
 
-    /// The write-direction BPF ioctls are hand-encoded; check them against the
-    /// macro so a typo cannot silently issue the wrong request.
+    /// These BPF ioctls are hand-encoded; check them against the macro so a
+    /// typo cannot silently issue the wrong request.
     #[test]
     fn write_ioctl_codes_match_iow_encoding() {
         assert_eq!(BIOCSETIF, iow_b(108, std::mem::size_of::<libc::ifreq>()));
         assert_eq!(BIOCSETF, iow_b(103, std::mem::size_of::<BpfProgram>()));
+        assert_eq!(
+            BIOCSRTIMEOUT,
+            iow_b(109, std::mem::size_of::<libc::timeval>())
+        );
         assert_eq!(
             BIOCSHDRCMPLT,
             iow_b(117, std::mem::size_of::<libc::c_uint>())
