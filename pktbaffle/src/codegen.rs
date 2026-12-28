@@ -564,7 +564,7 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         Primitive::EtherHost { .. }
         | Primitive::EtherMulticast
         | Primitive::Len { .. }
-        | Primitive::ByteAccess(_)
+        | Primitive::Relation(_)
         | Primitive::Inbound
         | Primitive::Outbound => {}
     }
@@ -635,6 +635,149 @@ fn merge_negations(expr: &Expr) -> Expr {
         done.push((merged, true, r_and));
     }
     done.pop().expect("one result").0
+}
+
+// ── Arithmetic ────────────────────────────────────────────────────────────────
+
+fn size_bits(size: AccessSize) -> u16 {
+    match size {
+        AccessSize::Byte => BPF_B,
+        AccessSize::Half => BPF_H,
+        AccessSize::Word => BPF_W,
+    }
+}
+
+fn alu_op(op: ArithOp) -> Result<u16> {
+    Ok(match op {
+        ArithOp::And => BPF_AND,
+        ArithOp::Or => BPF_OR,
+        ArithOp::Xor => BPF_XOR,
+        ArithOp::Add => BPF_ADD,
+        ArithOp::Sub => BPF_SUB,
+        ArithOp::Mul => BPF_MUL,
+        ArithOp::Div => BPF_DIV,
+        ArithOp::Mod => {
+            return unsupported("modulo (%) is not supported in byte-access expressions")
+        }
+        ArithOp::Shl => BPF_LSH,
+        ArithOp::Shr => BPF_RSH,
+    })
+}
+
+fn commutes(op: ArithOp) -> bool {
+    use ArithOp::{Add, And, Mul, Or, Xor};
+    matches!(op, Add | And | Mul | Or | Xor)
+}
+
+/// `op` for the operands the other way round.
+fn flip(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        CmpOp::Eq | CmpOp::Ne | CmpOp::BitAnd => op,
+    }
+}
+
+/// One step of `Codegen::eval`.
+enum Step {
+    /// Evaluate the value that this term completes, using scratch slots from
+    /// the second number up.
+    Eval(usize, u32),
+    Emit(Insn),
+    /// Load the field at the offset in A.
+    LoadAt(ByteLoad),
+}
+
+/// How the terms of an expression nest, by the index of each.
+struct Shape {
+    /// The last term of the left operand of a binary operator. That of the
+    /// right one is always the term before the operator.
+    left: Vec<usize>,
+    /// What evaluating up to here overwrites besides A: 0 for nothing, 1 for X,
+    /// n + 1 for X and n scratch slots.
+    cost: Vec<u32>,
+}
+
+impl Shape {
+    fn of(terms: &[ArithTerm]) -> Shape {
+        let mut shape = Shape {
+            left: vec![0; terms.len()],
+            cost: vec![0; terms.len()],
+        };
+        // The last term of each value so far.
+        let mut values: Vec<usize> = Vec::new();
+        for (i, term) in terms.iter().enumerate() {
+            shape.cost[i] = match *term {
+                ArithTerm::Const(_) | ArithTerm::Len => 0,
+                ArithTerm::Load(load) => (load.layer == Layer::Trans) as u32,
+                ArithTerm::LoadAt(_) => shape.cost[values.pop().expect("an offset")].max(1),
+                ArithTerm::Neg => shape.cost[values.pop().expect("an operand")],
+                ArithTerm::Binary(op) => {
+                    let r = values.pop().expect("a right operand");
+                    let l = values.pop().expect("a left operand");
+                    shape.left[i] = l;
+                    let is_const = |i: usize| matches!(terms[i], ArithTerm::Const(_));
+                    if is_const(r) || (is_const(l) && commutes(op)) {
+                        shape.cost[l].max(shape.cost[r])
+                    } else {
+                        let (_, in_x) = shape.order(l, r, commutes(op));
+                        let (a, b) = (shape.cost[l], shape.cost[r]);
+                        a.max(b).max(if in_x { 1 } else { a.min(b).max(1) + 1 })
+                    }
+                }
+            };
+            values.push(i);
+        }
+        shape
+    }
+
+    /// Whether to evaluate `l` before `r`, and whether the first of them can
+    /// wait in X for the other. The one that needs more scratch slots goes
+    /// first, so that a chain of any length needs only one.
+    ///
+    /// The order makes no difference to the verdict: a load past the end of the
+    /// packet drops it wherever it is.
+    fn order(&self, l: usize, r: usize, commutative: bool) -> (bool, bool) {
+        let (a, b) = (self.cost[l], self.cost[r]);
+        let l_first = a > b || (a == b && commutative);
+        (l_first, a.min(b) == 0 && (commutative || !l_first))
+    }
+
+    /// Push the steps, last one first, that leave `l` in A and `r` in X. If
+    /// `commutative` it may be the other way round: returns whether it is.
+    fn pair(
+        &self,
+        steps: &mut Vec<Step>,
+        l: usize,
+        r: usize,
+        commutative: bool,
+        slot: u32,
+    ) -> bool {
+        let (l_first, in_x) = self.order(l, r, commutative);
+        let (first, second) = if l_first { (l, r) } else { (r, l) };
+        if in_x {
+            steps.extend([
+                Step::Eval(second, slot),
+                Step::Emit(Insn::tax()),
+                Step::Eval(first, slot),
+            ]);
+        } else {
+            if l_first && !commutative {
+                steps.push(Step::Emit(Insn::stmt(BPF_LD | BPF_MEM, slot)));
+                steps.push(Step::Emit(Insn::tax()));
+            } else {
+                steps.push(Step::Emit(Insn::ldx_mem(slot)));
+            }
+            steps.extend([
+                Step::Eval(second, slot + 1),
+                Step::Emit(Insn::st(slot)),
+                Step::Eval(first, slot),
+            ]);
+        }
+        l_first && commutative
+    }
 }
 
 // ── Compiler state ────────────────────────────────────────────────────────────
@@ -1002,7 +1145,7 @@ impl Codegen {
             Primitive::Len { op, value } => self.emit_len(*op, *value),
             Primitive::Inbound => self.emit_direction(false),
             Primitive::Outbound => self.emit_direction(true),
-            Primitive::ByteAccess(ba) => self.emit_byte_access(ba),
+            Primitive::Relation(r) => self.emit_relation(r),
         }
     }
 
@@ -1600,92 +1743,137 @@ impl Codegen {
         Ok(self.emit_cmp(op, BPF_K, value))
     }
 
-    // ── raw byte access ───────────────────────────────────────────────────────
+    // ── relations ─────────────────────────────────────────────────────────────
 
-    /// Compare a packet field with a constant, or with another field.
-    fn emit_byte_access(&mut self, ba: &ByteAccess) -> Result<Patches> {
-        let rhs = match &ba.rhs {
-            CmpRhs::Const(value) => {
-                if ba.layer == Layer::Raw && self.link == LinkType::RawIp {
-                    return unsupported(
-                        "raw link-layer byte access cannot be used with RawIp link type",
-                    );
-                }
-                self.load_field(ba.layer, ba.offset as u32, ba.size, false);
-                self.emit_alu_ops(&ba.alu_ops)?;
-                return Ok(self.emit_cmp(ba.op, BPF_K, *value));
-            }
-            CmpRhs::Load(rhs) => rhs,
-        };
-
-        self.load_field(ba.layer, ba.offset as u32, ba.size, false);
-        self.emit_alu_ops(&ba.alu_ops)?;
-        // The left side waits in X, or in M[0] if a transport-layer load needs
-        // X for the header length.
-        let x_is_ihl = ba.layer == Layer::Trans;
-        let use_mem = x_is_ihl || rhs.layer == Layer::Trans;
-        self.push(if use_mem { Insn::st(0) } else { Insn::tax() });
-        self.load_field(rhs.layer, rhs.offset as u32, rhs.size, x_is_ihl);
-        if use_mem {
-            self.push(Insn::ldx_mem(0));
+    fn emit_relation(&mut self, rel: &Relation) -> Result<Patches> {
+        let (mut left, mut op, mut right) = (&rel.left, rel.op, &rel.right);
+        if let [ArithTerm::Const(_)] = left.terms() {
+            (left, op, right) = (right, flip(op), left);
         }
-        // A = right, X = left: test `A op X` with the operator turned round.
-        let op = match ba.op {
-            CmpOp::Lt => CmpOp::Gt,
-            CmpOp::Le => CmpOp::Ge,
-            CmpOp::Gt => CmpOp::Lt,
-            CmpOp::Ge => CmpOp::Le,
-            CmpOp::Eq | CmpOp::Ne | CmpOp::BitAnd => ba.op,
+        let terms = [left.terms(), right.terms()].concat();
+        let shape = Shape::of(&terms);
+        let (l, r) = (left.terms().len() - 1, terms.len() - 1);
+        let mut steps = Vec::new();
+        let (src, k) = match terms[r] {
+            ArithTerm::Const(k) => {
+                if let ArithTerm::Const(n) = terms[l] {
+                    let holds = match op {
+                        CmpOp::Eq => n == k,
+                        CmpOp::Ne => n != k,
+                        CmpOp::Lt => n < k,
+                        CmpOp::Le => n <= k,
+                        CmpOp::Gt => n > k,
+                        CmpOp::Ge => n >= k,
+                        CmpOp::BitAnd => n & k != 0,
+                    };
+                    return Ok(match holds {
+                        true => Patches::default(),
+                        false => Patch::Ja(self.push(Insn::ja(0))).into(),
+                    });
+                }
+                // `x & mask != 0` is one test, which leaves `x` in A.
+                if let ([.., ArithTerm::Const(mask), ArithTerm::Binary(ArithOp::And)], 0) =
+                    (&terms[..r], k)
+                {
+                    if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                        self.eval(&terms, &shape, vec![Step::Eval(l - 2, 0)])?;
+                        let jump = self.push(Insn::jset_k(*mask, 0, 0));
+                        return Ok(match op {
+                            CmpOp::Eq => Patch::Jt(jump).into(),
+                            _ => Patch::Jf(jump).into(),
+                        });
+                    }
+                }
+                steps.push(Step::Eval(l, 0));
+                (BPF_K, k)
+            }
+            _ => {
+                if shape.pair(&mut steps, l, r, true, 0) {
+                    op = flip(op);
+                }
+                (BPF_X, 0)
+            }
         };
-        Ok(self.emit_cmp(op, BPF_X, 0))
+        self.eval(&terms, &shape, steps)?;
+        Ok(self.emit_cmp(op, src, k))
     }
 
-    fn emit_alu_ops(&mut self, ops: &[(ArithOp, u32)]) -> Result<()> {
-        for &(op, operand) in ops {
-            let code = match op {
-                ArithOp::And => BPF_AND,
-                ArithOp::Or => BPF_OR,
-                ArithOp::Xor => BPF_XOR,
-                ArithOp::Add => BPF_ADD,
-                ArithOp::Sub => BPF_SUB,
-                ArithOp::Mul => BPF_MUL,
-                ArithOp::Div if operand == 0 => {
-                    return unsupported("division by zero in byte-access expression")
+    /// Run `steps`, last one first, leaving the value of the last to run in A.
+    fn eval(&mut self, terms: &[ArithTerm], shape: &Shape, mut steps: Vec<Step>) -> Result<()> {
+        while let Some(step) = steps.pop() {
+            let (i, slot) = match step {
+                Step::Eval(i, slot) => (i, slot),
+                Step::Emit(insn) => {
+                    if insn.code == BPF_ST && insn.k >= BPF_MEMWORDS {
+                        return unsupported("arithmetic expression needs too much scratch memory");
+                    }
+                    self.push(insn);
+                    continue;
                 }
-                ArithOp::Div => BPF_DIV,
-                ArithOp::Mod => {
-                    return unsupported("modulo (%) is not supported in byte-access expressions")
+                Step::LoadAt(load) => {
+                    let mut base = self.net_offset();
+                    match load.layer {
+                        Layer::Raw => base = self.encap.link,
+                        Layer::Net => {}
+                        Layer::Trans => {
+                            self.push(Insn::ldx_msh(base));
+                            self.push(Insn::stmt(BPF_ALU | BPF_ADD | BPF_X, 0));
+                        }
+                    }
+                    self.push(Insn::tax());
+                    let k = base.wrapping_add(load.offset as u32);
+                    self.push(Insn::stmt(BPF_LD | size_bits(load.size) | BPF_IND, k));
+                    continue;
                 }
-                // The parser rejects these too, but `alu_ops` is public.
-                ArithOp::Shl | ArithOp::Shr if operand > 31 => {
-                    return unsupported("shift by more than 31 bits")
-                }
-                ArithOp::Shl => BPF_LSH,
-                ArithOp::Shr => BPF_RSH,
             };
-            self.push(Insn::stmt(BPF_ALU | code | BPF_K, operand));
+            match terms[i] {
+                ArithTerm::Const(k) => {
+                    self.push(Insn::ld_imm(k));
+                }
+                ArithTerm::Len => {
+                    self.push(Insn::stmt(BPF_LD | BPF_LEN, 0));
+                }
+                ArithTerm::Load(load) => self.load_field(load),
+                ArithTerm::LoadAt(load) => {
+                    steps.extend([Step::LoadAt(load), Step::Eval(i - 1, slot)])
+                }
+                ArithTerm::Neg => {
+                    let neg = Insn::stmt(BPF_ALU | BPF_NEG, 0);
+                    steps.extend([Step::Emit(neg), Step::Eval(i - 1, slot)])
+                }
+                ArithTerm::Binary(op) => {
+                    let (l, r) = (shape.left[i], i - 1);
+                    let code = BPF_ALU | alu_op(op)?;
+                    match (terms[l], terms[r]) {
+                        (_, ArithTerm::Const(k)) => steps
+                            .extend([Step::Emit(Insn::stmt(code | BPF_K, k)), Step::Eval(l, slot)]),
+                        (ArithTerm::Const(k), _) if commutes(op) => steps
+                            .extend([Step::Emit(Insn::stmt(code | BPF_K, k)), Step::Eval(r, slot)]),
+                        _ => {
+                            steps.push(Step::Emit(Insn::stmt(code | BPF_X, 0)));
+                            shape.pair(&mut steps, l, r, commutes(op), slot);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     /// Load a packet field into A. A transport-layer field needs the IPv4
-    /// header length in X, which is loaded unless `x_is_ihl`.
-    fn load_field(&mut self, layer: Layer, offset: u32, size: AccessSize, x_is_ihl: bool) {
+    /// header length in X.
+    fn load_field(&mut self, load: ByteLoad) {
         let net = self.net_offset();
-        let (mode, base) = match layer {
+        let (mode, base) = match load.layer {
             Layer::Raw => (BPF_ABS, self.encap.link),
             Layer::Net => (BPF_ABS, net),
-            Layer::Trans => (BPF_IND, net),
+            Layer::Trans => {
+                self.push(Insn::ldx_msh(net));
+                (BPF_IND, net)
+            }
         };
-        if layer == Layer::Trans && !x_is_ihl {
-            self.push(Insn::ldx_msh(net));
-        }
-        let size = match size {
-            AccessSize::Byte => BPF_B,
-            AccessSize::Half => BPF_H,
-            AccessSize::Word => BPF_W,
-        };
-        self.push(Insn::stmt(BPF_LD | size | mode, base.wrapping_add(offset)));
+        let k = base.wrapping_add(load.offset as u32);
+        self.push(Insn::stmt(BPF_LD | size_bits(load.size) | mode, k));
     }
 
     /// Test `A op k`, or `A op X` if `src` is `BPF_X`.

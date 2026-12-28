@@ -944,6 +944,14 @@ fn byte_access_arithmetic_folds_like_libpcap() {
         ("ip[8] = 1 - 2", "ip[8] = 0xffffffff"),
         ("tcp[13] & -2 != 0", "tcp[13] & 0xfffffffe != 0"),
         ("arp [7] = 2", "arp[7] = 2"),
+        ("ip[ip[0] & 0xf * 4] = 1", "ip[(ip[0] & 60)] = 1"),
+        ("(len) > 5", "len > 5"),
+        ("(len) - 1 = 5", "len - 1 = 5"),
+        ("not (len) = 5", "not (len = 5)"),
+        ("(1 + 2) * 3 = len", "9 = len"),
+        ("port 80 or (81) = ip[0]", "port 80 or (81 = ip[0])"),
+        // An id, because of the qualifier before it.
+        ("portrange 1-2 or 3-4", "portrange 1-2 or portrange 3-4"),
     ] {
         assert_eq!(
             pktbaffle::parse(filter).unwrap(),
@@ -978,12 +986,18 @@ fn malformed_relations_are_parse_errors() {
         "ip[0] / (0 + 2) = 1",
         "ip[0] >> (16 + 16) = 0",
         "ip[0] >> (32 - 4) = 0",
-        // It accepts these, which need the full grammar (#169, #152).
-        "ip[0] = ip[1] + 1",
-        "ip[0] + ip[1] = 3",
-        "1 + ip[0] = 3",
-        "ip[0] = -ip[1]",
-        "ip[ip[0]] = 0",
+        // For a field that literal is in its offset.
+        "ip[8] / ip[0] = 1",
+        "ip[8] << ip[32] = 1",
+        // No comparison (#169, #206).
+        "len & 1",
+        "tcp[13] & 2",
+        "len",
+        "len = ",
+        "ip[len = 1",
+        "ip[ip[0] = 1",
+        "ip[ip[0]:3] = 1",
+        "port 80 or (81 = ip[0]",
     ] {
         let result = pktbaffle::parse(filter);
         assert!(
@@ -1009,8 +1023,28 @@ fn deep_or_long_arithmetic_does_not_overflow_the_stack() {
             for op in ["^", "+", "-", "*"] {
                 pktbaffle::parse(&format!("ip[0] = 1{}", format!(" {op} 1").repeat(n))).unwrap();
             }
+            // Fields nest and chain just as far.
+            let nested = format!("{}0{} = 1", "ip[".repeat(n), "]".repeat(n));
+            let result = compile(&nested, LinkType::Ethernet, Target::Extended);
+            assert_eq!(result.is_ok(), n < 9_996, "{n} fields");
+            let chain = format!("len{} = 1", " - ip[0]".repeat(n));
+            compile(&chain, LinkType::Ethernet, Target::Extended).unwrap();
         }
     });
+}
+
+/// Scratch memory limits only expressions that nest evenly: there are 16 slots,
+/// as in libpcap ("out of registers"), and 3 in eBPF.
+#[test]
+fn evenly_nested_arithmetic_can_need_too_much_scratch_memory() {
+    let nested = |depth| (0..depth).fold("tcp[1]".to_string(), |e, _| format!("({e} - {e})"));
+    for (depth, classic, extended) in [(3, true, true), (4, true, false), (17, false, false)] {
+        let filter = format!("{} = 0", nested(depth));
+        for (target, ok) in [(Target::Classic, classic), (Target::Extended, extended)] {
+            let result = compile(&filter, LinkType::Ethernet, target);
+            assert_eq!(result.is_ok(), ok, "depth {depth}, {target:?}");
+        }
+    }
 }
 
 // ── Regression: nested offset expressions must not stack-overflow (#135) ──────
@@ -2427,24 +2461,6 @@ fn reversed_portrange_bounds_are_swapped() {
     }
 }
 
-#[test]
-fn oversized_shift_in_an_edited_ast_is_a_codegen_error() {
-    use pktbaffle::{ast, codegen, Error};
-
-    for op in ["<<", ">>"] {
-        let mut expr = pktbaffle::parse(&format!("ether[0] {op} 31 = 0")).unwrap();
-        assert!(codegen::compile(&expr, LinkType::Ethernet).is_ok());
-        let ast::Expr::Primitive(ast::Primitive::ByteAccess(access)) = &mut expr else {
-            panic!("not a byte access: {expr:?}");
-        };
-        access.alu_ops[0].1 = 32;
-        assert!(matches!(
-            codegen::compile(&expr, LinkType::Ethernet),
-            Err(Error::CodegenError { .. })
-        ));
-    }
-}
-
 // ── Byte accesses carry their header checks (#131) ───────────────────────────
 // What libpcap 1.10.3 checks before the load (`tcpdump -d`).
 
@@ -2460,7 +2476,7 @@ fn and_terms(e: &pktbaffle::ast::Expr) -> Vec<&pktbaffle::ast::Primitive> {
 
 #[test]
 fn byte_access_parses_as_header_checks_and_access() {
-    use pktbaffle::ast::{Layer, Primitive, Proto};
+    use pktbaffle::ast::{ArithTerm, Layer, Primitive, Proto};
 
     for (filter, proto, layer) in [
         ("ip[8] = 64", Proto::Ip, Layer::Net),
@@ -2472,10 +2488,13 @@ fn byte_access_parses_as_header_checks_and_access() {
         let expr = ast(filter);
         let terms = and_terms(&expr);
         assert_eq!(terms[0], &Primitive::Proto(proto), "{filter}");
-        let Some(Primitive::ByteAccess(access)) = terms.last() else {
+        let Some(Primitive::Relation(relation)) = terms.last() else {
             panic!("{filter}: {terms:?}");
         };
-        assert_eq!(access.layer, layer, "{filter}");
+        let ArithTerm::Load(load) = relation.left.terms()[0] else {
+            panic!("{filter}: {relation:?}");
+        };
+        assert_eq!(load.layer, layer, "{filter}");
         // Transport accesses also require "not a later fragment":
         // ip[6:2] & 0x1fff = 0.
         if layer == Layer::Trans {

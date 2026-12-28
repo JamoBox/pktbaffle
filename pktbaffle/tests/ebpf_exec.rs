@@ -582,6 +582,23 @@ mod parity {
         "(tcp[12] & 0xf0) >> 2 = 20",
         "ip[0] + 1 * 2 = 0x47",
         "ip[0 - 1] = 0",
+        "ip[ip[0] & 0xf * 4] = 0",
+        "ip[(ip[0] & 0xf) * 4 : 2] = 1234",
+        "tcp[((tcp[12] & 0xf0) >> 2):4] = 0x47455420",
+        "tcp[tcp[12] >> 4] = 0",
+        "ether[len - 1] = 0",
+        "not ip[len] = 0",
+        "not ip[ip[8] - 65] = 0",
+        "not ip[ip[12:4]] = 0",
+        "len - 14 = ip[2:2]",
+        "ip[2:2] - ((ip[0] & 0xf) << 2) - ((tcp[12] & 0xf0) >> 2) = 0",
+        "not ip[2:2] / ip[1] = 0", // divides by zero
+        "100 - ip[8] = 36",
+        "1 << ip[8] = 0", // by more than 31
+        "0xffffffff >> tcp[13] = 0x3fffffff",
+        "-ip[8] = -64",
+        "0xffffffff / ip[8] > 9",
+        "not ip[8] * tcp[13] = 128",
         // ── combinators
         "tcp and port 80",
         "tcp or udp",
@@ -656,6 +673,10 @@ mod parity {
             ("tcp_c_a_5555_443", tcp(IP_C, IP_A, 5555, 443)),
             ("tcp_a_a_1000_2000", tcp(IP_A, IP_A, 1000, 2000)),
             ("tcp_ip_options", tcp_with_ip_options(1234, 80)),
+            (
+                "tcp_get",
+                [&tcp_with_ip_options(1234, 80), &b"GET / HTTP/1.1"[..]].concat(),
+            ),
             (
                 "tcp_mac_swapped",
                 eth_ipv4_tcp(MAC_A, MAC_B, IP_A, IP_B, 1234, 80, 0x02, 0),

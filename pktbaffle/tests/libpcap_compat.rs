@@ -34,7 +34,6 @@
 //! |---------|-----------|-------|
 //! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
 //! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
-//! | `ip[0] = ip[1] + 1`, `ip[0] + ip[1] = 3`, `1 = ip[0]`, `ip[ip[0]] = 0` | `Err(ParseError)` | Arithmetic is limited to constants applied to one field on the left (#169, #152) |
 //! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
@@ -349,6 +348,36 @@ fn byte_access() {
         "ip[8/2] = 0",
         "ip[-4/-2+2] = 0",
     ]);
+    // The examples of #169, #152 and #177, all accepted by libpcap 1.10.3.
+    for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+        for filter in [
+            "tcp[tcpflags] & (tcp-syn|tcp-ack) != 0",
+            "(ip[0] & 0xf) = 5",
+            "ip[8] = ip[8] & 0xff",
+            "ip[8]-ip[9] < 64",
+            "ip[9] = igmp[0]",
+            "ip[2:2] = len - 14",
+            "ether[len - 1] = 0",
+            "ether[len] = 0",
+            "len + 0 > 100",
+            "len & 4 = 0",
+            "icmp-echo = icmp[0]",
+            "2 = len",
+            "1 = 1",
+            "ip[ip[0]&0xf*4] = 0",
+            "tcp[tcp[12]>>4] = 0",
+            "tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x47455420",
+            "ether[0] = 0x45",
+        ] {
+            for target in [Target::Classic, Target::Extended] {
+                let result = compile(filter, link, target);
+                assert!(
+                    result.is_ok(),
+                    "{filter} on {link:?}, {target:?}: {result:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@
 //! | R4  | Classic accumulator `A`, zero-extended |
 //! | R5  | Scratch: end of the bytes being loaded |
 //! | R6  | Classic index register `X`, zero-extended |
-//! | R7-R9 | Classic scratch slots `M[0]` to `M[2]`, all the generator uses |
+//! | R7-R9 | Classic scratch slots `M[0]` to `M[2]` |
 //!
 //! # Packet loads
 //!
@@ -22,6 +22,10 @@
 //! if r5 > r3: goto drop
 //! r4 = ntoh(*(r5 - size))
 //! ```
+//!
+//! If the program computes offsets (it has a `tax`), an indirect load starts with
+//! `if r6 > 0xffff - offset - size: goto drop`: the verifier only allows adding
+//! a register to a packet pointer if it knows a bound for it.
 //!
 //! As in classic BPF, a load past the end of the packet drops it whatever
 //! `not` or `or` surrounds the load.
@@ -44,8 +48,8 @@ const MAX_PACKET_OFF: u32 = 0xffff;
 /// # Errors
 ///
 /// Returns [`Error::CodegenError`] for whatever [`codegen::compile`] rejects,
-/// other than long programs, and for packet offsets past 65535, which eBPF
-/// cannot address.
+/// other than long programs, for packet offsets past 65535, which eBPF cannot
+/// address, and for arithmetic that needs more than 3 scratch slots.
 pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
     translate(&codegen::generate(expr, link, false)?).map(Program::new)
 }
@@ -70,8 +74,19 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
     let is_drop = |i: &bpf::Insn| *i == bpf::Insn::ret_k(bpf::BPF_DROP);
     let drop = prog.iter().position(is_drop).unwrap_or(prog.len());
 
+    // Otherwise X only ever holds a header length, which has a bound.
+    let is_tax = |i: &bpf::Insn| i.code == bpf::BPF_MISC | bpf::BPF_TAX;
+    let computes_offsets = prog.iter().any(is_tax);
+
     for (i, &insn) in prog.iter().enumerate() {
         start.push(out.len());
+        // ponytail: slots are registers; spill to the stack if filters need
+        // more. That takes 16 fields in one expression, evenly nested.
+        if insn.code == bpf::BPF_ST && insn.k >= CACHE_SLOTS {
+            return Err(Error::CodegenError {
+                message: "arithmetic expression needs too much scratch memory for eBPF".into(),
+            });
+        }
         // Size, ALU, jump and operand bits are the same in both instruction sets.
         let code = insn.code as u8;
         let k = insn.k as i32;
@@ -94,6 +109,11 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
                         message: format!("packet offset {} is out of reach of eBPF", insn.k),
                     });
                 }
+                if mode == bpf::BPF_IND && computes_offsets {
+                    jumps.push((out.len(), drop));
+                    let max = (MAX_PACKET_OFF - end) as i32;
+                    out.push(Insn::new(BPF_JMP | BPF_JGT | BPF_K, R6, 0, 0, max));
+                }
                 out.push(Insn::mov64_reg(R5, R2));
                 if mode == bpf::BPF_IND {
                     out.push(Insn::add64_reg(R5, R6));
@@ -109,6 +129,9 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
                     out.extend([Insn::and32_imm(R6, 0x0f), Insn::lsh32_imm(R6, 2)]);
                 }
             }
+            (bpf::BPF_LD, bpf::BPF_IMM) => {
+                out.push(Insn::new(BPF_ALU | BPF_MOV | BPF_K, R4, 0, 0, k))
+            }
             (bpf::BPF_LDX, bpf::BPF_IMM) => out.push(Insn::mov64_imm(R6, k)),
             (bpf::BPF_LD, bpf::BPF_MEM) if insn.k < CACHE_SLOTS => {
                 out.extend(copy(R4, R7 + insn.k as u8))
@@ -118,6 +141,22 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
             }
             (bpf::BPF_ST, _) if insn.k < CACHE_SLOTS => out.extend(copy(R7 + insn.k as u8, R4)),
             (bpf::BPF_MISC, bpf::BPF_TAX) => out.push(Insn::mov64_reg(R6, R4)),
+            (bpf::BPF_ALU, _) if src == R6 => {
+                match insn.code & 0xf0 {
+                    // Classic BPF drops the packet; eBPF makes the result 0.
+                    bpf::BPF_DIV => {
+                        jumps.push((out.len(), drop));
+                        out.push(Insn::jeq_imm(R6, 0, 0));
+                    }
+                    // eBPF only looks at the low 5 bits, but everything is
+                    // shifted out, as in libpcap.
+                    bpf::BPF_LSH | bpf::BPF_RSH => {
+                        out.extend([Insn::jle_imm(R6, 31, 1), Insn::mov64_imm(R4, 0)])
+                    }
+                    _ => {}
+                }
+                out.push(Insn::new(code, R4, R6, 0, 0));
+            }
             (bpf::BPF_ALU, _) => out.push(Insn::new(code, R4, src, 0, imm)),
             (bpf::BPF_JMP, _) if code & 0xf0 == BPF_JA => {
                 jumps.push((out.len(), i + 1 + insn.k as usize));

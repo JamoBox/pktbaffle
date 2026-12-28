@@ -170,7 +170,8 @@ pub enum Primitive {
     IpProtoChain(u8),
     /// IPv6 protocol-chain traversal: `ip6 protochain N`.
     Ip6ProtoChain(u8),
-    /// Packet length comparison: `len relop value`; also used for `less` and `greater`.
+    /// The packet length and a constant: `len > 100`, `less 100`, `greater 100`.
+    /// Anything else with `len` in it is a [`Relation`](Self::Relation).
     Len { op: CmpOp, value: u32 },
     /// Not sent by this host. The direction is in the
     /// [`LinkType::LinuxSll`](crate::LinkType::LinuxSll) header; for the other
@@ -179,11 +180,11 @@ pub enum Primitive {
     Inbound,
     /// Sent by this host. As [`Inbound`](Self::Inbound).
     Outbound,
-    /// Raw byte access comparison: `proto[offset:size] op value`.
-    ByteAccess(ByteAccess),
+    /// Comparison of two arithmetic expressions: `tcp[13] & 2 != 0`.
+    Relation(Relation),
 }
 
-/// Arithmetic / bitwise operator applied to a loaded byte-access value.
+/// Arithmetic / bitwise operator, on unsigned 32-bit values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ArithOp {
@@ -199,7 +200,7 @@ pub enum ArithOp {
     Shr,
 }
 
-/// Comparison operator used in raw byte-access expressions.
+/// Comparison operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CmpOp {
@@ -209,6 +210,8 @@ pub enum CmpOp {
     Le,
     Gt,
     Ge,
+    /// The two have a bit in common. Has no syntax of its own: the parser
+    /// never returns it.
     BitAnd,
 }
 
@@ -232,9 +235,8 @@ pub enum Layer {
     Trans,
 }
 
-/// A raw byte load from a packet field, used as the RHS of an expr-vs-expr
-/// byte-access comparison.
-#[derive(Debug, Clone, PartialEq)]
+/// A packet field: `size` bytes at `offset` in `layer`, in network byte order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteLoad {
     pub layer: Layer,
     /// Added to the start of the layer modulo 2^32, as in libpcap: `ip[-1]` is
@@ -243,37 +245,55 @@ pub struct ByteLoad {
     pub size: AccessSize,
 }
 
-/// The right-hand side of a byte-access comparison.
-#[derive(Debug, Clone, PartialEq)]
+/// One step of an [`Arith`]: takes its operands off a stack and pushes a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum CmpRhs {
-    /// Compare against a constant integer.
+pub enum ArithTerm {
+    /// A constant.
     Const(u32),
-    /// Compare against another packet field load.
+    /// The packet length.
+    Len,
+    /// A field at a constant offset.
     Load(ByteLoad),
+    /// A field at an offset read from the packet: the operand, added to
+    /// [`ByteLoad::offset`].
+    LoadAt(ByteLoad),
+    /// The operand, negated.
+    Neg,
+    /// The operator applied to the last two values, the right one on top.
+    Binary(ArithOp),
 }
 
-/// A raw byte-access test, e.g. `tcp[13] & 0x02 != 0` (SYN flag) or
-/// `tcp[0] = tcp[4]` (expr-vs-expr).
+/// An arithmetic expression, as in `ip[2:2] - 4 * (ip[0] & 0xf)`.
 ///
-/// The full semantics are: load the value at `(layer, offset, size)`, apply
-/// each `(ArithOp, operand)` in `alu_ops` in sequence to the accumulator,
-/// then compare the result with `op` and `rhs` (a constant or a second load).
+/// Held in postfix order: `ip[8] - 1` is `[Load(ip[8]), Const(1),
+/// Binary(Sub)]`. Unlike a tree this has no depth, so nothing that walks, drops
+/// or prints a long expression can overflow the stack. Operations on constants
+/// alone are already folded.
 ///
-/// This is only the load and the comparison. That the header is there at all
+/// Only the parser builds these, so they always leave exactly one value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arith(pub(crate) Vec<ArithTerm>);
+
+impl Arith {
+    /// The steps, in the order they are evaluated.
+    pub fn terms(&self) -> &[ArithTerm] {
+        &self.0
+    }
+}
+
+/// A comparison such as `tcp[13] & 0x02 != 0` (SYN flag), `tcp[0] = tcp[4]` or
+/// `len - 14 > ip[2:2]`.
+///
+/// This is only the loads and the comparison. That the headers are there at all
 /// is checked by the primitives the parser puts before it: `tcp[13] = 2` is
 /// `ip proto 6 and ip[6:2] & 0x1fff = 0 and <this>`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ByteAccess {
-    pub layer: Layer,
-    /// See [`ByteLoad::offset`].
-    pub offset: i32,
-    pub size: AccessSize,
-    /// ALU operations applied to the loaded value before comparison.
-    pub alu_ops: Vec<(ArithOp, u32)>,
+pub struct Relation {
+    pub left: Arith,
     pub op: CmpOp,
-    pub rhs: CmpRhs,
+    pub right: Arith,
 }
 
 /// A node in the filter expression tree.

@@ -8,11 +8,9 @@
 use crate::bpf::{
     is_valid_opcode, Insn, BPF_ABS, BPF_ADD, BPF_ALU, BPF_AND, BPF_B, BPF_DIV, BPF_H, BPF_IMM,
     BPF_IND, BPF_JA, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JMP, BPF_JSET, BPF_LD, BPF_LDX, BPF_LEN,
-    BPF_LSH, BPF_MEM, BPF_MISC, BPF_MSH, BPF_MUL, BPF_NEG, BPF_OR, BPF_RET, BPF_RSH, BPF_ST,
-    BPF_STX, BPF_SUB, BPF_W, BPF_X, BPF_XOR,
+    BPF_LSH, BPF_MEM, BPF_MEMWORDS, BPF_MISC, BPF_MSH, BPF_MUL, BPF_NEG, BPF_OR, BPF_RET, BPF_RSH,
+    BPF_ST, BPF_STX, BPF_SUB, BPF_W, BPF_X, BPF_XOR,
 };
-
-const SCRATCH: usize = 16;
 
 /// Returns `true` if `insns` accepts `pkt`, `false` if it drops it or faults
 /// (see the module docs: invalid opcode, out-of-range jump, bad load, ...).
@@ -33,7 +31,7 @@ pub fn run_with_len(insns: &[Insn], pkt: &[u8], wire_len: u32) -> bool {
 fn inner(insns: &[Insn], pkt: &[u8], wire_len: u32) -> Option<bool> {
     let mut a: u32 = 0;
     let mut x: u32 = 0;
-    let mut scratch = [0u32; SCRATCH];
+    let mut scratch = [0u32; BPF_MEMWORDS as usize];
     let mut pc = 0usize;
 
     loop {
@@ -86,8 +84,9 @@ fn inner(insns: &[Insn], pkt: &[u8], wire_len: u32) -> Option<bool> {
                     }
                     BPF_OR => a | v,
                     BPF_AND => a & v,
-                    BPF_LSH => a << (v & 31),
-                    BPF_RSH => a >> (v & 31),
+                    // As libpcap; Linux uses the low 5 bits of X.
+                    BPF_LSH => a.checked_shl(v).unwrap_or(0),
+                    BPF_RSH => a.checked_shr(v).unwrap_or(0),
                     BPF_NEG => a.wrapping_neg(),
                     BPF_XOR => a ^ v,
                     _ => return None,
@@ -254,13 +253,13 @@ mod tests {
     #[test]
     fn out_of_range_scratch_load_drops() {
         use crate::bpf::BPF_MEM;
-        // M[16] is out of range (SCRATCH == 16 valid slots: 0..=15).
+        // M[16] is out of range (16 valid slots: 0..=15).
         let insns = vec![
             Insn {
                 code: BPF_LD | BPF_MEM,
                 jt: 0,
                 jf: 0,
-                k: SCRATCH as u32,
+                k: BPF_MEMWORDS,
             },
             Insn::ret_k(BPF_ACCEPT),
         ];
@@ -276,7 +275,7 @@ mod tests {
                 code: BPF_ST,
                 jt: 0,
                 jf: 0,
-                k: SCRATCH as u32,
+                k: BPF_MEMWORDS,
             },
             Insn::ret_k(BPF_ACCEPT),
         ];

@@ -258,7 +258,11 @@ pub fn exec(prog: &[Insn], pkt: &[u8], host: Endian) -> Result<u64, Fault> {
                 let mask = if is64 { u64::MAX } else { u32::MAX as u64 };
                 let (d, s) = (d & mask, s & mask);
                 let shift = |s: u64| {
-                    if s < width {
+                    // The verifier rejects a constant count that is too large;
+                    // one from a register is masked.
+                    if insn.code & BPF_X != 0 {
+                        Ok((s & (width - 1)) as u32)
+                    } else if s < width {
                         Ok(s as u32)
                     } else {
                         Err(Fault::BadShift { pc: at })

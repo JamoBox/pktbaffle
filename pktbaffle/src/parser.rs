@@ -12,7 +12,7 @@
 //! qualifier ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') | ...
 //! id        ::= ('not' | '!')* (address | number | '(' id (('and' | 'or') id)* ')')
 //! relation  ::= arith ('=' | '!=' | '<' | '<=' | '>' | '>=') arith
-//! arith     ::= number | proto '[' arith (':' size)? ']' | '(' arith ')' | '-' arith
+//! arith     ::= number | 'len' | proto '[' arith (':' size)? ']' | '(' arith ')' | '-' arith
 //!             | arith ('*' | '/' | '%' | '+' | '-' | '<<' | '>>' | '&' | '^' | '|') arith
 //! ```
 //!
@@ -20,10 +20,6 @@
 //! `src host A or B` is `src host A or src host B`. It is an error if there is
 //! no operand before it, or if that is not a qualified one (`tcp or 80`).
 //!
-//! Only part of `arith` is supported: it has to fold to a constant or to one
-//! packet field with constants applied to it. A relation starts with a field,
-//! nothing is applied to a field on its right, and an offset is a constant.
-
 use std::net::IpAddr;
 
 use crate::ast::*;
@@ -70,22 +66,55 @@ pub fn parse(tokens: &[Spanned]) -> Result<Expr> {
 /// limit only exists to reject absurd input the way libpcap does (#199).
 const MAX_PAREN_DEPTH: usize = 9995;
 
-/// An arithmetic expression, folded as far as it has been parsed.
-enum Value {
-    /// A constant, and the first literal it was written with. libpcap also
-    /// checks a divisor or shift count by that literal alone, so it rejects
-    /// `ip[0] / (0 + 2)` and `ip[0] >> (32 - 4)`.
-    Const(u32, u32),
-    /// A packet field and what is applied to it, in order.
-    Field(ByteLoad, Vec<(ArithOp, u32)>),
+/// What is known of a value that `Parser::parse_arith` has written the terms of.
+struct Value {
+    /// What it is, if it is constant. It is then a single term.
+    constant: Option<u32>,
+    /// The number it was written with, if it starts with one (that of a field
+    /// is in its offset). libpcap also checks a divisor or shift count by that
+    /// number alone, so it rejects `ip[0] / (0 + 2)`, `ip[0] >> (32 - 4)` and
+    /// even `ip[8] / ip[0]`.
+    first: Option<u32>,
+    /// What the fields in it require of the packet.
+    checks: Vec<Primitive>,
 }
 
-/// What waits for its right operand in `Parser::parse_arith`.
-#[derive(Clone, Copy)]
+/// What waits for its right operand in `Parser::parse_arith`, or for the `)` or
+/// `]` that ends it.
 enum Pending {
     Paren,
+    /// `proto[`: where that header is, and what makes a packet have it.
+    Index(Layer, u32, Vec<Primitive>),
     Neg,
     Binary(ArithOp),
+}
+
+fn arith_op(tok: Option<&Token>) -> Option<ArithOp> {
+    Some(match tok? {
+        Token::Amp => ArithOp::And,
+        Token::Pipe => ArithOp::Or,
+        Token::Caret => ArithOp::Xor,
+        Token::Plus => ArithOp::Add,
+        Token::Minus => ArithOp::Sub,
+        Token::Star => ArithOp::Mul,
+        Token::Slash => ArithOp::Div,
+        Token::Percent => ArithOp::Mod,
+        Token::Shl => ArithOp::Shl,
+        Token::Shr => ArithOp::Shr,
+        _ => return None,
+    })
+}
+
+fn cmp_op(tok: Option<&Token>) -> Option<CmpOp> {
+    Some(match tok? {
+        Token::Eq => CmpOp::Eq,
+        Token::Ne => CmpOp::Ne,
+        Token::Lt => CmpOp::Lt,
+        Token::Le => CmpOp::Le,
+        Token::Gt => CmpOp::Gt,
+        Token::Ge => CmpOp::Ge,
+        _ => return None,
+    })
 }
 
 /// Whether `left` takes the operand between it and `right`.
@@ -93,7 +122,7 @@ enum Pending {
 /// libpcap's grammar gives `^` and `%` no precedence, so bison lets whatever is
 /// on their right take the operand: `7 % 4 + 1` is `7 % (4 + 1)` and
 /// `1 | 2 ^ 3 | 4` is `1 | (2 ^ (3 | 4))`.
-fn binds_first(left: Pending, right: ArithOp) -> bool {
+fn binds_first(left: &Pending, right: ArithOp) -> bool {
     let precedence = |op| match op {
         ArithOp::Or => Some(1),
         ArithOp::And => Some(2),
@@ -103,48 +132,67 @@ fn binds_first(left: Pending, right: ArithOp) -> bool {
         ArithOp::Xor | ArithOp::Mod => None,
     };
     let left = match left {
-        Pending::Paren => None,
+        Pending::Paren | Pending::Index(..) => None,
         Pending::Neg => Some(6),
-        Pending::Binary(op) => precedence(op),
+        Pending::Binary(op) => precedence(*op),
     };
     matches!((left, precedence(right)), (Some(l), Some(r)) if l >= r)
 }
 
-/// `left op right`, in libpcap's unsigned 32-bit arithmetic.
-fn apply(op: ArithOp, left: Value, right: Value) -> std::result::Result<Value, &'static str> {
-    let Value::Const(n, first) = right else {
-        return Err("a packet field cannot be the right operand of an arithmetic operator");
-    };
-    let is_const = matches!(left, Value::Const(..));
+/// Append `left op right`, whose operands are the last things in `terms`, in
+/// libpcap's unsigned 32-bit arithmetic.
+///
+/// As in libpcap 1.10.3, what `right` requires of the packet is not checked:
+/// `len - tcp[12]` reads any packet as if it were TCP over IPv4.
+fn apply(
+    terms: &mut Vec<ArithTerm>,
+    op: ArithOp,
+    left: Value,
+    right: Value,
+) -> std::result::Result<Value, &'static str> {
+    let over_31 = |n: Option<u32>| n.is_some_and(|n| n > 31);
     match op {
-        ArithOp::Div | ArithOp::Mod if n == 0 || first == 0 => return Err("division by zero"),
+        ArithOp::Div | ArithOp::Mod if [right.constant, right.first].contains(&Some(0)) => {
+            return Err("division by zero")
+        }
         // Only constants may be shifted by a count that folds to more than 31.
-        ArithOp::Shl | ArithOp::Shr if first > 31 || (n > 31 && !is_const) => {
+        ArithOp::Shl | ArithOp::Shr
+            if over_31(right.first) || (over_31(right.constant) && left.constant.is_none()) =>
+        {
             return Err("shift by more than 31 bits")
         }
         _ => {}
     }
-    Ok(match left {
-        Value::Field(load, mut ops) => {
-            ops.push((op, n));
-            Value::Field(load, ops)
+    let constant = left.constant.zip(right.constant).map(|(l, n)| match op {
+        ArithOp::Add => l.wrapping_add(n),
+        ArithOp::Sub => l.wrapping_sub(n),
+        ArithOp::Mul => l.wrapping_mul(n),
+        ArithOp::Div => l / n,
+        ArithOp::Mod => l % n,
+        ArithOp::And => l & n,
+        ArithOp::Or => l | n,
+        ArithOp::Xor => l ^ n,
+        ArithOp::Shl => l.checked_shl(n).unwrap_or(0),
+        ArithOp::Shr => l.checked_shr(n).unwrap_or(0),
+    });
+    match constant {
+        Some(n) => {
+            terms.truncate(terms.len() - 2);
+            terms.push(ArithTerm::Const(n));
         }
-        Value::Const(l, first) => {
-            let folded = match op {
-                ArithOp::Add => l.wrapping_add(n),
-                ArithOp::Sub => l.wrapping_sub(n),
-                ArithOp::Mul => l.wrapping_mul(n),
-                ArithOp::Div => l / n,
-                ArithOp::Mod => l % n,
-                ArithOp::And => l & n,
-                ArithOp::Or => l | n,
-                ArithOp::Xor => l ^ n,
-                ArithOp::Shl => l.checked_shl(n).unwrap_or(0),
-                ArithOp::Shr => l.checked_shr(n).unwrap_or(0),
-            };
-            Value::Const(folded, first)
+        None => terms.push(ArithTerm::Binary(op)),
+    }
+    Ok(Value { constant, ..left })
+}
+
+/// Add those of `more` that are not in `checks` yet: `tcp[0] = tcp[4]` needs
+/// each once.
+fn add_checks(checks: &mut Vec<Primitive>, more: Vec<Primitive>) {
+    for check in more {
+        if !checks.contains(&check) {
+            checks.push(check);
         }
-    })
+    }
 }
 
 /// `checks` and then `last`, joined with `and`.
@@ -292,7 +340,8 @@ impl Parser<'_> {
                 });
                 continue;
             }
-            let (mut operand, mut kind) = if qualified || self.at_id() {
+            let is_relation = !qualified && self.at_relation();
+            let (mut operand, mut kind) = if !is_relation && (qualified || self.at_id()) {
                 let start = self.pos;
                 let is_num = matches!(self.cur_tok(), Some(Token::Num(_)));
                 let expr = self.parse_id()?;
@@ -303,7 +352,7 @@ impl Parser<'_> {
                     false => Operand::Id,
                 };
                 (expr, kind)
-            } else if self.peek_tok(1) == Some(&Token::LBracket) {
+            } else if is_relation {
                 self.qual = None;
                 // In `(tcp[12] & 0xf0) >> 2 = 20` the `(` suspended the level
                 // for an operand, but it encloses a value: resume the level.
@@ -455,6 +504,24 @@ impl Parser<'_> {
         )
     }
 
+    /// True where a relation starts, at a token no other operand starts with or
+    /// at a number that an operator follows, past any `)`.
+    fn at_relation(&self) -> bool {
+        match self.cur_tok() {
+            _ if self.peek_tok(1) == Some(&Token::LBracket) => true,
+            Some(Token::Len | Token::Minus) => true,
+            Some(Token::Num(_)) => {
+                // `3-4` in `portrange 1-2 or 3-4` is an id.
+                let is_range = self.peek_tok(1) == Some(&Token::Minus)
+                    && (self.qual.as_ref()).is_some_and(|q| matches!(q.kind, IdKind::PortRange));
+                let mut after = self.tokens[self.pos + 1..].iter().map(|s| &s.token);
+                let next = after.find(|&t| *t != Token::RParen);
+                !is_range && (arith_op(next).is_some() || cmp_op(next).is_some())
+            }
+            _ => false,
+        }
+    }
+
     /// Consume the qualifier in front of an id, or nothing if there is none.
     ///
     /// As in libpcap, a protocol name is part of it, so `not` applies to the
@@ -495,7 +562,7 @@ impl Parser<'_> {
         let mut proto = None;
         if !ether && !is_qualifier(self.cur_tok()) && is_qualifier(self.peek_tok(1)) {
             proto = match self.parse_primitive() {
-                // One token, so not `len > 5`, say.
+                // One token, so not `ip broadcast`, say.
                 Ok(p @ (Primitive::Proto(_) | Primitive::AnyIpProto(_)))
                     if self.pos == start + 1 =>
                 {
@@ -609,12 +676,6 @@ impl Parser<'_> {
                     op: CmpOp::Ge,
                     value: self.parse_u32()?,
                 })
-            }
-            Some(Token::Len) => {
-                self.advance();
-                let op = self.parse_cmpop()?;
-                let value = self.parse_u32()?;
-                Ok(Primitive::Len { op, value })
             }
 
             // ── bare link-layer keywords ─────────────────────────────────────
@@ -968,57 +1029,48 @@ impl Parser<'_> {
 
     // ── relations: arith op arith ────────────────────────────────────────────
 
-    /// Parse a comparison that starts with a packet field, with the checks in
-    /// front that the fields in it are there (#131): `tcp[13] = 2` parses as
+    /// Parse a comparison, with the checks in front that the fields in it are
+    /// there (#131): `tcp[13] = 2` parses as
     /// `ip proto 6 and ip[6:2] & 0x1fff = 0 and tcp[13] = 2`.
     ///
     /// `close` is asked about a `)` after the left side: see
     /// [`Self::parse_arith`].
     fn parse_relation(&mut self, close: impl FnMut() -> bool) -> Result<Expr> {
-        let mut checks = Vec::new();
-        let left = self.parse_arith(Some(&mut checks), close)?;
-        let op = self.parse_cmpop()?;
-        let right = self.parse_arith(Some(&mut checks), || false)?;
-        let (load, alu_ops, rhs) =
-            match (left, right) {
-                (Value::Field(load, ops), Value::Const(n, _)) => (load, ops, CmpRhs::Const(n)),
-                (Value::Field(load, ops), Value::Field(rhs, rhs_ops)) if rhs_ops.is_empty() => {
-                    (load, ops, CmpRhs::Load(rhs))
-                }
-                _ => return Err(self.err(
-                    "arithmetic on a packet field is only supported on the left of a comparison",
-                )),
-            };
-        let relation = Primitive::ByteAccess(ByteAccess {
-            layer: load.layer,
-            offset: load.offset,
-            size: load.size,
-            alu_ops,
-            op,
-            rhs,
-        });
+        let (left, mut checks) = self.parse_arith(close)?;
+        let Some(op) = cmp_op(self.cur_tok()) else {
+            return Err(self.err(format!(
+                "expected comparison operator (=, !=, <, <=, >, >=), got {:?}",
+                self.cur_tok()
+            )));
+        };
+        self.advance();
+        let (right, more) = self.parse_arith(|| false)?;
+        add_checks(&mut checks, more);
+        let relation = match (left.terms(), right.terms()) {
+            (&[ArithTerm::Len], &[ArithTerm::Const(value)]) => Primitive::Len { op, value },
+            _ => Primitive::Relation(Relation { left, op, right }),
+        };
         Ok(all_of(checks, relation))
     }
 
-    /// Parse and fold an arithmetic expression. A packet field adds what it
-    /// requires of the packet to `checks`; without `checks` it is an error.
+    /// Parse an arithmetic expression. Returns it with what has to be checked
+    /// of the packet first, for the fields in it.
     ///
     /// Operators wait for their right operand on an explicit stack, so nesting
-    /// costs heap rather than call stack (#135).
+    /// costs heap rather than call stack (#135). They leave it in the order
+    /// that the terms of an [`Arith`] are in.
     ///
     /// `close` is asked about a `)` that matches no `(` in here. If it returns
     /// true, everything so far was in parentheses and the expression goes on.
-    fn parse_arith(
-        &mut self,
-        mut checks: Option<&mut Vec<Primitive>>,
-        mut close: impl FnMut() -> bool,
-    ) -> Result<Value> {
+    fn parse_arith(&mut self, mut close: impl FnMut() -> bool) -> Result<(Arith, Vec<Primitive>)> {
+        let mut terms = Vec::new();
         let mut pending = Vec::new();
-        let mut values = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
         loop {
-            // One operand: `('(' | '-')* (number | field)`.
+            // One operand: `('(' | '-' | proto '[')* (number | 'len')`.
             loop {
                 pending.push(match self.cur_tok() {
+                    _ if self.peek_tok(1) == Some(&Token::LBracket) => self.parse_header()?,
                     Some(Token::LParen) => Pending::Paren,
                     Some(Token::Minus) => Pending::Neg,
                     _ => break,
@@ -1028,58 +1080,75 @@ impl Parser<'_> {
                     return Err(self.err("arithmetic expression nested too deeply"));
                 }
             }
-            values.push(match checks.as_deref_mut() {
-                Some(checks) if self.peek_tok(1) == Some(&Token::LBracket) => {
-                    Value::Field(self.parse_field(checks)?, Vec::new())
-                }
-                _ => {
-                    let n = self.parse_u32()?;
-                    Value::Const(n, n)
-                }
+            let number = match self.eat(&Token::Len) {
+                true => None,
+                false => Some(self.parse_u32()?),
+            };
+            terms.push(number.map_or(ArithTerm::Len, ArithTerm::Const));
+            values.push(Value {
+                constant: number,
+                first: number,
+                checks: Vec::new(),
             });
-            // The operator after it, past any `)`.
+            // The operator after it, past any `)` and `]`.
             let op = loop {
-                let op = match self.cur_tok() {
-                    Some(Token::Amp) => Some(ArithOp::And),
-                    Some(Token::Pipe) => Some(ArithOp::Or),
-                    Some(Token::Caret) => Some(ArithOp::Xor),
-                    Some(Token::Plus) => Some(ArithOp::Add),
-                    Some(Token::Minus) => Some(ArithOp::Sub),
-                    Some(Token::Star) => Some(ArithOp::Mul),
-                    Some(Token::Slash) => Some(ArithOp::Div),
-                    Some(Token::Percent) => Some(ArithOp::Mod),
-                    Some(Token::Shl) => Some(ArithOp::Shl),
-                    Some(Token::Shr) => Some(ArithOp::Shr),
-                    _ => None,
-                };
-                while let Some(&last) = pending.last() {
+                let op = arith_op(self.cur_tok());
+                while let Some(last) = pending.last() {
                     if op.is_some_and(|op| !binds_first(last, op)) {
                         break;
                     }
-                    let folded = match last {
-                        Pending::Paren => break,
-                        Pending::Neg => match values.pop().expect("an operand") {
-                            Value::Const(n, first) => Ok(Value::Const(n.wrapping_neg(), first)),
-                            _ => Err("a packet field cannot be negated"),
-                        },
+                    let right = match last {
+                        Pending::Paren | Pending::Index(..) => break,
+                        _ => values.pop().expect("a right operand"),
+                    };
+                    let value = match *last {
                         Pending::Binary(op) => {
-                            let right = values.pop().expect("a right operand");
-                            apply(op, values.pop().expect("a left operand"), right)
+                            let left = values.pop().expect("a left operand");
+                            apply(&mut terms, op, left, right).map_err(|e| self.err(e))?
+                        }
+                        _ => {
+                            let constant = right.constant.map(u32::wrapping_neg);
+                            match (constant, terms.last_mut()) {
+                                (Some(n), Some(term)) => *term = ArithTerm::Const(n),
+                                _ => terms.push(ArithTerm::Neg),
+                            }
+                            Value { constant, ..right }
                         }
                     };
-                    values.push(folded.map_err(|e| self.err(e))?);
+                    values.push(value);
                     pending.pop();
                 }
                 if let Some(op) = op {
                     break op;
                 }
-                // At most a `(` is left.
-                if pending.pop().is_some() {
-                    self.expect(&Token::RParen)?;
-                } else if self.cur_tok() == Some(&Token::RParen) && close() {
-                    self.advance();
-                } else {
-                    return Ok(values.pop().expect("the result"));
+                // At most a `(` or `proto[` is left on top.
+                match pending.pop() {
+                    Some(Pending::Index(layer, start, required)) => {
+                        let size = self.parse_field_end()?;
+                        let mut index = values.pop().expect("an offset");
+                        add_checks(&mut index.checks, required);
+                        let load = |offset| ByteLoad {
+                            layer,
+                            offset: start.wrapping_add(offset) as i32,
+                            size,
+                        };
+                        match (index.constant, terms.last_mut()) {
+                            (Some(n), Some(term)) => *term = ArithTerm::Load(load(n)),
+                            _ => terms.push(ArithTerm::LoadAt(load(0))),
+                        }
+                        values.push(Value {
+                            constant: None,
+                            ..index
+                        });
+                    }
+                    Some(_) => self.expect(&Token::RParen)?,
+                    None if self.cur_tok() == Some(&Token::RParen) && close() => {
+                        self.advance();
+                    }
+                    None => {
+                        let value = values.pop().expect("the result");
+                        return Ok((Arith(terms), value.checks));
+                    }
                 }
             };
             self.advance();
@@ -1087,60 +1156,61 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse `proto[offset:size]`, adding to `checks` what libpcap requires of
-    /// a packet for it to have that field.
-    fn parse_field(&mut self, checks: &mut Vec<Primitive>) -> Result<ByteLoad> {
-        let header_eq = |offset, size, alu_ops, value| {
-            Primitive::ByteAccess(ByteAccess {
+    /// Consume the protocol name of `proto[offset:size]`, for the [`Pending`]
+    /// that waits for the rest: with what libpcap requires of a packet for it
+    /// to have that field.
+    fn parse_header(&mut self) -> Result<Pending> {
+        let net = |proto| (0, vec![Primitive::Proto(proto)]);
+        // The header field at `offset`, after `terms` are applied to it.
+        let header_eq = |offset, size, terms: &[ArithTerm], value| {
+            let load = ByteLoad {
                 layer: Layer::Net,
                 offset,
                 size,
-                alu_ops,
+            };
+            Primitive::Relation(Relation {
+                left: Arith([&[ArithTerm::Load(load)], terms].concat()),
                 op: CmpOp::Eq,
-                rhs: CmpRhs::Const(value),
+                right: Arith(vec![ArithTerm::Const(value)]),
             })
         };
-        let net = |proto| (Layer::Net, 0, vec![Primitive::Proto(proto)]);
-        // IPv4 only, and later fragments have no transport header.
-        let trans = |proto| {
-            let not_fragment = header_eq(6, AccessSize::Half, vec![(ArithOp::And, 0x1fff)], 0);
-            let checks = vec![Primitive::Proto(proto), not_fragment];
-            (Layer::Trans, 0, checks)
-        };
-        let (layer, start, required) = match self.advance() {
-            Some(Token::Ether) => (Layer::Raw, 0, vec![]),
+        let (start, required) = match self.advance() {
+            Some(Token::Ether) => return Ok(Pending::Index(Layer::Raw, 0, vec![])),
             Some(Token::Ip) => net(Proto::Ip),
             Some(Token::Ip6) => net(Proto::Ip6),
             Some(Token::Arp) => net(Proto::Arp),
             Some(Token::Rarp) => net(Proto::Rarp),
-            Some(Token::Icmp) => trans(Proto::Icmp),
-            Some(Token::Igmp) => trans(Proto::Igmp),
-            Some(Token::Tcp) => trans(Proto::Num(6)),
-            Some(Token::Igrp) => trans(Proto::Num(9)),
-            Some(Token::Udp) => trans(Proto::Num(17)),
-            Some(Token::Pim) => trans(Proto::Num(103)),
-            Some(Token::Vrrp) => trans(Proto::Num(112)),
-            Some(Token::Sctp) => trans(Proto::Num(132)),
             // Right after the IPv6 header. Unlike `icmp6` on its own, this does
             // not look through a fragment header.
             Some(Token::Icmp6) => {
-                let is_icmp6 = header_eq(6, AccessSize::Byte, vec![], 58);
-                (Layer::Net, 40, vec![Primitive::Proto(Proto::Ip6), is_icmp6])
+                let is_icmp6 = header_eq(6, AccessSize::Byte, &[], 58);
+                (40, vec![Primitive::Proto(Proto::Ip6), is_icmp6])
             }
-            // `ah[0]`, `esp[0]`, ...
-            _ => return Err(self.err("unsupported index operation")),
+            transport => {
+                let proto = match transport {
+                    Some(Token::Icmp) => Proto::Icmp,
+                    Some(Token::Igmp) => Proto::Igmp,
+                    Some(Token::Tcp) => Proto::Num(6),
+                    Some(Token::Igrp) => Proto::Num(9),
+                    Some(Token::Udp) => Proto::Num(17),
+                    Some(Token::Pim) => Proto::Num(103),
+                    Some(Token::Vrrp) => Proto::Num(112),
+                    Some(Token::Sctp) => Proto::Num(132),
+                    // `ah[0]`, `esp[0]`, ...
+                    _ => return Err(self.err("unsupported index operation")),
+                };
+                // IPv4 only, and later fragments have no transport header.
+                let offset_bits = [ArithTerm::Const(0x1fff), ArithTerm::Binary(ArithOp::And)];
+                let not_fragment = header_eq(6, AccessSize::Half, &offset_bits, 0);
+                let required = vec![Primitive::Proto(proto), not_fragment];
+                return Ok(Pending::Index(Layer::Trans, 0, required));
+            }
         };
-        for check in required {
-            // `tcp[0] = tcp[4]` needs them once.
-            if !checks.contains(&check) {
-                checks.push(check);
-            }
-        }
+        Ok(Pending::Index(Layer::Net, start, required))
+    }
 
-        self.expect(&Token::LBracket)?;
-        let Value::Const(offset, _) = self.parse_arith(None, || false)? else {
-            unreachable!("no fields without `checks`");
-        };
+    /// Consume the `]` or `:size]` after an offset.
+    fn parse_field_end(&mut self) -> Result<AccessSize> {
         let size = if self.eat(&Token::Colon) {
             match self.advance() {
                 Some(Token::Num(1)) => AccessSize::Byte,
@@ -1157,28 +1227,7 @@ impl Parser<'_> {
             AccessSize::Byte
         };
         self.expect(&Token::RBracket)?;
-        Ok(ByteLoad {
-            layer,
-            offset: offset.wrapping_add(start) as i32,
-            size,
-        })
-    }
-
-    fn parse_cmpop(&mut self) -> Result<CmpOp> {
-        let tok_desc = format!("{:?}", self.cur_tok());
-        match self.advance() {
-            Some(Token::Eq) => Ok(CmpOp::Eq),
-            Some(Token::Ne) => Ok(CmpOp::Ne),
-            Some(Token::Lt) => Ok(CmpOp::Lt),
-            Some(Token::Le) => Ok(CmpOp::Le),
-            Some(Token::Gt) => Ok(CmpOp::Gt),
-            Some(Token::Ge) => Ok(CmpOp::Ge),
-            Some(Token::Amp) => Ok(CmpOp::BitAnd),
-            _ => Err(self.err(format!(
-                "expected comparison operator (=, !=, <, <=, >, >=, &), got {}",
-                tok_desc
-            ))),
-        }
+        Ok(size)
     }
 
     // ── token helpers ────────────────────────────────────────────────────────
