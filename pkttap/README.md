@@ -223,7 +223,7 @@ if pkt.is_truncated() {
 
 ### Buffer timeout
 
-The kernel can hold captured packets for a short time and deliver them in a batch. `buffer_timeout()` sets how long: raise it for fewer wakeups, lower it to get packets sooner.
+The kernel can hold captured packets for a short time and deliver them in a batch. `buffer_timeout()` sets how long: raise it for fewer wakeups, lower it to get packets sooner. On macOS, leave it unset for the lowest latency: each packet is then delivered at once, and any timeout is slower.
 
 ```rust
 use std::time::Duration;
@@ -241,7 +241,7 @@ let mut cap = Capture::live("eth0")
 | Linux, without `.ring()` | No effect: each packet is delivered at once | The same |
 | File | No effect | The same |
 
-Anything below 1 ms counts as 1 ms. The timeout does not limit how long `next()` blocks. In non-blocking mode, Windows and macOS return whatever is buffered without waiting for it; a Linux ring still waits.
+Anything below 1 ms counts as 1 ms, and macOS rounds up to a multiple of 10 ms. A Linux ring holds packets for at most 65,535 ms, so longer timeouts are cut to that. The timeout does not limit how long `next()` blocks. In non-blocking mode, Windows and macOS return whatever is buffered without waiting for it; a Linux ring still waits.
 
 ### Pre-compiled filters
 

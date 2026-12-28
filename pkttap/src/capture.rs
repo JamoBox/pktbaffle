@@ -129,7 +129,12 @@ impl CaptureBuilder {
     /// | Linux, without `ring` | no effect: each packet is delivered at once | the same |
     /// | File | no effect | the same |
     ///
-    /// Anything below 1 ms, including zero, counts as 1 ms. With
+    /// On macOS, setting any timeout therefore makes delivery slower than not
+    /// setting one.
+    ///
+    /// Anything below 1 ms, including zero, counts as 1 ms, and macOS rounds up
+    /// to a multiple of 10 ms. A Linux ring holds packets for at most 65,535 ms,
+    /// so longer timeouts are cut to that. With
     /// [`nonblocking`](Self::nonblocking), Windows and macOS return whatever is
     /// buffered without waiting for the timeout; a Linux ring still waits for it.
     pub fn buffer_timeout(mut self, d: Duration) -> Self {

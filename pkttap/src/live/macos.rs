@@ -88,10 +88,7 @@ impl MacosLive {
             // read() returns when the buffer is full or the timeout expires,
             // with nothing if there was no packet; next_packet then reads again.
             Some(d) => {
-                let tv = libc::timeval {
-                    tv_sec: d.as_secs() as libc::time_t,
-                    tv_usec: d.subsec_micros() as libc::suseconds_t,
-                };
+                let tv = read_timeout(d);
                 super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSRTIMEOUT, &tv) })?;
             }
             // Immediate mode: read() returns as soon as a packet arrives
@@ -299,6 +296,16 @@ impl MacosInjector {
     }
 }
 
+/// `d` as BIOCSRTIMEOUT takes it. The kernel rejects more than 100,000,000
+/// seconds (`itimerfix` in XNU), so longer timeouts are cut to that.
+fn read_timeout(d: Duration) -> libc::timeval {
+    let d = d.min(Duration::from_secs(100_000_000));
+    libc::timeval {
+        tv_sec: d.as_secs() as libc::time_t,
+        tv_usec: d.subsec_micros() as libc::suseconds_t,
+    }
+}
+
 /// Attach a BPF device to `iface` (BIOCSETIF).
 fn bind_interface(fd: &OwnedFd, iface: &str) -> Result<()> {
     let iface_c =
@@ -436,6 +443,14 @@ mod tests {
             BIOCSHDRCMPLT,
             iow_b(117, std::mem::size_of::<libc::c_uint>())
         );
+    }
+
+    #[test]
+    fn read_timeout_stays_within_the_kernel_limit() {
+        let tv = read_timeout(Duration::from_millis(1500));
+        assert_eq!((tv.tv_sec, tv.tv_usec), (1, 500_000));
+        let tv = read_timeout(Duration::MAX);
+        assert_eq!((tv.tv_sec, tv.tv_usec), (100_000_000, 0));
     }
 
     #[test]

@@ -564,6 +564,9 @@ impl Drop for Ring {
 /// Zero is passed through — the kernel reads it as "pick a default from the
 /// link speed" — but any non-zero duration rounds up to at least 1 ms so a
 /// sub-millisecond request is not silently turned into that default.
+///
+/// The cap is 16 bits because many kernels (6.12 among them) store the value in
+/// an `unsigned short`, where a longer timeout would wrap to a short one.
 fn retire_tov_ms(cfg: &RingConfig) -> libc::c_uint {
     let ms = cfg.retire_timeout.as_millis();
     if ms == 0 {
@@ -572,7 +575,7 @@ fn retire_tov_ms(cfg: &RingConfig) -> libc::c_uint {
         }
         return 1;
     }
-    ms.min(u32::MAX as u128) as libc::c_uint
+    ms.min(u16::MAX as u128) as libc::c_uint
 }
 
 #[cfg(test)]
@@ -705,6 +708,15 @@ mod tests {
         assert_eq!(retire_tov_ms(&zero), 0);
         let ms = RingConfig::new().retire_timeout(Duration::from_millis(25));
         assert_eq!(retire_tov_ms(&ms), 25);
+    }
+
+    #[test]
+    fn long_retire_timeout_does_not_wrap() {
+        use std::time::Duration;
+        for d in [Duration::from_millis(65_536), Duration::MAX] {
+            let cfg = RingConfig::new().retire_timeout(d);
+            assert_eq!(retire_tov_ms(&cfg), 65_535);
+        }
     }
 
     // ── Synthetic ring construction ───────────────────────────────────────────

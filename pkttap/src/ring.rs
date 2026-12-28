@@ -117,7 +117,8 @@ impl RingConfig {
     /// otherwise empty block is not visible until the block is full or this
     /// timeout expires. Sub-millisecond values are rounded up to 1 ms, the
     /// kernel's resolution for this option. Zero selects the kernel's own
-    /// default, which it derives from the interface's link speed.
+    /// default, which it derives from the interface's link speed. Anything above
+    /// 65,535 ms counts as 65,535 ms, the most that many kernels can store.
     ///
     /// [`CaptureBuilder::buffer_timeout`](crate::CaptureBuilder::buffer_timeout),
     /// if set, replaces this value.
