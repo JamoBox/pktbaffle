@@ -495,9 +495,35 @@ impl Program {
     ///
     /// Returns `true` if the program accepts the packet, `false` if it drops
     /// it or encounters an invalid instruction / out-of-bounds access.
+    ///
+    /// `len`, `less` and `greater` use the length of `pkt`. If `pkt` may have
+    /// been cut short by a snaplen, use [`matches_with_len`](Self::matches_with_len).
     #[cfg(feature = "vm")]
     pub fn matches(&self, pkt: &[u8]) -> bool {
         crate::vm::run(&self.insns, pkt)
+    }
+
+    /// Like [`matches`](Self::matches), for a packet that was `wire_len` bytes
+    /// long before a snaplen cut it to the bytes in `pkt`.
+    ///
+    /// `len`, `less` and `greater` use `wire_len`, as libpcap's
+    /// `pcap_offline_filter` uses `h->len`. A load past the end of `pkt` still
+    /// drops the packet.
+    ///
+    /// ```
+    /// use pktbaffle::{compile, LinkType, Target};
+    ///
+    /// let prog = compile("greater 1000", LinkType::Ethernet, Target::Classic)?;
+    /// let prog = prog.as_classic().unwrap();
+    ///
+    /// let captured = [0u8; 60]; // the first 60 bytes of a 1500-byte packet
+    /// assert!(prog.matches_with_len(&captured, 1500));
+    /// assert!(!prog.matches(&captured));
+    /// # Ok::<(), pktbaffle::Error>(())
+    /// ```
+    #[cfg(feature = "vm")]
+    pub fn matches_with_len(&self, pkt: &[u8], wire_len: u32) -> bool {
+        crate::vm::run_with_len(&self.insns, pkt, wire_len)
     }
 }
 

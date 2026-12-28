@@ -329,7 +329,7 @@ ether multicast           # Ethernet group address, broadcast included
 
 ### Packet length
 
-Match on the captured (on-wire) length of the packet:
+Match on the length the packet had on the wire, as in libpcap, even if a snaplen cut the captured bytes short:
 
 ```
 len < 64                  # shorter than 64 bytes
@@ -341,6 +341,8 @@ len != 1500               # anything but 1500 bytes
 less 64                   # synonym for len <= 64
 greater 1400              # synonym for len >= 1400
 ```
+
+In the [software VM](#software-vm) that length comes from the caller. In an eBPF program it is the length of the XDP buffer.
 
 ### Raw byte access
 
@@ -655,6 +657,13 @@ if cbpf.matches(raw_frame) {
 ```
 
 `matches` returns `true` if the program would accept the packet, `false` if it would drop it or if the program faults (e.g. out-of-bounds access). It never panics.
+
+`matches` takes the length of the slice as the packet length. If a snaplen may have cut the packet short, pass its original length too, so that `len`, `less` and `greater` give the same result as in libpcap:
+
+```rust
+// The first 60 bytes of a 1500-byte packet: matches `greater 1000`, not `less 100`
+cbpf.matches_with_len(&raw_frame[..60], 1500);
+```
 
 ---
 

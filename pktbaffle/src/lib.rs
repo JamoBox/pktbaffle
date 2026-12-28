@@ -86,7 +86,7 @@
 //!
 //! | Feature | Description |
 //! |---|---|
-//! | `vm` | Enable the software cBPF interpreter (`bpf::Program::matches`) |
+//! | `vm` | Enable the software cBPF interpreter (`bpf::Program::matches`, `matches_with_len`) |
 
 #![forbid(unsafe_code)]
 

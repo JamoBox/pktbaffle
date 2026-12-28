@@ -27,7 +27,7 @@
 //!
 //! [#91]: https://github.com/JamoBox/pktbaffle/issues/91
 
-use crate::capture::{compile_filter, Capture, FilterSpec};
+use crate::capture::{compile_live_filter, Capture, FilterSpec};
 use crate::error::{Error, Result};
 use crate::live::{query_link_type, Live};
 use crate::ring::RingConfig;
@@ -187,7 +187,7 @@ impl FanoutGroup {
         }
 
         let link_type = query_link_type(&self.iface)?;
-        let prog = compile_filter(self.filter, link_type, true)?;
+        let prog = compile_live_filter(self.filter, link_type)?;
         let mode = self.mode.kernel_value();
 
         let mut captures = Vec::with_capacity(n);

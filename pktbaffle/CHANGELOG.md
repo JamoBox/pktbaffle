@@ -4,6 +4,15 @@ All notable changes to **pktbaffle** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`Program::matches_with_len` and `vm::run_with_len`** (#165) take the original
+  length of a packet that a snaplen cut short. `len`, `less` and `greater` use
+  it, as in libpcap's `pcap_offline_filter`. `matches` and `vm::run` still use
+  the length of the slice, which gave the opposite result for such packets.
+
 ## [0.3.0] - 2026-12-27
 
 ### Fixed

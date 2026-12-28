@@ -241,7 +241,7 @@ let mut cap = Capture::live("eth0")
 
 On Linux, compile a live filter that contains `vlan`, `inbound` or `outbound` with `pktbaffle::codegen::compile_linux_live`, as `.filter()` does: the kernel keeps the direction and the VLAN tag of received frames in packet metadata, and only that program looks there.
 
-This is useful when you want to compile the filter once and reuse it across multiple captures, or when you build the `bpf::Program` by hand.
+This is useful when you want to compile the filter once and reuse it across multiple captures, or when you build the `bpf::Program` by hand. The program runs on every packet as it is, so compile it for the link type of the source. For a pcapng file with several link types, use `.filter()`.
 
 ### Capture statistics
 
@@ -400,6 +400,10 @@ while let Some(pkt) = cap.next()? {
 
 Filters are applied in userspace via the pktbaffle software VM when reading files. Packets that do not match are skipped transparently.
 
+As in libpcap, `len`, `less` and `greater` use the original length of a packet, even if a snaplen cut it short. In a pcapng file, a filter string is compiled for the link type of each interface.
+
+`open()` returns an error if the filter can't be compiled for the file's link type, for example because pkttap does not support it (see [Link type detection](#link-type-detection)). For a pcapng interface after the first, `next()` returns the error at each packet from it.
+
 ```rust
 let mut cap = Capture::from_file("traffic.pcap")
     .filter("tcp port 80")
@@ -431,6 +435,8 @@ The link type is read from the pcap file header (classic) or from Interface Desc
 let cap = Capture::from_file("traffic.pcap").open()?;
 println!("link type: {:?}", cap.link_type()); // e.g. Ethernet
 ```
+
+pkttap supports the link types Ethernet (1), raw IP (101) and Linux cooked v1 (113). It can read files with other link types, such as the cooked v2 (276) that newer versions of `tcpdump -i any` write, but not with a filter string, and it reports them as `Ethernet`. To filter `tcpdump -i any` captures, write them with `-y LINUX_SLL`.
 
 ---
 
@@ -667,7 +673,7 @@ match Capture::live("eth0").open() {
 |---------|----------------|
 | `Error::PermissionDenied` | Insufficient privileges for live capture |
 | `Error::Filter(pktbaffle::Error)` | Filter expression is invalid |
-| `Error::Platform(String)` | Interface not found, Npcap not installed, etc. |
+| `Error::Platform(String)` | Interface not found, Npcap not installed, filter on a file with an unsupported link type, etc. |
 | `Error::Io(std::io::Error)` | File open/read/write failure |
 | `Error::Pcap(pcap_file::PcapError)` | Malformed pcap or pcapng file |
 
