@@ -16,12 +16,21 @@ const SCRATCH: usize = 16;
 
 /// Returns `true` if `insns` accepts `pkt`, `false` if it drops it or faults
 /// (see the module docs: invalid opcode, out-of-range jump, bad load, ...).
+///
+/// `len` is the length of `pkt`. If `pkt` may have been cut short by a snaplen,
+/// use [`run_with_len`].
 pub fn run(insns: &[Insn], pkt: &[u8]) -> bool {
-    inner(insns, pkt).unwrap_or(false)
+    run_with_len(insns, pkt, pkt.len() as u32)
 }
 
-fn inner(insns: &[Insn], pkt: &[u8]) -> Option<bool> {
-    let pkt_len = pkt.len() as u32;
+/// Like [`run`], for a packet that was `wire_len` bytes long before it was cut
+/// to the bytes in `pkt`, as in libpcap's `bpf_filter`. `len`, `less` and
+/// `greater` use `wire_len`; loads are still limited to `pkt`.
+pub fn run_with_len(insns: &[Insn], pkt: &[u8], wire_len: u32) -> bool {
+    inner(insns, pkt, wire_len).unwrap_or(false)
+}
+
+fn inner(insns: &[Insn], pkt: &[u8], wire_len: u32) -> Option<bool> {
     let mut a: u32 = 0;
     let mut x: u32 = 0;
     let mut scratch = [0u32; SCRATCH];
@@ -41,7 +50,7 @@ fn inner(insns: &[Insn], pkt: &[u8]) -> Option<bool> {
                 a = match mode {
                     BPF_ABS => sized_load(pkt, insn.k, insn.code & 0x18)?,
                     BPF_IND => sized_load(pkt, x.checked_add(insn.k)?, insn.code & 0x18)?,
-                    BPF_LEN => pkt_len,
+                    BPF_LEN => wire_len,
                     BPF_IMM => insn.k,
                     BPF_MEM => *scratch.get(insn.k as usize)?,
                     _ => return None,
@@ -56,7 +65,7 @@ fn inner(insns: &[Insn], pkt: &[u8]) -> Option<bool> {
                     match mode {
                         BPF_IMM => insn.k,
                         BPF_MEM => *scratch.get(insn.k as usize)?,
-                        BPF_LEN => pkt_len,
+                        BPF_LEN => wire_len,
                         _ => return None,
                     }
                 };
@@ -181,6 +190,24 @@ mod tests {
     fn out_of_bounds_drops() {
         let insns = vec![Insn::ldh_abs(1000), Insn::ret_k(BPF_ACCEPT)];
         assert!(!run(&insns, b"short"));
+    }
+
+    /// `ld #len` and `ldx #len` read the wire length; loads stop at `pkt`.
+    #[test]
+    fn wire_length() {
+        let accept = Insn::ret_k(BPF_ACCEPT);
+        let ld_len = Insn::stmt(BPF_LD | BPF_W | BPF_LEN, 0);
+        let ldx_len = Insn::stmt(BPF_LDX | BPF_W | BPF_LEN, 0);
+        let txa = Insn::stmt(BPF_MISC | 0x80, 0);
+        let is_1500 = [Insn::jeq_k(1500, 0, 1), accept, Insn::ret_k(0)];
+        let pkt = [0; 60];
+        for load in [&[ld_len][..], &[ldx_len, txa]] {
+            let insns = [load, &is_1500].concat();
+            assert!(run_with_len(&insns, &pkt, 1500));
+            assert!(!run(&insns, &pkt));
+        }
+        assert!(run_with_len(&[Insn::ldb_abs(59), accept], &pkt, 1500));
+        assert!(!run_with_len(&[Insn::ldb_abs(100), accept], &pkt, 1500));
     }
 
     #[test]

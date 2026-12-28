@@ -4,6 +4,25 @@ All notable changes to **pkttap** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Filters on pcapng files use the link type of each packet's interface**
+  (#276). They were always compiled for Ethernet, so they gave wrong results for
+  raw IP and cooked captures, and `inbound` and `outbound` were rejected. Files
+  with several link types work too. `Capture::link_type()` now returns the type
+  of the first interface, as documented, instead of always `Ethernet`.
+- **A filter string on a file with an unsupported link type is an error** (#282)
+  that names the link type, e.g. `276 (LINUX_SLL2)`. Such files were filtered as
+  Ethernet. They can still be read without a filter.
+- **`len`, `less` and `greater` use the original packet length in files** (#165),
+  as in libpcap, not the length that the snaplen left.
+- **Interface numbers start again in each section of a pcapng file**, e.g. in
+  concatenated files. Packets of later sections got the link types of the first.
+- **A pcapng packet from an interface that the file does not describe is an
+  error**, as in libpcap. It was read as Ethernet.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

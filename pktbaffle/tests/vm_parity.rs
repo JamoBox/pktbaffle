@@ -3217,3 +3217,28 @@ fn not_chains_keep_their_parity() {
         }
     }
 }
+
+// ── Packets cut short by a snaplen ───────────────────────────────────────────
+
+/// `len` is the original length (#165). The verdicts are those of libpcap 1.10.3
+/// (`pcap_offline_filter` with `caplen` 60 and `len` 1500).
+#[test]
+fn len_of_a_truncated_packet_is_the_wire_length() {
+    let mut pkt = [0u8; 60];
+    pkt[12..15].copy_from_slice(&[0x08, 0x00, 0x45]);
+    for (filter, want) in [
+        ("greater 1000", true),
+        ("len > 1000", true),
+        ("len == 1500", true),
+        ("less 100", false),
+        ("len <= 100", false),
+    ] {
+        for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+            let prog = compile(filter, link, Target::Classic).unwrap();
+            let prog = prog.as_classic().unwrap();
+            assert_eq!(prog.matches_with_len(&pkt, 1500), want, "{filter} {link:?}");
+            // Without the wire length, it is a 60-byte packet.
+            assert_eq!(prog.matches(&pkt), !want, "{filter} {link:?}");
+        }
+    }
+}

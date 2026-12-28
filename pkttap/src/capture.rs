@@ -77,6 +77,12 @@ impl CaptureBuilder {
     /// let _cap = Capture::from_file("traffic.pcap").filter(None::<&str>).open()?;
     /// # Ok(()) }
     /// ```
+    ///
+    /// The filter is compiled for the link type of the source, and in a pcapng
+    /// file for that of each interface. [`open`](Self::open) returns an error if
+    /// that can't be done, e.g. because the file has a link type that
+    /// [`LinkType`] lacks. For a pcapng interface after the first,
+    /// [`Capture::next`] returns the error when it gets to a packet from it.
     pub fn filter<'a>(mut self, expr: impl Into<Option<&'a str>>) -> Self {
         self.filter = expr.into().map(|s| FilterSpec::String(s.to_owned()));
         self
@@ -88,6 +94,10 @@ impl CaptureBuilder {
     /// `outbound`, compile it with [`pktbaffle::codegen::compile_linux_live`],
     /// as [`filter`](Self::filter) does; for anything else, with
     /// [`pktbaffle::compile`].
+    ///
+    /// The program runs on every packet as it is, so it has to be compiled for
+    /// the source's link type. In a pcapng file whose interfaces have different
+    /// link types, only [`filter`](Self::filter) suits them all.
     pub fn filter_program(mut self, program: pktbaffle::bpf::Program) -> Self {
         self.filter = Some(FilterSpec::Program(program));
         self
@@ -179,7 +189,7 @@ impl CaptureBuilder {
                 // Query the interface's actual link type before compiling the filter
                 // so that field offsets in the BPF program match the captured frames.
                 let link_type = live::query_link_type(&iface)?;
-                let prog = compile_filter(self.filter, link_type, true)?;
+                let prog = compile_live_filter(self.filter, link_type)?;
                 let live = Live::open(
                     &iface,
                     prog.as_ref(),
@@ -198,7 +208,7 @@ impl CaptureBuilder {
             }
             Source::File(path) => {
                 // Pass the raw filter spec to FileCapture so it can compile the
-                // string expression after detecting the file's link type.
+                // string expression for the link types it finds in the file.
                 let fc = FileCapture::open(&path, self.filter)?;
                 Ok(Capture {
                     inner: Inner::File(Box::new(fc)),
@@ -271,7 +281,10 @@ impl Capture {
         }
     }
 
-    /// Return the link type of the capture source.
+    /// Return the link type of the capture source; for a pcapng file, that of
+    /// its first interface.
+    ///
+    /// For a file whose link type [`LinkType`] lacks, this is `Ethernet`.
     pub fn link_type(&self) -> LinkType {
         match &self.inner {
             Inner::Live(l) => l.link_type(),
@@ -305,23 +318,22 @@ impl Capture {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// The program for `spec`, to attach to a live capture or to run on a file.
+/// The program for `spec`, to attach to a live capture.
 ///
-/// Live on Linux, `vlan`, `inbound` and `outbound` have to look in the kernel's
+/// On Linux, `vlan`, `inbound` and `outbound` have to look in the kernel's
 /// packet metadata, which is where the direction and a received frame's
 /// outermost tag are. Other kernels have no such metadata for a filter to read,
-/// and neither do files.
-pub(crate) fn compile_filter(
+/// and neither do files, whose filters `FileCapture` compiles.
+pub(crate) fn compile_live_filter(
     spec: Option<FilterSpec>,
     link: LinkType,
-    live: bool,
 ) -> Result<Option<pktbaffle::bpf::Program>> {
     match spec {
         None => Ok(None),
         Some(FilterSpec::Program(p)) => Ok(Some(p)),
         Some(FilterSpec::String(s)) => {
             let expr = pktbaffle::parse(&s)?;
-            let prog = if live && cfg!(target_os = "linux") {
+            let prog = if cfg!(target_os = "linux") {
                 codegen::compile_linux_live(&expr, link)?
             } else {
                 codegen::compile(&expr, link)?

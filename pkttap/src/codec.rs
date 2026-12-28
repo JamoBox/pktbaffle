@@ -7,12 +7,13 @@ use pcap_file::DataLink;
 
 use crate::packet::LinkType;
 
-pub(crate) fn datalink_to_link_type(dl: DataLink) -> LinkType {
+/// `None` if we have no LinkType for `dl`.
+pub(crate) fn datalink_to_link_type(dl: DataLink) -> Option<LinkType> {
     match dl {
-        DataLink::ETHERNET => LinkType::Ethernet,
-        DataLink::RAW => LinkType::RawIp,
-        DataLink::LINUX_SLL => LinkType::LinuxSll,
-        _ => LinkType::Ethernet,
+        DataLink::ETHERNET => Some(LinkType::Ethernet),
+        DataLink::RAW => Some(LinkType::RawIp),
+        DataLink::LINUX_SLL => Some(LinkType::LinuxSll),
+        _ => None,
     }
 }
 

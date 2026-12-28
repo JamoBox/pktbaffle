@@ -1,6 +1,9 @@
 mod common;
 
-use pkttap::{Capture, LinkType};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use pkttap::{dump_packets, Capture, LinkType, Packet};
 
 #[test]
 fn pcap_single_packet_roundtrip() {
@@ -138,10 +141,7 @@ fn filter_skips_non_matching_and_returns_next_match() {
 /// files do not have it.
 #[test]
 fn direction_filter_on_a_cooked_capture() {
-    let [received, sent] = [0, 4].map(|pkttype| {
-        let header = [0, pkttype, 0, 1, 0, 6, 0, 0, 0, 0, 0, 1, 0, 0];
-        [&header[..], &common::tcp_frame(80)[12..]].concat()
-    });
+    let [received, sent] = [0, 4].map(|pkttype| cooked(pkttype, &common::tcp_frame(80)));
     let tmp = common::temp_file(&common::pcap_bytes(113, &[&received, &sent]));
     for (filter, want) in [("inbound and tcp", &received), ("outbound", &sent)] {
         let mut cap = Capture::from_file(tmp.path())
@@ -239,4 +239,175 @@ fn pcap_timestamp_increases_with_packets() {
     let t1 = cap.next().unwrap().unwrap().timestamp();
     let t2 = cap.next().unwrap().unwrap().timestamp();
     assert!(t2 > t1);
+}
+
+// ── Filters and link types ───────────────────────────────────────────────────
+
+const ETHERNET: u16 = 1;
+const RAW: u16 = 101;
+const LINUX_SLL: u16 = 113;
+const LINUX_SLL2: u16 = 276;
+
+/// `frame` (Ethernet) as a cooked v1 packet. `pkttype` 0 is received, 4 is sent.
+fn cooked(pkttype: u8, frame: &[u8]) -> Vec<u8> {
+    let header = [0, pkttype, 0, 1, 0, 6, 0, 0, 0, 0, 0, 1, 0, 0];
+    [&header[..], &frame[12..]].concat()
+}
+
+/// The packets of `path` that match `filter`.
+fn matching(path: &Path, filter: &str) -> Vec<Vec<u8>> {
+    let mut cap = Capture::from_file(path).filter(filter).open().unwrap();
+    let mut got = Vec::new();
+    while let Some(pkt) = cap.next().unwrap() {
+        got.push(pkt.data().to_vec());
+    }
+    got
+}
+
+/// #276: the filter was compiled for Ethernet whatever the interface was.
+#[test]
+fn pcapng_filter_uses_the_interface_link_type() {
+    let (tcp, udp) = (common::tcp_frame(80), common::udp_frame(53));
+    let (sent, received) = (cooked(4, &tcp), cooked(0, &tcp));
+    for (link, reported, packets, filter, want) in [
+        (
+            RAW,
+            LinkType::RawIp,
+            [&tcp[14..], &udp[14..]],
+            "tcp port 80",
+            0,
+        ),
+        (RAW, LinkType::RawIp, [&tcp[14..], &udp[14..]], "udp", 1),
+        (
+            LINUX_SLL,
+            LinkType::LinuxSll,
+            [&sent, &received],
+            "inbound and tcp port 80",
+            1,
+        ),
+        (
+            LINUX_SLL,
+            LinkType::LinuxSll,
+            [&sent, &received],
+            "outbound",
+            0,
+        ),
+    ] {
+        let blocks = packets.map(|p| (0, p));
+        let tmp = common::temp_file(&common::pcapng_bytes(&[link], &blocks));
+        assert_eq!(matching(tmp.path(), filter), [packets[want]], "{filter}");
+        let cap = Capture::from_file(tmp.path()).open().unwrap();
+        assert_eq!(cap.link_type(), reported);
+    }
+}
+
+#[test]
+fn pcapng_filter_with_mixed_link_types() {
+    let (tcp, udp) = (common::tcp_frame(80), common::udp_frame(53));
+    let cooked_tcp = cooked(0, &tcp);
+    let bytes = common::pcapng_bytes(
+        &[RAW, ETHERNET, LINUX_SLL],
+        &[
+            (1, &tcp),
+            (0, &udp[14..]),
+            (0, &tcp[14..]),
+            (2, &cooked_tcp),
+            (1, &udp),
+            (1, &tcp),
+        ],
+    );
+    let tmp = common::temp_file(&bytes);
+    let want = [&tcp[..], &tcp[14..], &cooked_tcp, &tcp];
+    assert_eq!(matching(tmp.path(), "tcp port 80"), want);
+}
+
+/// Interface numbers start again in each section, e.g. in concatenated files.
+#[test]
+fn pcapng_interfaces_are_per_section() {
+    let tcp = common::tcp_frame(80);
+    let bytes = [
+        common::pcapng_bytes(&[ETHERNET], &[(0, &tcp)]),
+        common::pcapng_bytes(&[RAW], &[(0, &tcp[14..])]),
+    ]
+    .concat();
+    let tmp = common::temp_file(&bytes);
+    assert_eq!(matching(tmp.path(), "tcp port 80"), [&tcp[..], &tcp[14..]]);
+}
+
+/// A filter that the first interface can't have fails on `open`; one that only
+/// a later interface can't have fails at that interface's packet, once.
+#[test]
+fn pcapng_filter_errors() {
+    let tcp = common::tcp_frame(80);
+    let received = cooked(0, &tcp);
+    let open = |links: &[u16], packets: &[(u32, &[u8])], filter| {
+        let tmp = common::temp_file(&common::pcapng_bytes(links, packets));
+        Capture::from_file(tmp.path()).filter(filter).open()
+    };
+    assert!(open(&[ETHERNET], &[], "inbound").is_err());
+    assert!(open(&[], &[], "tcp port").is_err(), "syntax error");
+    assert!(open(&[], &[], "tcp").unwrap().next().unwrap().is_none());
+
+    let packets: [(u32, &[u8]); 3] = [(0, &received), (1, &tcp), (0, &received)];
+    let mut cap = open(&[LINUX_SLL, ETHERNET], &packets, "inbound").unwrap();
+    assert!(cap.next().unwrap().is_some());
+    assert!(cap.next().is_err());
+    assert!(cap.next().unwrap().is_some());
+    assert!(cap.next().unwrap().is_none());
+}
+
+/// As in libpcap, a packet needs an Interface Description Block before it.
+#[test]
+fn pcapng_packet_without_an_interface_is_an_error() {
+    let tcp = common::tcp_frame(80);
+    let tmp = common::temp_file(&common::pcapng_bytes(&[], &[(0, &tcp)]));
+    assert!(Capture::from_file(tmp.path()).open().is_err());
+
+    let tmp = common::temp_file(&common::pcapng_bytes(&[ETHERNET], &[(1, &tcp)]));
+    let mut cap = Capture::from_file(tmp.path()).open().unwrap();
+    assert!(cap.next().is_err());
+}
+
+/// #282: these were filtered as Ethernet, with no error.
+#[test]
+fn filter_on_an_unsupported_link_type_is_an_error() {
+    let pkt = common::tcp_frame(80);
+    for bytes in [
+        common::pcap_bytes(LINUX_SLL2.into(), &[&pkt]),
+        common::pcapng_bytes(&[LINUX_SLL2], &[(0, &pkt)]),
+    ] {
+        let tmp = common::temp_file(&bytes);
+        let err = Capture::from_file(tmp.path()).filter("tcp").open().err();
+        let err = err.expect("open must fail").to_string();
+        assert!(err.contains("276 (LINUX_SLL2)"), "{err}");
+
+        // Without a filter there are no offsets to get wrong.
+        let mut cap = Capture::from_file(tmp.path()).open().unwrap();
+        assert_eq!(cap.next().unwrap().unwrap().data(), pkt);
+    }
+
+    // An interface that has no packets does no harm.
+    let tmp = common::temp_file(&common::pcapng_bytes(&[ETHERNET, LINUX_SLL2], &[(0, &pkt)]));
+    assert_eq!(matching(tmp.path(), "tcp"), [&pkt[..]]);
+}
+
+/// #165: `len` was the captured length. The verdicts are those of libpcap 1.10.3
+/// for a 1500-byte packet cut to 60 bytes.
+#[test]
+fn len_filters_use_the_original_length() {
+    let pkt = Packet::new(vec![0; 60], UNIX_EPOCH, 1500, LinkType::Ethernet);
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["cut.pcap", "cut.pcapng"] {
+        let path = dir.path().join(name);
+        dump_packets(&path, std::slice::from_ref(&pkt), LinkType::Ethernet).unwrap();
+        for (filter, want) in [
+            ("greater 1000", 1),
+            ("len > 1000", 1),
+            ("len == 1500", 1),
+            ("less 100", 0),
+            ("len <= 100", 0),
+        ] {
+            assert_eq!(matching(&path, filter).len(), want, "{name}: {filter}");
+        }
+    }
 }
