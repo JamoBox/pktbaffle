@@ -721,7 +721,11 @@ mod tests {
             // bare `>` must still produce Token::Gt
             (">", Token::Gt),
         ] {
-            let tokens: Vec<_> = lex(src).unwrap().into_iter().map(|t| t.token).collect();
+            let tokens: Vec<_> = lex(src)
+                .unwrap_or_else(|e| panic!("{src:?}: {e}"))
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
             assert_eq!(tokens, [want], "{src:?}");
         }
     }
