@@ -2925,11 +2925,12 @@ const MAX_LINK_VERDICTS: &[(&str, [u8; 6])] = &[
     ("ether proto 0x800", [0, 0, 0, 0, 0, 1]),
 ];
 
+fn frame(ethertype: u16, payload: Vec<u8>) -> Vec<u8> {
+    [vec![0; 12], ethertype.to_be_bytes().to_vec(), payload].concat()
+}
+
 #[test]
 fn largest_numeric_fields_match_like_libpcap() {
-    let frame = |ethertype: u16, payload: Vec<u8>| {
-        [vec![0; 12], ethertype.to_be_bytes().to_vec(), payload].concat()
-    };
     let frames = [
         frame(ETHERTYPE_IPV4, ip_packet(false, None, 255)),
         frame(ETHERTYPE_IPV6, ip_packet(true, None, 255)),
@@ -2952,6 +2953,54 @@ fn largest_numeric_fields_match_like_libpcap() {
         tcp(IP_A, IP_B, 1234, 80),
     ];
     check_verdicts(&[LinkType::Ethernet], MAX_LINK_VERDICTS, &frames);
+}
+
+// ── Protocol names (#170) ────────────────────────────────────────────────────
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`].
+const NAMED_PROTO_VERDICTS: &[(&str, [u8; 8])] = &[
+    (r"ip proto \tcp", [1, 0, 0, 0, 0, 0, 0, 0]),
+    (r"ip proto \icmp", [0, 0, 0, 0, 1, 0, 0, 0]),
+    (r"ip6 proto \udp", [0, 0, 0, 1, 0, 0, 0, 0]),
+    (r"ip protochain \tcp", [1, 0, 0, 0, 0, 0, 0, 0]),
+    (r"proto \udp", [0, 1, 0, 1, 0, 0, 0, 0]),
+    ("ip proto gre", [0, 0, 0, 0, 0, 1, 0, 0]),
+    ("ip proto ospf", [0, 0, 0, 0, 0, 0, 1, 0]),
+    (r"ip proto \tcp or \udp", [1, 1, 0, 0, 0, 0, 0, 0]),
+    (r"ip proto \tcp or udp", [1, 1, 0, 1, 0, 0, 0, 0]),
+    (r"ip proto not \tcp", [0, 1, 1, 1, 1, 1, 1, 1]),
+];
+
+/// The same on DLT_EN10MB only.
+const NAMED_ETHERTYPE_VERDICTS: &[(&str, [u8; 4])] = &[
+    (r"ether proto \ip", [1, 0, 0, 0]),
+    (r"ether proto \arp", [0, 1, 0, 0]),
+    (r"ether proto \ip6", [0, 0, 1, 0]),
+    (r"ether proto \decnet", [0, 0, 0, 1]),
+    (r"ether proto (\ip or \arp)", [1, 1, 0, 0]),
+];
+
+#[test]
+fn protocol_names_match_like_libpcap() {
+    let frames = [
+        tcp(IP_A, IP_B, 1234, 80),
+        udp(IP_A, IP_B, 1234, 53),
+        eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 80, 0x02),
+        frame(ETHERTYPE_IPV6, ip_packet(true, None, 17)),
+        frame(ETHERTYPE_IPV4, ip_packet(false, None, 1)),
+        frame(ETHERTYPE_IPV4, ip_packet(false, None, 47)),
+        frame(ETHERTYPE_IPV4, ip_packet(false, None, 89)),
+        eth_arp(IP_A, IP_B),
+    ];
+    check_verdicts(ALL_LINKS, NAMED_PROTO_VERDICTS, &frames);
+
+    let frames = [
+        tcp(IP_A, IP_B, 1234, 80),
+        eth_arp(IP_A, IP_B),
+        eth_ipv6_tcp(IPV6_A, IPV6_B, 1234, 80, 0x02),
+        frame(0x6003, vec![0; 46]),
+    ];
+    check_verdicts(&[LinkType::Ethernet], NAMED_ETHERTYPE_VERDICTS, &frames);
 }
 
 // ── Reversed `portrange` on every link type and target (#153) ────────────────
