@@ -41,8 +41,9 @@ overflows the size fields) is an error.
 
 **One knob for latency.** `RingConfig::retire_timeout` maps to
 `tp_retire_blk_tov`, the kernel's bound on how long a partly filled block waits.
-It defaults to 100 ms, the same default as `CaptureBuilder::buffer_timeout`,
-which plays the same role for the non-ring path.
+It defaults to 100 ms. `CaptureBuilder::buffer_timeout` is the cross-platform
+setting for the same thing, and replaces `retire_timeout` if it is set. It has no
+effect on the `recvmsg()` path, which never holds packets back.
 
 **Frame walking stays in safe Rust.** As in ADR 0002, the frame parser returns
 `Copy` index metadata rather than a borrow, so the `PacketRef` slice is

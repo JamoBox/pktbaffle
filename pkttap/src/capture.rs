@@ -36,7 +36,7 @@ pub struct CaptureBuilder {
     filter: Option<FilterSpec>,
     snaplen: u32,
     promiscuous: bool,
-    buffer_timeout: Duration,
+    buffer_timeout: Option<Duration>,
     nonblocking: bool,
     timestamp_mode: TimestampMode,
     #[cfg(target_os = "linux")]
@@ -50,7 +50,7 @@ impl CaptureBuilder {
             filter: None,
             snaplen: 65535,
             promiscuous: false,
-            buffer_timeout: Duration::from_millis(100),
+            buffer_timeout: None,
             nonblocking: false,
             timestamp_mode: TimestampMode::default(),
             #[cfg(target_os = "linux")]
@@ -115,10 +115,27 @@ impl CaptureBuilder {
         self
     }
 
-    /// Kernel buffer flush interval (default: 100 ms).
-    /// Relevant for live capture; ignored for file reading.
+    /// How long the kernel may hold captured packets to deliver them in a batch.
+    ///
+    /// A longer timeout means fewer wakeups, a shorter one lower latency. A
+    /// buffer that fills up is delivered early. This is not a limit on how long
+    /// [`Capture::next`] blocks.
+    ///
+    /// | Source | If set | If not set |
+    /// |--------|--------|------------|
+    /// | Windows | Npcap's read timeout | 100 ms |
+    /// | macOS | `BIOCSRTIMEOUT`, with immediate mode off | each packet is delivered at once |
+    /// | Linux, with `ring` | replaces `RingConfig::retire_timeout` | `retire_timeout` (100 ms) |
+    /// | Linux, without `ring` | no effect: each packet is delivered at once | the same |
+    /// | File | no effect | the same |
+    ///
+    /// Anything below 1 ms, including zero, counts as 1 ms. With
+    /// [`nonblocking`](Self::nonblocking), Windows and macOS return whatever is
+    /// buffered without waiting for the timeout; a Linux ring still waits for it.
     pub fn buffer_timeout(mut self, d: Duration) -> Self {
-        self.buffer_timeout = d;
+        // The backends count in milliseconds, and to each of them zero means
+        // something else, such as waiting until the buffer is full.
+        self.buffer_timeout = Some(d.max(Duration::from_millis(1)));
         self
     }
 
@@ -190,6 +207,11 @@ impl CaptureBuilder {
                 // so that field offsets in the BPF program match the captured frames.
                 let link_type = live::query_link_type(&iface)?;
                 let prog = compile_live_filter(self.filter, link_type)?;
+                #[cfg(target_os = "linux")]
+                let ring = self.ring.map(|cfg| match self.buffer_timeout {
+                    Some(d) => cfg.retire_timeout(d),
+                    None => cfg,
+                });
                 let live = Live::open(
                     &iface,
                     prog.as_ref(),
@@ -197,7 +219,9 @@ impl CaptureBuilder {
                     self.promiscuous,
                     self.timestamp_mode,
                     #[cfg(target_os = "linux")]
-                    self.ring.as_ref(),
+                    ring.as_ref(),
+                    #[cfg(not(target_os = "linux"))]
+                    self.buffer_timeout,
                 )?;
                 if self.nonblocking {
                     live.set_nonblocking(true)?;

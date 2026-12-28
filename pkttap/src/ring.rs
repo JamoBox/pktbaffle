@@ -76,10 +76,7 @@ pub struct RingConfig {
 const DEFAULT_BLOCK_SIZE: usize = 256 * 1024;
 /// 16 blocks — a 4 MiB ring, in the same range as libpcap's default buffer.
 const DEFAULT_BLOCK_COUNT: usize = 16;
-/// Matches the default of [`CaptureBuilder::buffer_timeout`], the equivalent
-/// knob on the non-ring path.
-///
-/// [`CaptureBuilder::buffer_timeout`]: crate::CaptureBuilder::buffer_timeout
+/// The same as Npcap's read timeout on Windows.
 const DEFAULT_RETIRE_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl RingConfig {
@@ -121,6 +118,9 @@ impl RingConfig {
     /// timeout expires. Sub-millisecond values are rounded up to 1 ms, the
     /// kernel's resolution for this option. Zero selects the kernel's own
     /// default, which it derives from the interface's link speed.
+    ///
+    /// [`CaptureBuilder::buffer_timeout`](crate::CaptureBuilder::buffer_timeout),
+    /// if set, replaces this value.
     pub fn retire_timeout(mut self, d: Duration) -> Self {
         self.retire_timeout = d;
         self

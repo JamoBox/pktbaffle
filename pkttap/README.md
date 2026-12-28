@@ -70,6 +70,7 @@ pkttap = "0.5"
 | Kernel-level BPF filter | ✓ SO_ATTACH_FILTER | ✓ BIOCSETF | ✓ pcap_setfilter |
 | Promiscuous mode | ✓ | ✓ | ✓ |
 | Snaplen | ✓ | ✓ | ✓ |
+| Buffer timeout | ✓ with the ring only | ✓ BIOCSRTIMEOUT | ✓ Npcap read timeout |
 | Capture statistics | ✓ PACKET_STATISTICS | ✓ BIOCGSTATS | ✓ pcap_stats |
 | Zero-copy kernel ring | ✓ TPACKET_V3 (opt-in) | — | — |
 | Packet injection | ✓ AF_PACKET `send()` | ✓ /dev/bpf `write()` | ✓ pcap_sendpacket |
@@ -219,6 +220,28 @@ if pkt.is_truncated() {
     println!("captured {} of {} bytes", pkt.data().len(), pkt.orig_len());
 }
 ```
+
+### Buffer timeout
+
+The kernel can hold captured packets for a short time and deliver them in a batch. `buffer_timeout()` sets how long: raise it for fewer wakeups, lower it to get packets sooner.
+
+```rust
+use std::time::Duration;
+
+let mut cap = Capture::live("eth0")
+    .buffer_timeout(Duration::from_millis(10))
+    .open()?;
+```
+
+| Source | If set | If not set |
+|--------|--------|------------|
+| Windows | Npcap's read timeout | 100 ms |
+| macOS | `BIOCSRTIMEOUT`, with immediate mode off | Each packet is delivered at once |
+| Linux, with `.ring()` | Replaces `RingConfig::retire_timeout` | `retire_timeout` (100 ms) |
+| Linux, without `.ring()` | No effect: each packet is delivered at once | The same |
+| File | No effect | The same |
+
+Anything below 1 ms counts as 1 ms. The timeout does not limit how long `next()` blocks. In non-blocking mode, Windows and macOS return whatever is buffered without waiting for it; a Linux ring still waits.
 
 ### Pre-compiled filters
 
