@@ -14,7 +14,10 @@ env:
   RUST_BACKTRACE: 1
 
 # ── Extended Rust channel + platform matrix ────────────────────────────────────
-# 9 runners: stable/beta/nightly × ubuntu/macos/windows
+# 7 runners: stable/beta/nightly × ubuntu/windows, plus stable on macos.
+# Hosted macOS runners are scarce: a job that waits 15 minutes without getting
+# one is cancelled, so macOS asks for a single runner. Ubuntu and Windows cover
+# the beta and nightly channels.
 jobs:
   matrix:
     name: test (${{ matrix.os }}, ${{ matrix.rust }})
@@ -24,6 +27,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         rust: [stable, beta, nightly]
+        exclude:
+          - { os: macos-latest, rust: beta }
+          - { os: macos-latest, rust: nightly }
     steps:
       - uses: actions/checkout@v4
 
@@ -269,19 +275,21 @@ jobs:
           cargo semver-checks check-release --workspace
 
   # ── Failure report ─────────────────────────────────────────────────────────
-  # Opens a deduplicated GitHub issue when any nightly job fails, so failures
-  # surface in the issue tracker rather than getting buried in Actions emails.
+  # Opens a deduplicated GitHub issue when any nightly job does not succeed, so
+  # failures surface in the issue tracker rather than getting buried in Actions
+  # emails.
   report:
     name: report
     runs-on: ubuntu-latest
-    # failure() alone misses hung jobs: a job killed by the default 6h
-    # runner timeout reports its result as `cancelled`, not `failure`, so
-    # failure() stays false and this job — along with the issue it's meant
-    # to file — gets silently skipped. Catch that case too.
-    if: ${{ failure() || contains(needs.*.result, 'cancelled') }}
+    # Always run, and let the script read each job's conclusion from the API.
+    # An `if:` on failure() and needs.*.result is not enough: when the only bad
+    # jobs were cancelled for want of a runner, neither matched and this job was
+    # skipped, so nothing was recorded.
+    if: ${{ always() }}
     # semver is intentionally `continue-on-error` (breaking changes are
     # expected during 0.x pre-release), so it is deliberately excluded here —
-    # a non-blocking check must never spawn a failure ticket.
+    # a non-blocking check must never spawn a failure ticket. The script below
+    # skips it by name for the same reason.
     needs:
       - matrix
       - cross-compile
@@ -293,11 +301,27 @@ jobs:
       - minimal-versions
       - docs
     permissions:
+      actions: read
       issues: write
     steps:
       - uses: actions/github-script@v7
         with:
           script: |
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            // This job is still in progress, so the status check leaves it out.
+            const bad = jobs.filter(j =>
+              j.status === 'completed' && j.conclusion !== 'success' && j.name !== 'semver');
+            if (bad.length === 0) {
+              console.log('Every nightly job succeeded, nothing to report.');
+              return;
+            }
+            const badList = bad.map(j => `- [${j.name}](${j.html_url}): ${j.conclusion}`).join('\n');
+
             const date = new Date().toISOString().split('T')[0];
             const title = `Nightly CI failed (${date})`;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
@@ -318,7 +342,7 @@ jobs:
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: target.number,
-                body: `Nightly CI failed again on ${date} — see the [workflow run](${runUrl}).`,
+                body: `Nightly CI failed again on ${date} — see the [workflow run](${runUrl}).\n\n${badList}`,
               });
               console.log(`Commented on existing #${target.number} — skipping new issue.`);
               return;
@@ -332,18 +356,9 @@ jobs:
               body: [
                 `## Nightly CI failure — ${date}`,
                 '',
-                `One or more nightly jobs failed. See the [workflow run](${runUrl}) for details.`,
+                `One or more nightly jobs did not succeed. See the [workflow run](${runUrl}) for details.`,
                 '',
-                '### Jobs covered',
-                '- Extended channel matrix (stable / beta / nightly × Linux / macOS / Windows)',
-                '- Cross-compilation checks (musl, aarch64, armv7, windows-gnu)',
-                '- VM parity (libpcap expression semantic correctness)',
-                '- MIRI (undefined behaviour in the BPF interpreter)',
-                '- Fuzzing (panic / crash detection)',
-                '- Supply chain (cargo-audit advisories, cargo-deny policy)',
-                '- Code coverage',
-                '- Minimal dependency versions',
-                '- Documentation build',
-                '- Semver compatibility',
+                '### Jobs that did not succeed',
+                badList,
               ].join('\n'),
             });
