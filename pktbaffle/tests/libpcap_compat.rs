@@ -54,6 +54,12 @@ fn eth(filter: &str) -> pktbaffle::Program {
         .unwrap_or_else(|e| panic!("compile({filter:?}) failed: {e}"))
 }
 
+fn compiles(filters: &[&str]) {
+    for f in filters {
+        eth(f);
+    }
+}
+
 fn try_eth(filter: &str) -> Result<pktbaffle::Program, pktbaffle::Error> {
     compile(filter, LinkType::Ethernet, Target::Classic)
 }
@@ -62,40 +68,25 @@ fn try_eth(filter: &str) -> Result<pktbaffle::Program, pktbaffle::Error> {
 // pcap-filter(7): host, src host, dst host, src or dst host, src and dst host
 
 #[test]
-fn host_ipv4() {
-    eth("host 192.168.1.1");
-}
-
-#[test]
-fn src_host_ipv4() {
-    eth("src host 10.0.0.1");
-}
-
-#[test]
-fn dst_host_ipv4() {
-    eth("dst host 172.16.0.1");
-}
-
-#[test]
-fn src_or_dst_host() {
-    eth("src or dst host 1.2.3.4");
-}
-
-#[test]
-fn src_and_dst_host() {
-    eth("src and dst host 1.2.3.4");
-}
-
-#[test]
-fn dst_first_direction_qualifiers() {
-    // libpcap 1.10.3 accepts both orders for `src/dst or/and src/dst`.
-    eth("dst or src host 1.2.3.4");
-    eth("dst and src port 80");
-    eth("dst or src net 10.0.0.0/8");
-    eth("ip6 dst or src host 2001:db8::1");
-    eth("ether dst and src host aa:bb:cc:dd:ee:ff");
-    eth("tcp dst and src portrange 80-90");
-    eth("not dst or src host 1.2.3.4");
+fn host_primitives() {
+    compiles(&[
+        "host 192.168.1.1",
+        "src host 10.0.0.1",
+        "dst host 172.16.0.1",
+        "src or dst host 1.2.3.4",
+        "src and dst host 1.2.3.4",
+        // libpcap 1.10.3 accepts both orders for `src/dst or/and src/dst`.
+        "dst or src host 1.2.3.4",
+        "dst and src port 80",
+        "dst or src net 10.0.0.0/8",
+        "ip6 dst or src host 2001:db8::1",
+        "ether dst and src host aa:bb:cc:dd:ee:ff",
+        "tcp dst and src portrange 80-90",
+        "not dst or src host 1.2.3.4",
+        "host 2001:db8::1",
+        "src host ::1",
+        "dst host 2001:db8::ff",
+    ]);
 }
 
 #[test]
@@ -111,85 +102,43 @@ fn dangling_direction_connectives_are_rejected() {
     }
 }
 
-#[test]
-fn host_ipv6() {
-    eth("host 2001:db8::1");
-}
-
-#[test]
-fn src_host_ipv6() {
-    eth("src host ::1");
-}
-
-#[test]
-fn dst_host_ipv6() {
-    eth("dst host 2001:db8::ff");
-}
-
 // ── Syntax parity: network primitives ────────────────────────────────────────
 // pcap-filter(7): net, src net, dst net, net mask
 
 #[test]
-fn net_cidr() {
-    eth("net 10.0.0.0/8");
-}
-
-#[test]
-fn net_mask_syntax() {
-    eth("net 10.0.0.0 mask 255.0.0.0");
-}
-
-#[test]
-fn src_net() {
-    eth("src net 192.168.0.0/16");
-}
-
-#[test]
-fn dst_net() {
-    eth("dst net 10.0.0.0/8");
-}
-
-#[test]
-fn src_net_mask() {
-    eth("src net 192.168.0.0 mask 255.255.0.0");
-}
-
-#[test]
-fn dst_net_ipv6() {
-    eth("dst net 2001:db8::/32");
+fn network_primitives() {
+    compiles(&[
+        "net 10.0.0.0/8",
+        "net 10.0.0.0 mask 255.0.0.0",
+        "src net 192.168.0.0/16",
+        "dst net 10.0.0.0/8",
+        "src net 192.168.0.0 mask 255.255.0.0",
+        "dst net 2001:db8::/32",
+    ]);
 }
 
 // ── Syntax parity: port primitives ───────────────────────────────────────────
 // pcap-filter(7): port, src port, dst port, proto port, proto src/dst port
 
 #[test]
-fn port() {
-    eth("port 80");
-}
-
-#[test]
-fn src_port() {
-    eth("src port 1024");
-}
-
-#[test]
-fn dst_port() {
-    eth("dst port 443");
-}
-
-#[test]
-fn tcp_port() {
-    eth("tcp port 80");
-}
-
-#[test]
-fn udp_port() {
-    eth("udp port 53");
-}
-
-#[test]
-fn sctp_port() {
-    eth("sctp port 9000");
+fn port_primitives() {
+    compiles(&[
+        "port 80",
+        "src port 1024",
+        "dst port 443",
+        "tcp port 80",
+        "udp port 53",
+        "sctp port 9000",
+        "tcp src port 1024",
+        "tcp dst port 443",
+        "udp src port 5353",
+        "udp dst port 123",
+        "not ip host 10.0.0.1",
+        "not ip src 10.0.0.1",
+        "not ip6 net 2001:db8::/32",
+        "not tcp dst port 80",
+        "not sctp src portrange 1-5",
+    ]);
 }
 
 /// An unqualified port may be SCTP's, so these are not "expression rejects all
@@ -203,71 +152,20 @@ fn sctp_with_an_unqualified_port() {
     assert!(try_eth("(tcp or udp) and sctp port 80").is_err());
 }
 
-#[test]
-fn tcp_src_port() {
-    eth("tcp src port 1024");
-}
-
-#[test]
-fn tcp_dst_port() {
-    eth("tcp dst port 443");
-}
-
-#[test]
-fn udp_src_port() {
-    eth("udp src port 5353");
-}
-
-#[test]
-fn udp_dst_port() {
-    eth("udp dst port 123");
-}
-
-#[test]
-fn not_before_a_qualified_primitive() {
-    eth("not ip host 10.0.0.1");
-    eth("not ip src 10.0.0.1");
-    eth("not ip6 net 2001:db8::/32");
-    eth("not tcp dst port 80");
-    eth("not sctp src portrange 1-5");
-}
-
 // ── Syntax parity: portrange primitives ──────────────────────────────────────
 // pcap-filter(7): portrange, src portrange, dst portrange, proto portrange
 
 #[test]
-fn portrange() {
-    eth("portrange 1024-65535");
-}
-
-#[test]
-fn src_portrange() {
-    eth("src portrange 1024-65535");
-}
-
-#[test]
-fn dst_portrange() {
-    eth("dst portrange 1024-65535");
-}
-
-#[test]
-fn tcp_portrange() {
-    eth("tcp portrange 1024-65535");
-}
-
-#[test]
-fn udp_portrange() {
-    eth("udp portrange 1024-65535");
-}
-
-#[test]
-fn tcp_src_portrange() {
-    eth("tcp src portrange 1024-65535");
-}
-
-#[test]
-fn tcp_dst_portrange() {
-    eth("tcp dst portrange 1024-65535");
+fn portrange_primitives() {
+    compiles(&[
+        "portrange 1024-65535",
+        "src portrange 1024-65535",
+        "dst portrange 1024-65535",
+        "tcp portrange 1024-65535",
+        "udp portrange 1024-65535",
+        "tcp src portrange 1024-65535",
+        "tcp dst portrange 1024-65535",
+    ]);
 }
 
 #[test]
@@ -293,96 +191,24 @@ fn reversed_portrange_bounds() {
 //                 pim, igrp, vrrp, igmp, sctp
 
 #[test]
-fn proto_ip() {
-    eth("ip");
-}
-
-#[test]
-fn proto_ip6() {
-    eth("ip6");
-}
-
-#[test]
-fn proto_arp() {
-    eth("arp");
-}
-
-#[test]
-fn proto_rarp() {
-    eth("rarp");
-}
-
-#[test]
-fn proto_tcp() {
-    eth("tcp");
-}
-
-#[test]
-fn proto_udp() {
-    eth("udp");
-}
-
-#[test]
-fn proto_icmp() {
-    eth("icmp");
-}
-
-#[test]
-fn proto_icmp6() {
-    eth("icmp6");
-}
-
-#[test]
-fn proto_ah() {
-    eth("ah");
-}
-
-#[test]
-fn proto_esp() {
-    eth("esp");
-}
-
-#[test]
-fn proto_pim() {
-    eth("pim");
-}
-
-#[test]
-fn proto_igrp() {
-    eth("igrp");
-}
-
-#[test]
-fn proto_vrrp() {
-    eth("vrrp");
-}
-
-#[test]
-fn proto_sctp() {
-    eth("sctp");
+fn protocol_keywords() {
+    compiles(&[
+        "ip", "ip6", "arp", "rarp", "tcp", "udp", "icmp", "icmp6", "ah", "esp", "pim", "igrp",
+        "vrrp", "sctp",
+    ]);
 }
 
 // ── Syntax parity: ip proto / ip6 proto / ip6 protochain ─────────────────────
 // pcap-filter(7): ip proto p, ip6 proto p, ip protochain p, ip6 protochain p
 
 #[test]
-fn ip_proto_number() {
-    eth("ip proto 6");
-}
-
-#[test]
-fn ip6_proto_number() {
-    eth("ip6 proto 58");
-}
-
-#[test]
-fn ip_protochain() {
-    eth("ip protochain 6");
-}
-
-#[test]
-fn ip6_protochain() {
-    eth("ip6 protochain 58");
+fn ip_proto_and_protochain() {
+    compiles(&[
+        "ip proto 6",
+        "ip6 proto 58",
+        "ip protochain 6",
+        "ip6 protochain 58",
+    ]);
 }
 
 // ── Syntax parity: Ethernet primitives ───────────────────────────────────────
@@ -390,48 +216,18 @@ fn ip6_protochain() {
 //                 ether multicast, ether proto
 
 #[test]
-fn ether_host() {
-    eth("ether host aa:bb:cc:dd:ee:ff");
-}
-
-#[test]
-fn ether_src() {
-    eth("ether src 11:22:33:44:55:66");
-}
-
-#[test]
-fn ether_dst() {
-    eth("ether dst aa:bb:cc:dd:ee:ff");
-}
-
-#[test]
-fn ether_broadcast() {
-    eth("ether broadcast");
-}
-
-#[test]
-fn ether_multicast() {
-    eth("ether multicast");
-}
-
-#[test]
-fn ether_proto_numeric() {
-    eth("ether proto 0x0800");
-}
-
-#[test]
-fn ether_proto_ip_alias() {
-    eth("ether proto ip");
-}
-
-#[test]
-fn ether_proto_arp_alias() {
-    eth("ether proto arp");
-}
-
-#[test]
-fn ether_proto_ipv6_alias() {
-    eth("ether proto ip6");
+fn ethernet_primitives() {
+    compiles(&[
+        "ether host aa:bb:cc:dd:ee:ff",
+        "ether src 11:22:33:44:55:66",
+        "ether dst aa:bb:cc:dd:ee:ff",
+        "ether broadcast",
+        "ether multicast",
+        "ether proto 0x0800",
+        "ether proto ip",
+        "ether proto arp",
+        "ether proto ip6",
+    ]);
 }
 
 // ── Syntax parity: broadcast / multicast ─────────────────────────────────────
@@ -449,108 +245,46 @@ fn ether_proto_ipv6_alias() {
 // `ether multicast or ip multicast or ip6 multicast` explicitly.
 
 #[test]
-fn bare_broadcast() {
-    eth("broadcast");
-}
-
-#[test]
-fn bare_multicast() {
-    eth("multicast");
-}
-
-#[test]
-fn ip_broadcast() {
-    eth("ip broadcast");
-}
-
-#[test]
-fn ip_multicast() {
-    eth("ip multicast");
-}
-
-#[test]
-fn ip6_multicast() {
-    eth("ip6 multicast");
+fn broadcast_and_multicast() {
+    compiles(&[
+        "broadcast",
+        "multicast",
+        "ip broadcast",
+        "ip multicast",
+        "ip6 multicast",
+    ]);
 }
 
 // ── Syntax parity: packet length ─────────────────────────────────────────────
 // pcap-filter(7): less, greater, len
 
 #[test]
-fn less() {
-    eth("less 64");
-}
-
-#[test]
-fn greater() {
-    eth("greater 1500");
-}
-
-#[test]
-fn len_eq() {
-    eth("len = 60");
-}
-
-#[test]
-fn len_ne() {
-    eth("len != 60");
-}
-
-#[test]
-fn len_lt() {
-    eth("len < 64");
-}
-
-#[test]
-fn len_le() {
-    eth("len <= 64");
-}
-
-#[test]
-fn len_gt() {
-    eth("len > 1000");
-}
-
-#[test]
-fn len_ge() {
-    eth("len >= 1000");
+fn packet_length() {
+    compiles(&[
+        "less 64",
+        "greater 1500",
+        "len = 60",
+        "len != 60",
+        "len < 64",
+        "len <= 64",
+        "len > 1000",
+        "len >= 1000",
+    ]);
 }
 
 // ── Syntax parity: VLAN / MPLS / PPPoE ───────────────────────────────────────
 
 #[test]
-fn vlan_any() {
-    eth("vlan");
-}
-
-#[test]
-fn vlan_with_id() {
-    eth("vlan 100");
-}
-
-#[test]
-fn mpls_any() {
-    eth("mpls");
-}
-
-#[test]
-fn mpls_with_label() {
-    eth("mpls 12345");
-}
-
-#[test]
-fn pppoed() {
-    eth("pppoed");
-}
-
-#[test]
-fn pppoes() {
-    eth("pppoes");
-}
-
-#[test]
-fn pppoes_with_id() {
-    eth("pppoes 100");
+fn encapsulation_primitives() {
+    compiles(&[
+        "vlan",
+        "vlan 100",
+        "mpls",
+        "mpls 12345",
+        "pppoed",
+        "pppoes",
+        "pppoes 100",
+    ]);
 }
 
 /// libpcap 1.10.3 rejects each of the first list ("no VLAN match after MPLS",
@@ -593,86 +327,28 @@ fn impossible_encapsulations_are_rejected() {
 //                 named field constants (tcpflags, icmptype, etc.)
 
 #[test]
-fn byte_access_tcp_flags() {
-    eth("tcp[13] & 0x02 != 0");
-}
-
-#[test]
-fn byte_access_tcp_flags_named() {
-    eth("tcp[tcpflags] & tcp-syn != 0");
-}
-
-#[test]
-fn byte_access_tcp_flags_ack_name() {
-    eth("tcp[tcpflags] & tcp-ack != 0");
-}
-
-#[test]
-fn byte_access_tcp_flags_fin_name() {
-    eth("tcp[tcpflags] & tcp-fin != 0");
-}
-
-#[test]
-fn byte_access_tcp_flags_rst_name() {
-    eth("tcp[tcpflags] & tcp-rst != 0");
-}
-
-#[test]
-fn byte_access_tcp_flags_push_name() {
-    eth("tcp[tcpflags] & tcp-push != 0");
-}
-
-#[test]
-fn byte_access_tcp_flags_urg_name() {
-    eth("tcp[tcpflags] & tcp-urg != 0");
-}
-
-#[test]
-fn byte_access_ip_ttl() {
-    eth("ip[8] = 64");
-}
-
-#[test]
-fn byte_access_ip_fragment_offset() {
-    eth("ip[6:2] & 0x1fff != 0");
-}
-
-#[test]
-fn byte_access_icmp_type() {
-    eth("icmp[icmptype] = icmp-echo");
-}
-
-#[test]
-fn byte_access_icmp_named_echoreply() {
-    eth("icmp[icmptype] = icmp-echoreply");
-}
-
-#[test]
-fn byte_access_icmp_named_unreach() {
-    eth("icmp[icmptype] = icmp-unreach");
-}
-
-#[test]
-fn byte_access_icmp_named_redirect() {
-    eth("icmp[icmptype] = icmp-redirect");
-}
-
-#[test]
-fn byte_access_with_size() {
-    eth("tcp[0:2] = 80");
-}
-
-#[test]
-fn byte_access_alu_expression() {
-    eth("ip[8]-1 < 64");
-}
-
-#[test]
-fn byte_access_offset_arithmetic_accepted() {
-    // libpcap 1.10.3 accepts constant arithmetic inside `[...]`.
-    eth("ip[1<<3] = 0");
-    eth("ip[8/2] = 0");
-    eth("ip[-4/-2+2] = 0");
+fn byte_access() {
+    compiles(&[
+        "tcp[13] & 0x02 != 0",
+        "tcp[tcpflags] & tcp-syn != 0",
+        "tcp[tcpflags] & tcp-ack != 0",
+        "tcp[tcpflags] & tcp-fin != 0",
+        "tcp[tcpflags] & tcp-rst != 0",
+        "tcp[tcpflags] & tcp-push != 0",
+        "tcp[tcpflags] & tcp-urg != 0",
+        "ip[8] = 64",
+        "ip[6:2] & 0x1fff != 0",
+        "icmp[icmptype] = icmp-echo",
+        "icmp[icmptype] = icmp-echoreply",
+        "icmp[icmptype] = icmp-unreach",
+        "icmp[icmptype] = icmp-redirect",
+        "tcp[0:2] = 80",
+        "ip[8]-1 < 64",
+        // libpcap 1.10.3 accepts constant arithmetic inside `[...]`.
+        "ip[1<<3] = 0",
+        "ip[8/2] = 0",
+        "ip[-4/-2+2] = 0",
+    ]);
 }
 
 #[test]
@@ -749,41 +425,19 @@ fn byte_access_offset_shift_overflow_rejected() {
 // ── Syntax parity: logical operators ─────────────────────────────────────────
 
 #[test]
-fn logical_and_explicit() {
-    eth("tcp and port 80");
-}
-
-#[test]
-fn logical_and_implicit() {
-    eth("tcp port 80");
-}
-
-#[test]
-fn logical_or() {
-    eth("tcp or udp");
-}
-
-#[test]
-fn logical_not() {
-    eth("not arp");
-}
-
-#[test]
-fn logical_not_bang() {
-    eth("!arp");
-}
-
-#[test]
-fn logical_complex() {
-    eth("(port 80 or port 443) and tcp and host 1.2.3.4");
-}
-
-/// Unparenthesised `or` followed by `and` is accepted by libpcap 1.10.3 (it
-/// parses as `(a or b) and c`); the verdicts are checked in `vm_parity.rs`.
-#[test]
-fn logical_or_then_and_unparenthesised() {
-    eth("port 22 or port 80 and host 10.0.0.1");
-    eth("tcp or udp and host 10.0.0.1");
+fn logical_operators() {
+    compiles(&[
+        "tcp and port 80",
+        "tcp port 80",
+        "tcp or udp",
+        "not arp",
+        "!arp",
+        "(port 80 or port 443) and tcp and host 1.2.3.4",
+        // Unparenthesised `or` followed by `and` is accepted by libpcap 1.10.3 (it
+        // parses as `(a or b) and c`); the verdicts are checked in `vm_parity.rs`.
+        "port 22 or port 80 and host 10.0.0.1",
+        "tcp or udp and host 10.0.0.1",
+    ]);
 }
 
 /// libpcap 1.10.3 accepts 9995 nested parentheses around `tcp` and rejects
