@@ -28,11 +28,14 @@ ENV RUST_BACKTRACE=1
 WORKDIR /workspace
 
 # Pre-fetch all workspace dependencies into the cargo cache.
-# Only manifests and the lock file are copied — this layer is only invalidated
-# when dependencies change, not when source files change.
-COPY Cargo.toml Cargo.lock ./
-COPY pktbaffle/Cargo.toml pktbaffle/Cargo.toml
-COPY pkttap/Cargo.toml pkttap/Cargo.toml
+# Only manifests, benches and the lock file are copied, so other source changes
+# don't invalidate this layer. Cargo.lock is not in git, so it may be missing;
+# the wildcard makes it optional. Cargo rejects a manifest whose benches are missing.
+COPY Cargo.toml Cargo.lock* ./
+COPY pktbaffle/Cargo.toml pktbaffle/
+COPY pktbaffle/benches pktbaffle/benches
+COPY pkttap/Cargo.toml pkttap/
+COPY pkttap/benches pkttap/benches
 
 # Stub out the minimum source structure Cargo needs to resolve the workspace,
 # then fetch all dependencies. The real source is mounted at runtime.
