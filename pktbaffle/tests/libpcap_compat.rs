@@ -521,6 +521,49 @@ fn gateway_returns_error() {
     );
 }
 
+// ── Primitives of the Ethernet header (#181) ─────────────────────────────────
+
+/// libpcap 1.10.3 rejects these on DLT_LINUX_SLL and DLT_RAW. A cooked header
+/// has no destination address, and no tag or label after it.
+#[test]
+fn ethernet_primitives_are_errors_on_other_link_types() {
+    let rejected = [
+        "ether host 00:11:22:33:44:55",
+        "ether src 00:11:22:33:44:55",
+        "ether dst 00:00:00:01:00:06",
+        "ether broadcast",
+        "broadcast",
+        "ether multicast",
+        "multicast",
+        "not multicast",
+        "vlan",
+        "vlan 5",
+        "ip or vlan",
+        "mpls",
+        "mpls 5",
+        "ip or mpls",
+    ];
+    for target in [Target::Classic, Target::Extended] {
+        for f in rejected {
+            compile(f, LinkType::Ethernet, target).unwrap();
+            for link in [LinkType::LinuxSll, LinkType::RawIp] {
+                assert!(compile(f, link, target).is_err(), "{f} {link:?}");
+            }
+        }
+        // MPLS inside PPP does not depend on the link type.
+        for f in ["ether proto 0x800", "ip", "host 10.0.0.1", "tcp port 80"]
+            .into_iter()
+            .chain(["pppoes and mpls", "pppoes and mpls 5 and mpls and ip"])
+        {
+            compile(f, LinkType::LinuxSll, target).unwrap();
+        }
+    }
+    for f in rejected {
+        let live = pktbaffle::codegen::compile_linux_live;
+        assert!(live(&pktbaffle::parse(f).unwrap(), LinkType::LinuxSll).is_err());
+    }
+}
+
 // ── inbound / outbound (#178) ─────────────────────────────────────────────────
 
 /// Like libpcap 1.10.3: in the packet data for DLT_LINUX_SLL, and otherwise in
