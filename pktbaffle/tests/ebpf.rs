@@ -76,35 +76,77 @@ fn count_bounds_checks(prog: &[Insn]) -> usize {
         .count()
 }
 
-// Any filter that reads from the packet must emit at least one bounds check.
+// Each filter compiles to at least this many instructions and bounds checks.
+// The prologue is 2 instructions and the epilogue 4.
 #[test]
-fn tcp_has_bounds_checks() {
-    let prog = ebpf_eth("tcp");
-    assert!(
-        count_bounds_checks(&prog) >= 1,
-        "tcp program must have bounds checks"
-    );
-}
-
-#[test]
-fn host_has_bounds_checks() {
-    let prog = ebpf_eth("host 192.168.1.1");
-    assert!(count_bounds_checks(&prog) >= 1);
-}
-
-#[test]
-fn port_has_bounds_checks() {
-    let prog = ebpf_eth("tcp port 80");
-    assert!(
-        count_bounds_checks(&prog) >= 2,
-        "port program needs ≥2 bounds checks"
-    );
-}
-
-#[test]
-fn ether_host_has_bounds_checks() {
-    let prog = ebpf_eth("ether host aa:bb:cc:dd:ee:ff");
-    assert!(count_bounds_checks(&prog) >= 2);
+fn programs_have_a_body_and_bounds_checks() {
+    use LinkType::{Ethernet, LinuxSll, RawIp};
+    for (link, filter, min_len, min_checks) in [
+        // Protocols
+        (Ethernet, "tcp", 5, 1),
+        (Ethernet, "udp", 5, 0),
+        (Ethernet, "icmp", 5, 0),
+        (Ethernet, "arp", 5, 0),
+        (Ethernet, "ip", 5, 0),
+        (Ethernet, "ip6", 5, 0),
+        // Ports
+        (Ethernet, "port 80", 7, 0),
+        (Ethernet, "tcp port 80", 7, 2),
+        (Ethernet, "tcp port 443", 7, 0),
+        (Ethernet, "udp port 53", 7, 0),
+        (Ethernet, "portrange 1024-65535", 7, 0),
+        // Hosts and networks
+        (Ethernet, "host 1.2.3.4", 5, 0),
+        (Ethernet, "host 192.168.1.1", 5, 1),
+        (Ethernet, "src host 10.0.0.1", 5, 0),
+        (Ethernet, "dst host 10.0.0.2", 5, 0),
+        (Ethernet, "net 10.0.0.0/8", 5, 0),
+        (Ethernet, "ether host aa:bb:cc:dd:ee:ff", 5, 2),
+        // Encapsulation
+        (Ethernet, "vlan 100", 5, 2),
+        (Ethernet, "mpls", 5, 0),
+        // Length: no packet read, so no bounds check is required
+        (Ethernet, "less 64", 7, 0),
+        (Ethernet, "greater 1500", 7, 0),
+        (Ethernet, "len = 60", 7, 0),
+        (Ethernet, "len != 60", 7, 0),
+        (Ethernet, "len > 1000", 7, 0),
+        (Ethernet, "len >= 1000", 7, 0),
+        (Ethernet, "len < 64", 7, 0),
+        (Ethernet, "len <= 64", 7, 0),
+        // Byte access, broadcast and multicast
+        (Ethernet, "tcp[13] & 0x02 != 0", 7, 1),
+        (Ethernet, "ether multicast", 5, 1),
+        (Ethernet, "ip broadcast", 5, 0),
+        (Ethernet, "ip multicast", 5, 0),
+        (Ethernet, "ip6 multicast", 5, 0),
+        // Logical combinators
+        (Ethernet, "tcp and port 80", 7, 0),
+        (Ethernet, "tcp or udp", 7, 0),
+        (Ethernet, "not arp", 5, 0),
+        (Ethernet, "(tcp or udp) and port 53", 9, 0),
+        // IPv6 with ports (issue #12)
+        (Ethernet, "ip6 and tcp port 80", 9, 2),
+        (Ethernet, "ip6 and udp port 53", 9, 0),
+        (Ethernet, "ip6 and port 80", 9, 0),
+        (Ethernet, "ip6 and portrange 1024-65535", 9, 0),
+        // Other link types
+        (RawIp, "host 192.168.1.1", 5, 1),
+        (LinuxSll, "tcp port 443", 7, 0),
+    ] {
+        let prog = compile(filter, link, Target::Extended)
+            .unwrap_or_else(|e| panic!("ebpf compile({filter:?}, {link:?}): {e}"));
+        let prog = prog.as_extended().unwrap().instructions();
+        let (len, checks) = (prog.len(), count_bounds_checks(prog));
+        assert!(
+            len >= min_len,
+            "{filter} on {link:?}: only {len} instructions"
+        );
+        assert!(
+            checks >= min_checks,
+            "{filter} on {link:?}: only {checks} bounds checks"
+        );
+    }
 }
 
 // Length comparison accesses no packet bytes; only computes data_end - data.
@@ -115,136 +157,6 @@ fn len_filter_no_packet_bounds_check() {
     assert_eq!(count_bounds_checks(&prog), 0);
 }
 
-// ── Primitives compile and produce non-trivial programs ───────────────────────
-
-#[test]
-fn proto_keywords_compile() {
-    for filter in &["tcp", "udp", "icmp", "arp", "ip", "ip6"] {
-        let prog = ebpf_eth(filter);
-        assert!(prog.len() > 4, "{filter}: program too short");
-    }
-}
-
-#[test]
-fn port_filters_compile() {
-    for filter in &[
-        "port 80",
-        "tcp port 443",
-        "udp port 53",
-        "portrange 1024-65535",
-    ] {
-        let prog = ebpf_eth(filter);
-        assert!(prog.len() > 6, "{filter}: program too short");
-    }
-}
-
-#[test]
-fn host_filters_compile() {
-    for filter in &["host 1.2.3.4", "src host 10.0.0.1", "dst host 10.0.0.2"] {
-        let prog = ebpf_eth(filter);
-        assert!(prog.len() > 4, "{filter}: program too short");
-    }
-}
-
-#[test]
-fn net_filter_compiles() {
-    let prog = ebpf_eth("net 10.0.0.0/8");
-    assert!(prog.len() > 4);
-}
-
-#[test]
-fn vlan_filter_compiles() {
-    let prog = ebpf_eth("vlan 100");
-    assert!(prog.len() > 4);
-    assert!(count_bounds_checks(&prog) >= 2);
-}
-
-#[test]
-fn mpls_filter_compiles() {
-    let prog = ebpf_eth("mpls");
-    assert!(prog.len() > 4);
-}
-
-#[test]
-fn len_comparisons_compile() {
-    for filter in &[
-        "less 64",
-        "greater 1500",
-        "len = 60",
-        "len != 60",
-        "len > 1000",
-        "len >= 1000",
-        "len < 64",
-        "len <= 64",
-    ] {
-        let prog = ebpf_eth(filter);
-        // Prologue (2) + comparison (≥1) + epilogue (4) = ≥7
-        assert!(
-            prog.len() >= 7,
-            "{filter}: program too short (got {})",
-            prog.len()
-        );
-    }
-}
-
-#[test]
-fn byte_access_tcp_syn_compiles() {
-    let prog = ebpf_eth("tcp[13] & 0x02 != 0");
-    assert!(prog.len() > 6);
-    assert!(count_bounds_checks(&prog) >= 1);
-}
-
-#[test]
-fn ether_multicast_compiles() {
-    let prog = ebpf_eth("ether multicast");
-    assert!(prog.len() > 4);
-    assert!(count_bounds_checks(&prog) >= 1);
-}
-
-#[test]
-fn ip_broadcast_compiles() {
-    let prog = ebpf_eth("ip broadcast");
-    assert!(prog.len() > 4);
-}
-
-#[test]
-fn ip_multicast_compiles() {
-    let prog = ebpf_eth("ip multicast");
-    assert!(prog.len() > 4);
-}
-
-#[test]
-fn ip6_multicast_compiles() {
-    let prog = ebpf_eth("ip6 multicast");
-    assert!(prog.len() > 4);
-}
-
-// ── Logical combinators ────────────────────────────────────────────────────────
-
-#[test]
-fn and_combinator_compiles() {
-    let prog = ebpf_eth("tcp and port 80");
-    assert!(prog.len() > 6);
-}
-
-#[test]
-fn or_combinator_compiles() {
-    let prog = ebpf_eth("tcp or udp");
-    assert!(prog.len() > 6);
-}
-
-#[test]
-fn not_combinator_compiles() {
-    let prog = ebpf_eth("not arp");
-    assert!(prog.len() > 4);
-}
-
-#[test]
-fn complex_expression_compiles() {
-    let prog = ebpf_eth("(tcp or udp) and port 53");
-    assert!(prog.len() > 8);
-}
-
 // ── Error cases ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -253,31 +165,6 @@ fn rawip_ether_host_is_error() {
         "ether host aa:bb:cc:dd:ee:ff",
         LinkType::RawIp
     ));
-}
-
-// ── RawIp and LinuxSll link types ─────────────────────────────────────────────
-
-#[test]
-fn rawip_host_compiles() {
-    let prog = compile("host 192.168.1.1", LinkType::RawIp, Target::Extended)
-        .unwrap()
-        .as_extended()
-        .unwrap()
-        .instructions()
-        .to_vec();
-    assert!(prog.len() > 4);
-    assert!(count_bounds_checks(&prog) >= 1);
-}
-
-#[test]
-fn linuxsll_tcp_port_compiles() {
-    let prog = compile("tcp port 443", LinkType::LinuxSll, Target::Extended)
-        .unwrap()
-        .as_extended()
-        .unwrap()
-        .instructions()
-        .to_vec();
-    assert!(prog.len() > 6);
 }
 
 // ── to_le_bytes encoding ──────────────────────────────────────────────────────
@@ -374,38 +261,6 @@ fn ip6_and_portrange_no_ipv4_guard() {
         bad, 0,
         "ip6 and portrange must not emit jne 0x0800; found {bad} such instruction(s)"
     );
-}
-
-// ip6 and tcp port 80 must produce a structurally valid program.
-#[test]
-fn ip6_and_tcp_port_compiles() {
-    let prog = ebpf_eth("ip6 and tcp port 80");
-    assert!(prog.len() > 8, "ip6 and tcp port 80: program too short");
-    assert!(
-        count_bounds_checks(&prog) >= 2,
-        "ip6 and tcp port 80 must have at least 2 bounds checks"
-    );
-}
-
-// ip6 and udp port 53 compiles.
-#[test]
-fn ip6_and_udp_port_compiles() {
-    let prog = ebpf_eth("ip6 and udp port 53");
-    assert!(prog.len() > 8, "ip6 and udp port 53: program too short");
-}
-
-// ip6 and port 80 (no proto qualifier) compiles.
-#[test]
-fn ip6_and_port_no_proto_compiles() {
-    let prog = ebpf_eth("ip6 and port 80");
-    assert!(prog.len() > 8, "ip6 and port 80: program too short");
-}
-
-// ip6 and portrange 1024-65535 compiles.
-#[test]
-fn ip6_and_portrange_compiles() {
-    let prog = ebpf_eth("ip6 and portrange 1024-65535");
-    assert!(prog.len() > 8, "ip6 and portrange: program too short");
 }
 
 // ── Byte order of multi-byte loads (issue #129) ───────────────────────────────

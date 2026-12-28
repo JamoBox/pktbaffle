@@ -9,207 +9,88 @@ fn eth_prog(filter: &str) -> pktbaffle::Program {
 
 // ── Sanity: programs are non-empty and terminate with ret ────────────────────
 
-fn last_two_are_ret(prog: &pktbaffle::Program) {
-    let insns = prog.instructions();
-    let n = insns.len();
-    assert!(
-        n >= 2,
-        "program must have at least 2 instructions (accept + drop)"
-    );
-    // ret opcode: BPF_RET (0x06) | BPF_K (0x00) = 0x0006
-    let ret_k = 0x0006u16;
-    assert_eq!(
-        insns[n - 2].code,
-        ret_k,
-        "second-to-last must be ret ACCEPT"
-    );
-    assert_eq!(insns[n - 1].code, ret_k, "last must be ret DROP");
-    assert_eq!(insns[n - 2].k, 0xffff_ffff, "ACCEPT value");
-    assert_eq!(insns[n - 1].k, 0, "DROP value");
+/// Each filter compiles to a program whose last two instructions are
+/// `ret ACCEPT` and `ret DROP`.
+fn end_in_rets(filters: &[&str]) {
+    end_in_rets_on(LinkType::Ethernet, filters);
+}
+
+fn end_in_rets_on(link: LinkType, filters: &[&str]) {
+    for filter in filters {
+        let prog = compile(filter, link, Target::Classic)
+            .unwrap_or_else(|e| panic!("compile({filter:?}, {link:?}): {e}"));
+        let insns = prog.instructions();
+        assert!(insns.len() > 2, "{filter:?}: program only has its rets");
+        // ret opcode: BPF_RET (0x06) | BPF_K (0x00) = 0x0006
+        let rets = insns[insns.len() - 2..].iter().map(|i| (i.code, i.k));
+        assert!(
+            rets.eq([(0x0006, 0xffff_ffff), (0x0006, 0)]),
+            "{filter:?} must end in ret ACCEPT, ret DROP: {insns:?}"
+        );
+    }
 }
 
 #[test]
-fn host_ipv4() {
-    let p = eth_prog("host 192.168.1.1");
-    last_two_are_ret(&p);
-    assert!(p.len() > 2);
-}
-
-#[test]
-fn src_host() {
-    let p = eth_prog("src host 10.0.0.1");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn dst_host() {
-    let p = eth_prog("dst host 10.0.0.2");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn net_cidr() {
-    let p = eth_prog("net 10.0.0.0/8");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn tcp_port() {
-    let p = eth_prog("tcp port 443");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn udp_port() {
-    let p = eth_prog("udp port 53");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn bare_port() {
-    let p = eth_prog("port 80");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn portrange() {
-    let p = eth_prog("portrange 1024-65535");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn proto_tcp() {
-    let p = eth_prog("tcp");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn proto_icmp() {
-    let p = eth_prog("icmp");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn proto_arp() {
-    let p = eth_prog("arp");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ether_host() {
-    let p = eth_prog("ether host aa:bb:cc:dd:ee:ff");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ether_broadcast() {
-    let p = eth_prog("ether broadcast");
-    last_two_are_ret(&p);
-}
-
-// `less n` means len <= n (libpcap semantics).
-#[test]
-fn less_than() {
-    let p = eth_prog("less 64");
-    last_two_are_ret(&p);
-}
-
-// `greater n` means len >= n (libpcap semantics).
-#[test]
-fn greater_than() {
-    let p = eth_prog("greater 1500");
-    last_two_are_ret(&p);
+fn primitives() {
+    end_in_rets(&[
+        "host 192.168.1.1",
+        "src host 10.0.0.1",
+        "dst host 10.0.0.2",
+        "net 10.0.0.0/8",
+        "tcp port 443",
+        "sctp src port 36412",
+        "udp port 53",
+        "port 80",
+        "portrange 1024-65535",
+        "tcp",
+        "icmp",
+        "arp",
+        "ether host aa:bb:cc:dd:ee:ff",
+        "ether broadcast",
+        // `less n` means len <= n (libpcap semantics).
+        "less 64",
+        // `greater n` means len >= n (libpcap semantics).
+        "greater 1500",
+    ]);
 }
 
 // ── Logical combinators ───────────────────────────────────────────────────────
 
 #[test]
-fn and_explicit() {
-    let p = eth_prog("tcp and port 80");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn and_implicit() {
-    let p = eth_prog("tcp port 80"); // juxtaposition
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn or_simple() {
-    let p = eth_prog("tcp or udp");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn not_simple() {
-    let p = eth_prog("not arp");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn complex_and_or() {
-    let p = eth_prog("(tcp or udp) and port 53");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn host_and_port() {
-    let p = eth_prog("host 1.2.3.4 and tcp port 80");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn not_host() {
-    let p = eth_prog("not host 1.2.3.4");
-    last_two_are_ret(&p);
+fn logical_combinators() {
+    end_in_rets(&[
+        "tcp and port 80",
+        "tcp port 80",
+        "tcp or udp",
+        "not arp",
+        "(tcp or udp) and port 53",
+        "host 1.2.3.4 and tcp port 80",
+        "not host 1.2.3.4",
+    ]);
 }
 
 // ── ip protochain / ip6 protochain ────────────────────────────────────────────
 
 #[test]
-fn ip_protochain_numeric() {
-    let p = eth_prog("ip protochain 6");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip6_protochain_numeric() {
-    let p = eth_prog("ip6 protochain 58");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip_protochain_combined() {
-    let p = eth_prog("ip protochain 6 and port 80");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip_protochain_does_not_break_ip_proto() {
-    let p = eth_prog("ip proto 6");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip6_protochain_does_not_break_ip6_proto() {
-    let p = eth_prog("ip6 proto 58");
-    last_two_are_ret(&p);
+fn protochain() {
+    end_in_rets(&[
+        "ip protochain 6",
+        "ip6 protochain 58",
+        "ip protochain 6 and port 80",
+        "ip proto 6",
+        "ip6 proto 58",
+    ]);
 }
 
 // ── Byte access ───────────────────────────────────────────────────────────────
 
 #[test]
-fn byte_access_tcp_syn() {
-    // Match TCP SYN packets: tcp[13] & 0x02 != 0
-    let p = eth_prog("tcp[13] & 0x02 != 0");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn byte_access_ip_ttl() {
-    let p = eth_prog("ip[8] = 64");
-    last_two_are_ret(&p);
+fn byte_access() {
+    end_in_rets(&[
+        // Match TCP SYN packets: tcp[13] & 0x02 != 0
+        "tcp[13] & 0x02 != 0",
+        "ip[8] = 64",
+    ]);
 }
 
 // tcp[0:2] range syntax without spaces (issue #10 — greedy colon lexing)
@@ -218,7 +99,7 @@ fn byte_range_no_spaces_compiles() {
     // `tcp[0:2]` is identical in meaning to `tcp[0 : 2]`; both must compile.
     let p_compact = eth_prog("tcp[0:2] = 8");
     let p_spaced = eth_prog("tcp[0 : 2] = 8");
-    last_two_are_ret(&p_compact);
+    end_in_rets(&["tcp[0:2] = 8"]);
     assert_eq!(
         p_compact.instructions(),
         p_spaced.instructions(),
@@ -236,25 +117,20 @@ fn byte_range_various_no_spaces() {
 // ── Named field constants ─────────────────────────────────────────────────────
 
 #[test]
-fn tcpflags_constant() {
-    // tcpflags expands to 13 — equivalent to tcp[13] & tcp-syn != 0
-    let p = eth_prog("tcp[tcpflags] & tcp-syn != 0");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn icmp_named_constants() {
-    // icmptype = 0 (offset of ICMP type byte within ICMP header)
-    let p = eth_prog("icmp[icmptype] = icmp-echo");
-    last_two_are_ret(&p);
+fn named_field_constants() {
+    end_in_rets(&[
+        // tcpflags expands to 13 — equivalent to tcp[13] & tcp-syn != 0
+        "tcp[tcpflags] & tcp-syn != 0",
+        // icmptype = 0 (offset of ICMP type byte within ICMP header)
+        "icmp[icmptype] = icmp-echo",
+    ]);
 }
 
 // ── net mask syntax ───────────────────────────────────────────────────────────
 
 #[test]
-fn net_mask_syntax() {
-    let p = eth_prog("net 192.168.0.0 mask 255.255.0.0");
-    last_two_are_ret(&p);
+fn net_mask() {
+    end_in_rets(&["net 192.168.0.0 mask 255.255.0.0"]);
 }
 
 #[test]
@@ -268,215 +144,82 @@ fn net_mask_and_cidr_equivalent() {
 // ── Additional IP protocol keywords ──────────────────────────────────────────
 
 #[test]
-fn proto_ah() {
-    let p = eth_prog("ah");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn proto_esp() {
-    let p = eth_prog("esp");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn proto_pim() {
-    let p = eth_prog("pim");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn proto_igrp() {
-    let p = eth_prog("igrp");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn proto_vrrp() {
-    let p = eth_prog("vrrp");
-    last_two_are_ret(&p);
+fn additional_ip_protocols() {
+    end_in_rets(&["ah", "esp", "pim", "igrp", "vrrp"]);
 }
 
 // ── ip proto / ip6 proto ─────────────────────────────────────────────────────
 
 #[test]
-fn ip_proto_number() {
-    // `ip proto 6` explicitly restricts to IPv4 with TCP protocol.
-    let p = eth_prog("ip proto 6");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip6_proto_number() {
-    // `ip6 proto 58` matches IPv6 ICMPv6 (next header 58).
-    let p = eth_prog("ip6 proto 58");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip6_proto_tcp() {
-    let p = eth_prog("ip6 proto 6");
-    last_two_are_ret(&p);
+fn ip_proto() {
+    end_in_rets(&[
+        // `ip proto 6` explicitly restricts to IPv4 with TCP protocol.
+        "ip proto 6",
+        // `ip6 proto 58` matches IPv6 ICMPv6 (next header 58).
+        "ip6 proto 58",
+        "ip6 proto 6",
+    ]);
 }
 
 // ── Broadcast and multicast ───────────────────────────────────────────────────
 
 #[test]
-fn ether_multicast() {
-    // Proper bit-0 check on destination MAC first byte.
-    let p = eth_prog("ether multicast");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn bare_broadcast() {
-    let p = eth_prog("broadcast");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn bare_multicast() {
-    let p = eth_prog("multicast");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip_broadcast() {
-    let p = eth_prog("ip broadcast");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip_multicast() {
-    let p = eth_prog("ip multicast");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ip6_multicast() {
-    let p = eth_prog("ip6 multicast");
-    last_two_are_ret(&p);
+fn broadcast_and_multicast() {
+    end_in_rets(&[
+        // Proper bit-0 check on destination MAC first byte.
+        "ether multicast",
+        "broadcast",
+        "multicast",
+        "ip broadcast",
+        "ip multicast",
+        "ip6 multicast",
+    ]);
 }
 
 // ── VLAN ─────────────────────────────────────────────────────────────────────
 
 #[test]
-fn vlan_any() {
-    let p = eth_prog("vlan");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn vlan_with_id() {
-    let p = eth_prog("vlan 100");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn vlan_and_tcp() {
-    let p = eth_prog("vlan and tcp port 22");
-    last_two_are_ret(&p);
+fn vlan() {
+    end_in_rets(&["vlan", "vlan 100", "vlan and tcp port 22"]);
 }
 
 // ── MPLS ─────────────────────────────────────────────────────────────────────
 
 #[test]
-fn mpls_any() {
-    let p = eth_prog("mpls");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn mpls_with_label() {
-    let p = eth_prog("mpls 12345");
-    last_two_are_ret(&p);
+fn mpls() {
+    end_in_rets(&["mpls", "mpls 12345"]);
 }
 
 // ── PPPoE ────────────────────────────────────────────────────────────────────
 
 #[test]
-fn pppoe_discovery() {
-    let p = eth_prog("pppoed");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn pppoe_session() {
-    let p = eth_prog("pppoes");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn pppoe_session_with_id() {
-    let p = eth_prog("pppoes 100");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn pppoe_session_with_id_zero() {
-    let p = eth_prog("pppoes 0");
-    last_two_are_ret(&p);
+fn pppoe() {
+    end_in_rets(&["pppoed", "pppoes", "pppoes 100", "pppoes 0"]);
 }
 
 // ── len keyword ───────────────────────────────────────────────────────────────
 
 #[test]
-fn len_eq() {
-    let p = eth_prog("len = 60");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn len_ne() {
-    let p = eth_prog("len != 60");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn len_gt() {
-    let p = eth_prog("len > 1000");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn len_ge() {
-    let p = eth_prog("len >= 1000");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn len_lt() {
-    let p = eth_prog("len < 64");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn len_le() {
-    let p = eth_prog("len <= 64");
-    last_two_are_ret(&p);
+fn len_keyword() {
+    end_in_rets(&[
+        "len = 60",
+        "len != 60",
+        "len > 1000",
+        "len >= 1000",
+        "len < 64",
+        "len <= 64",
+    ]);
 }
 
 // ── ether src/dst without host keyword ───────────────────────────────────────
 
 #[test]
-fn ether_src_mac_no_host() {
-    // `ether src <mac>` — 'host' keyword optional
-    let p = eth_prog("ether src aa:bb:cc:dd:ee:ff");
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn ether_dst_mac_no_host() {
-    let p = eth_prog("ether dst 11:22:33:44:55:66");
-    last_two_are_ret(&p);
-}
-
-// ── sctp port ────────────────────────────────────────────────────────────────
-
-#[test]
-fn sctp_port() {
-    let p = eth_prog("sctp src port 36412");
-    last_two_are_ret(&p);
+fn ether_src_dst_without_host() {
+    end_in_rets(&[
+        // `ether src <mac>` — 'host' keyword optional
+        "ether src aa:bb:cc:dd:ee:ff",
+        "ether dst 11:22:33:44:55:66",
+    ]);
 }
 
 // ── inbound / outbound (#178) ────────────────────────────────────────────────
@@ -846,8 +589,7 @@ fn bytes_length_matches_instruction_count() {
 
 #[test]
 fn rawip_host() {
-    let p = compile("host 192.168.1.1", LinkType::RawIp, Target::Classic).unwrap();
-    last_two_are_ret(&p);
+    end_in_rets_on(LinkType::RawIp, &["host 192.168.1.1"]);
 }
 
 #[test]
@@ -869,15 +611,8 @@ fn rawip_ether_multicast_is_error() {
 // ── LinuxSll link type ────────────────────────────────────────────────────────
 
 #[test]
-fn linuxsll_host() {
-    let p = compile("host 10.0.0.1", LinkType::LinuxSll, Target::Classic).unwrap();
-    last_two_are_ret(&p);
-}
-
-#[test]
-fn linuxsll_tcp_port() {
-    let p = compile("tcp port 443", LinkType::LinuxSll, Target::Classic).unwrap();
-    last_two_are_ret(&p);
+fn linuxsll_host_and_port() {
+    end_in_rets_on(LinkType::LinuxSll, &["host 10.0.0.1", "tcp port 443"]);
 }
 
 // ── Byte-access offsets are unsigned 32-bit, as in libpcap (#186) ─────────────
@@ -953,135 +688,22 @@ fn positive_offset_byte_access_unaffected() {
 // ── Arithmetic expressions in byte-access offset position (#32b) ──────────────
 
 #[test]
-fn offset_expr_addition() {
-    // tcp[0+2]: offset computed as 0+2=2 at parse time
-    let result = compile("tcp[0+2] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0+2] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_subtraction() {
-    // tcp[4-2]: offset computed as 4-2=2
-    let result = compile("tcp[4-2] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[4-2] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_multiplication() {
-    // tcp[1*4]: offset computed as 1*4=4
-    let result = compile("tcp[1*4] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[1*4] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_division() {
-    // tcp[8/2]: offset computed as 8/2=4
-    let result = compile("tcp[8/2] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[8/2] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_shift_left() {
-    // tcp[1<<2]: offset computed as 1<<2=4
-    let result = compile("tcp[1<<2] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[1<<2] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_shift_right() {
-    // tcp[16>>2]: offset computed as 16>>2=4
-    let result = compile("tcp[16>>2] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[16>>2] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_bitwise_and() {
-    // tcp[0xff&0x0f]: offset computed as 0xff&0x0f=15
-    let result = compile("tcp[0xff&0x0f] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0xff&0x0f] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_bitwise_or() {
-    // tcp[0x01|0x04]: offset computed as 0x01|0x04=5
-    let result = compile("tcp[0x01|0x04] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0x01|0x04] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_bitwise_xor() {
-    // tcp[0x0f^0x05]: offset computed as 0x0f^0x05=10
-    let result = compile("tcp[0x0f^0x05] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0x0f^0x05] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_with_explicit_size() {
-    // tcp[0+2:2]: offset expr with explicit 2-byte size
-    let result = compile("tcp[0+2:2] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0+2:2] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn offset_expr_parentheses() {
-    // tcp[(2+2)]: parenthesised offset expression evaluates to 4
-    let result = compile("tcp[(2+2)] = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[(2+2)] = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
+fn offset_arithmetic() {
+    end_in_rets(&[
+        "tcp[0+2] = 0",
+        "tcp[4-2] = 0",
+        "tcp[1*4] = 0",
+        "tcp[8/2] = 0",
+        "tcp[1<<2] = 0",
+        "tcp[16>>2] = 0",
+        "tcp[0xff&0x0f] = 0",
+        "tcp[0x01|0x04] = 0",
+        "tcp[0x0f^0x05] = 0",
+        "tcp[0+2:2] = 0",
+        "tcp[(2+2)] = 0",
+        // Offset expressions are also allowed on the RHS of expr-vs-expr comparisons.
+        "tcp[0+2] = tcp[1+1]",
+    ]);
 }
 
 #[test]
@@ -1119,114 +741,24 @@ fn offset_expr_operator_precedence() {
     );
 }
 
-#[test]
-fn offset_expr_rhs_byte_load() {
-    // Offset expressions are also allowed on the RHS of expr-vs-expr comparisons.
-    let result = compile("tcp[0+2] = tcp[1+1]", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0+2] = tcp[1+1] must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
 // ── Arithmetic and bitwise operators in byte-access expressions (#32) ─────────
 
 #[test]
-fn byte_access_subtract_constant() {
-    // ip[8]-1 < 64: load TTL, subtract 1, compare less than 64
-    let result = compile("ip[8]-1 < 64", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "ip[8]-1 < 64 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn byte_access_add_constant() {
-    // ip[8]+1 > 64: load TTL, add 1, compare greater than 64
-    let result = compile("ip[8]+1 > 64", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "ip[8]+1 > 64 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn byte_access_bitwise_or() {
-    // tcp[13]|0x02 = 0x02: load TCP flags, OR with SYN bit, compare
-    let result = compile("tcp[13]|0x02 = 0x02", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[13]|0x02 = 0x02 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn byte_access_bitwise_xor() {
-    // tcp[0]^0xff = 0: load byte, XOR with 0xff, compare equal to 0
-    let result = compile("tcp[0]^0xff = 0", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0]^0xff = 0 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn byte_access_shift_left() {
-    // tcp[0]<<2 = 8: load byte, shift left 2, compare equal to 8
-    let result = compile("tcp[0]<<2 = 8", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0]<<2 = 8 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn byte_access_shift_right() {
-    // tcp[0]>>2 = 2: load byte, shift right 2, compare equal to 2
-    let result = compile("tcp[0]>>2 = 2", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "tcp[0]>>2 = 2 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn byte_access_multiply_constant() {
-    // ip[4:2]*2 < 100: load IP total length, multiply by 2, compare
-    let result = compile("ip[4:2]*2 < 100", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "ip[4:2]*2 < 100 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
-}
-
-#[test]
-fn byte_access_divide_constant() {
-    // ip[4:2]/2 < 50: load IP total length, divide by 2, compare
-    let result = compile("ip[4:2]/2 < 50", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_ok(),
-        "ip[4:2]/2 < 50 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
+fn byte_access_arithmetic() {
+    end_in_rets(&[
+        "ip[8]-1 < 64",
+        "ip[8]+1 > 64",
+        "tcp[13]|0x02 = 0x02",
+        "tcp[0]^0xff = 0",
+        "tcp[0]<<2 = 8",
+        "tcp[0]>>2 = 2",
+        "ip[4:2]*2 < 100",
+        "ip[4:2]/2 < 50",
+        // The original & mask form must still work exactly as before.
+        "tcp[13] & 0x02 != 0",
+        // Multiple ALU ops chained: tcp[13]&0x17|0x02 = 0x02
+        "tcp[13]&0x17|0x02 = 0x02",
+    ]);
 }
 
 #[test]
@@ -1234,30 +766,6 @@ fn byte_access_divide_by_zero_is_error() {
     // Division by zero constant must return a codegen error, not panic.
     let result = compile("ip[8]/0 < 64", LinkType::Ethernet, Target::Classic);
     assert!(result.is_err(), "ip[8]/0 should fail with a codegen error");
-}
-
-#[test]
-fn byte_access_existing_mask_form_unchanged() {
-    // The original & mask form must still work exactly as before.
-    let original = compile("tcp[13] & 0x02 != 0", LinkType::Ethernet, Target::Classic)
-        .expect("tcp[13] & 0x02 != 0 must compile");
-    last_two_are_ret(&original);
-}
-
-#[test]
-fn byte_access_chained_alu_ops() {
-    // Multiple ALU ops chained: tcp[13]&0x17|0x02 = 0x02
-    let result = compile(
-        "tcp[13]&0x17|0x02 = 0x02",
-        LinkType::Ethernet,
-        Target::Classic,
-    );
-    assert!(
-        result.is_ok(),
-        "tcp[13]&0x17|0x02 = 0x02 must compile: {:?}",
-        result.err()
-    );
-    last_two_are_ret(&result.unwrap());
 }
 
 // ── Codegen robustness: jumps longer than 255 instructions ────────────────────

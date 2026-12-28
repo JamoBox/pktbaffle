@@ -684,26 +684,50 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_digit_first_double_colon() {
-        // 2001:db8::1 starts with a digit — the bug caused a LexError here.
-        let tokens = lex("2001:db8::1").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Ipv6("2001:db8::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn ipv6_digit_first_full_address() {
-        let tokens = lex("2001:0db8:0000:0000:0000:0000:0000:0001").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Ipv6("2001:db8::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn ipv6_letter_first_still_works() {
-        // fe80::1 starts with a letter; this path already worked before the fix.
-        let tokens = lex("fe80::1").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Ipv6("fe80::1".parse().unwrap()));
+    fn single_tokens() {
+        let v6 = |s: &str| Token::Ipv6(s.parse().unwrap());
+        for (src, want) in [
+            // 2001:db8::1 starts with a digit — the bug caused a LexError here.
+            ("2001:db8::1", v6("2001:db8::1")),
+            ("2001:0db8:0000:0000:0000:0000:0000:0001", v6("2001:db8::1")),
+            // fe80::1 starts with a letter; this path already worked before the fix.
+            ("fe80::1", v6("fe80::1")),
+            // 0:0:0:0:0:0:0:1 — first six groups look like a MAC but there are 8.
+            ("0:0:0:0:0:0:0:1", v6("::1")),
+            // 0:0:0:0:0:0:0:0 — all eight groups are zero.
+            ("0:0:0:0:0:0:0:0", v6("::")),
+            // A genuine 6-octet MAC must not be affected by the IPv6 fix.
+            (
+                "00:11:22:33:44:55",
+                Token::Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            ),
+            ("::1", v6("::1")),
+            ("::", v6("::")),
+            ("::ffff:192.0.2.1", v6("::ffff:192.0.2.1")),
+            // A bare `:` (not `::`) must still produce Token::Colon.
+            (":", Token::Colon),
+            ("+", Token::Plus),
+            ("*", Token::Star),
+            ("/", Token::Slash),
+            ("%", Token::Percent),
+            ("|", Token::Pipe),
+            ("^", Token::Caret),
+            ("<<", Token::Shl),
+            (">>", Token::Shr),
+            // `||` must still lex as Token::Or, not two Pipe tokens.
+            ("||", Token::Or),
+            // bare `<` must still produce Token::Lt
+            ("<", Token::Lt),
+            // bare `>` must still produce Token::Gt
+            (">", Token::Gt),
+        ] {
+            let tokens: Vec<_> = lex(src)
+                .unwrap_or_else(|e| panic!("{src:?}: {e}"))
+                .into_iter()
+                .map(|t| t.token)
+                .collect();
+            assert_eq!(tokens, [want], "{src:?}");
+        }
     }
 
     #[test]
@@ -716,57 +740,6 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_all_zero_groups_not_confused_with_mac() {
-        // 0:0:0:0:0:0:0:1 — first six groups look like a MAC but there are 8.
-        let tokens = lex("0:0:0:0:0:0:0:1").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Ipv6("::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn ipv6_all_zero_address_not_confused_with_mac() {
-        // 0:0:0:0:0:0:0:0 — all eight groups are zero.
-        let tokens = lex("0:0:0:0:0:0:0:0").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Ipv6("::".parse().unwrap()));
-    }
-
-    #[test]
-    fn mac_address_still_lexes_correctly() {
-        // A genuine 6-octet MAC must not be affected by the IPv6 fix.
-        let tokens = lex("00:11:22:33:44:55").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(
-            tokens[0].token,
-            Token::Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])
-        );
-    }
-
-    #[test]
-    fn ipv6_leading_double_colon_loopback() {
-        let tokens = lex("::1").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Ipv6("::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn ipv6_leading_double_colon_all_zeros() {
-        let tokens = lex("::").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Ipv6("::".parse().unwrap()));
-    }
-
-    #[test]
-    fn ipv6_leading_double_colon_ipv4_mapped() {
-        let tokens = lex("::ffff:192.0.2.1").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(
-            tokens[0].token,
-            Token::Ipv6("::ffff:192.0.2.1".parse().unwrap())
-        );
-    }
-
-    #[test]
     fn ipv6_leading_double_colon_in_host_filter() {
         let tokens = lex("host ::1").unwrap();
         assert_eq!(tokens.len(), 2);
@@ -774,95 +747,7 @@ mod tests {
         assert_eq!(tokens[1].token, Token::Ipv6("::1".parse().unwrap()));
     }
 
-    #[test]
-    fn single_colon_still_lexes_as_colon_token() {
-        // A bare `:` (not `::`) must still produce Token::Colon.
-        let tokens = lex(":").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Colon);
-    }
-
     // ── Arithmetic / bitwise tokens (#32) ─────────────────────────────────────
-
-    #[test]
-    fn plus_token() {
-        let tokens = lex("+").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Plus);
-    }
-
-    #[test]
-    fn star_token() {
-        let tokens = lex("*").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Star);
-    }
-
-    #[test]
-    fn slash_token() {
-        let tokens = lex("/").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Slash);
-    }
-
-    #[test]
-    fn percent_token() {
-        let tokens = lex("%").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Percent);
-    }
-
-    #[test]
-    fn pipe_token() {
-        let tokens = lex("|").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Pipe);
-    }
-
-    #[test]
-    fn caret_token() {
-        let tokens = lex("^").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Caret);
-    }
-
-    #[test]
-    fn shl_token() {
-        let tokens = lex("<<").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Shl);
-    }
-
-    #[test]
-    fn shr_token() {
-        let tokens = lex(">>").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Shr);
-    }
-
-    #[test]
-    fn pipe_pipe_is_or_not_two_pipes() {
-        // `||` must still lex as Token::Or, not two Pipe tokens.
-        let tokens = lex("||").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Or);
-    }
-
-    #[test]
-    fn lt_still_lexes_after_shl_addition() {
-        // bare `<` must still produce Token::Lt
-        let tokens = lex("<").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Lt);
-    }
-
-    #[test]
-    fn gt_still_lexes_after_shr_addition() {
-        // bare `>` must still produce Token::Gt
-        let tokens = lex(">").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, Token::Gt);
-    }
 
     #[test]
     fn byte_access_subtract_lexes() {

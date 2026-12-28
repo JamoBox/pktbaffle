@@ -54,9 +54,6 @@ fn compile_err(filter: &str, link: LinkType) -> String {
 fn is_ld_abs(insn: bpf::Insn) -> bool {
     (insn.code & 0xe7) == (bpf::BPF_LD | bpf::BPF_ABS)
 }
-fn is_ld_ind(insn: bpf::Insn) -> bool {
-    (insn.code & 0xe7) == (bpf::BPF_LD | bpf::BPF_IND)
-}
 fn is_ret(insn: bpf::Insn) -> bool {
     (insn.code & 0x07) == bpf::BPF_RET
 }
@@ -69,23 +66,46 @@ fn is_ja(insn: bpf::Insn) -> bool {
 fn is_jeq(insn: bpf::Insn) -> bool {
     is_jmp(insn) && (insn.code & 0xf0) == bpf::BPF_JEQ
 }
-fn is_jset(insn: bpf::Insn) -> bool {
-    is_jmp(insn) && (insn.code & 0xf0) == bpf::BPF_JSET
-}
-fn is_jge(insn: bpf::Insn) -> bool {
-    is_jmp(insn) && (insn.code & 0xf0) == bpf::BPF_JGE
-}
-fn is_jgt(insn: bpf::Insn) -> bool {
-    is_jmp(insn) && (insn.code & 0xf0) == bpf::BPF_JGT
-}
 fn is_and_k(insn: bpf::Insn) -> bool {
     (insn.code & 0xff) == (bpf::BPF_ALU | bpf::BPF_AND | bpf::BPF_K)
 }
 fn is_msh(insn: bpf::Insn) -> bool {
     (insn.code & 0xff) == (bpf::BPF_LDX | bpf::BPF_B | bpf::BPF_MSH)
 }
-fn is_rsh(insn: bpf::Insn) -> bool {
-    (insn.code & 0xff) == (bpf::BPF_ALU | bpf::BPF_RSH | bpf::BPF_K)
+
+const LDW_ABS: u16 = bpf::BPF_LD | bpf::BPF_W | bpf::BPF_ABS;
+const LDH_IND: u16 = bpf::BPF_LD | bpf::BPF_H | bpf::BPF_IND;
+const LD_LEN: u16 = bpf::BPF_LD | bpf::BPF_W | bpf::BPF_LEN;
+const LDX_MSH: u16 = bpf::BPF_LDX | bpf::BPF_B | bpf::BPF_MSH;
+const AND: u16 = bpf::BPF_ALU | bpf::BPF_AND | bpf::BPF_K;
+const RSH: u16 = bpf::BPF_ALU | bpf::BPF_RSH | bpf::BPF_K;
+const JEQ: u16 = bpf::BPF_JMP | bpf::BPF_JEQ | bpf::BPF_K;
+const JGT: u16 = bpf::BPF_JMP | bpf::BPF_JGT | bpf::BPF_K;
+const JGE: u16 = bpf::BPF_JMP | bpf::BPF_JGE | bpf::BPF_K;
+const JSET: u16 = bpf::BPF_JMP | bpf::BPF_JSET | bpf::BPF_K;
+
+/// Each filter must compile to a valid program that has an instruction with
+/// this opcode and `k`.
+fn assert_emits(cases: &[(&str, u16, u32)]) {
+    for &(filter, code, k) in cases {
+        let insns = cbpf(filter);
+        assert_well_formed(filter, &insns);
+        assert_jumps_in_bounds(filter, &insns);
+        assert!(
+            insns.iter().any(|i| i.code == code && i.k == k),
+            "{filter:?}: no instruction with code {code:#04x} and k {k:#x}: {insns:?}"
+        );
+    }
+}
+
+/// The two filters of each pair must compile to the same, valid program.
+fn assert_same_program(pairs: &[(&str, &str)]) {
+    for &(a, b) in pairs {
+        let insns = cbpf(a);
+        assert_well_formed(a, &insns);
+        assert_jumps_in_bounds(a, &insns);
+        assert_eq!(insns, cbpf(b), "{a:?} vs {b:?}");
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -666,126 +686,39 @@ fn arp_filter_shape() {
     assert!(is_jeq(insns[1]) && insns[1].k == 0x0806);
 }
 
-/// `tcp` must emit: ethertype check, then IP proto check for 6.
+/// Each primitive loads or compares the field it is about.
 #[test]
-fn tcp_filter_has_proto_check_for_6() {
-    let insns = cbpf("tcp");
-    // Find a jeq with k=6 (TCP protocol number)
-    let has_proto6 = insns.iter().any(|i| is_jeq(*i) && i.k == 6);
-    assert!(has_proto6, "no jeq #6 (TCP proto) in tcp filter: {insns:?}");
-}
-
-/// `udp` must emit a proto check for 17.
-#[test]
-fn udp_filter_has_proto_check_for_17() {
-    let insns = cbpf("udp");
-    let has_proto17 = insns.iter().any(|i| is_jeq(*i) && i.k == 17);
-    assert!(
-        has_proto17,
-        "no jeq #17 (UDP proto) in udp filter: {insns:?}"
-    );
-}
-
-/// `icmp` must emit a proto check for 1.
-#[test]
-fn icmp_filter_has_proto_check_for_1() {
-    let insns = cbpf("icmp");
-    let has_proto1 = insns.iter().any(|i| is_jeq(*i) && i.k == 1);
-    assert!(
-        has_proto1,
-        "no jeq #1 (ICMP proto) in icmp filter: {insns:?}"
-    );
-}
-
-/// Port filters use indirect loads (X + offset) — must include MSH instruction.
-#[test]
-fn port_filter_uses_msh_and_indirect_loads() {
-    let insns = cbpf("tcp port 80");
-    let has_msh = insns.iter().any(|i| is_msh(*i));
-    assert!(has_msh, "no MSH instruction in 'tcp port 80': {insns:?}");
-    let has_ind = insns.iter().any(|i| is_ld_ind(*i));
-    assert!(has_ind, "no indirect load in 'tcp port 80': {insns:?}");
-}
-
-/// Port filters must also check for non-first IP fragments (jset 0x1fff).
-#[test]
-fn port_filter_has_fragment_check() {
-    let insns = cbpf("tcp port 80");
-    let has_frag = insns.iter().any(|i| is_jset(*i) && i.k == 0x1fff);
-    assert!(
-        has_frag,
-        "no fragment-offset check (jset #0x1fff) in 'tcp port 80': {insns:?}"
-    );
-}
-
-/// `portrange lo-hi` must use JGE and JGT to implement the range check.
-#[test]
-fn portrange_filter_uses_range_jumps() {
-    let insns = cbpf("portrange 1000-2000");
-    let has_jge = insns.iter().any(|i| is_jge(*i));
-    let has_jgt = insns.iter().any(|i| is_jgt(*i));
-    assert!(has_jge, "no JGE in portrange filter: {insns:?}");
-    assert!(has_jgt, "no JGT in portrange filter: {insns:?}");
-}
-
-/// Net filter must include AND instruction to apply the mask.
-#[test]
-fn net_filter_uses_mask() {
-    let insns = cbpf("net 192.168.0.0/24");
-    let has_and = insns.iter().any(|i| is_and_k(*i));
-    assert!(has_and, "no AND in net filter: {insns:?}");
-}
-
-/// Byte-access with bitmask: must emit AND before comparison.
-#[test]
-fn byte_access_with_mask_emits_and() {
-    let insns = cbpf("tcp[13] & 0x02 != 0");
-    let has_and = insns.iter().any(|i| is_and_k(*i) && i.k == 0x02);
-    assert!(has_and, "no AND #0x02 in 'tcp[13] & 0x02 != 0': {insns:?}");
-}
-
-/// IP multicast: DST IP & 0xf0000000 == 0xe0000000
-#[test]
-fn ip_multicast_mask_shape() {
-    let insns = cbpf("ip multicast");
-    let has_and = insns.iter().any(|i| is_and_k(*i) && i.k == 0xf000_0000);
-    assert!(has_and, "no AND 0xf0000000 in 'ip multicast': {insns:?}");
-    let has_jeq = insns.iter().any(|i| is_jeq(*i) && i.k == 0xe000_0000);
-    assert!(has_jeq, "no JEQ 0xe0000000 in 'ip multicast': {insns:?}");
-}
-
-/// Ether multicast: bit 0 of DST MAC byte 0 — uses JSET.
-#[test]
-fn ether_multicast_uses_jset() {
-    let insns = cbpf("ether multicast");
-    let has_jset = insns.iter().any(|i| is_jset(*i) && i.k == 0x01);
-    assert!(has_jset, "no JSET #1 in 'ether multicast': {insns:?}");
-}
-
-/// MPLS filter should load ethertype and check for 0x8847.
-#[test]
-fn mpls_filter_checks_ethertype_8847() {
-    let insns = cbpf("mpls");
-    let has_mpls = insns.iter().any(|i| is_jeq(*i) && i.k == 0x8847);
-    assert!(has_mpls, "no JEQ 0x8847 in 'mpls': {insns:?}");
-}
-
-/// VLAN filter must check ethertype 0x8100.
-#[test]
-fn vlan_filter_checks_ethertype_8100() {
-    let insns = cbpf("vlan");
-    let has_vlan = insns.iter().any(|i| is_jeq(*i) && i.k == 0x8100);
-    assert!(has_vlan, "no JEQ 0x8100 in 'vlan': {insns:?}");
-}
-
-/// `vlan 100` must mask the TCI field (lower 12 bits) before comparing ID.
-#[test]
-fn vlan_id_filter_masks_tci() {
-    let insns = cbpf("vlan 100");
-    let has_mask = insns.iter().any(|i| is_and_k(*i) && i.k == 0x0fff);
-    assert!(has_mask, "no AND 0x0fff in 'vlan 100': {insns:?}");
-    let has_jeq = insns.iter().any(|i| is_jeq(*i) && i.k == 100);
-    assert!(has_jeq, "no JEQ 100 in 'vlan 100': {insns:?}");
+fn primitives_emit_their_key_instructions() {
+    assert_emits(&[
+        ("tcp", JEQ, 6),
+        ("udp", JEQ, 17),
+        ("icmp", JEQ, 1),
+        // Ports: IP header length into X, fragment check, X-relative loads
+        ("tcp port 80", LDX_MSH, 14),
+        ("tcp port 80", JSET, 0x1fff),
+        ("tcp port 80", LDH_IND, 14),
+        ("tcp port 80", LDH_IND, 16),
+        ("portrange 1000-2000", JGE, 1000),
+        ("portrange 1000-2000", JGT, 2000),
+        ("net 192.168.0.0/24", AND, 0xffff_ff00),
+        ("tcp[13] & 0x02 != 0", AND, 0x02),
+        // Destination in 224.0.0.0/4
+        ("ip multicast", AND, 0xf000_0000),
+        ("ip multicast", JEQ, 0xe000_0000),
+        // Bit 0 of the first destination MAC byte
+        ("ether multicast", JSET, 0x01),
+        // The label is the top 20 bits of the stack entry
+        ("mpls", JEQ, 0x8847),
+        ("mpls 42", RSH, 12),
+        ("mpls 42", JEQ, 42),
+        // The VLAN ID is the low 12 bits of the TCI
+        ("vlan", JEQ, 0x8100),
+        ("vlan 100", AND, 0x0fff),
+        ("vlan 100", JEQ, 100),
+        // After a tag the IP header is at 18 and not 14
+        ("vlan and tcp port 80", LDX_MSH, 18),
+        ("len = 60", LD_LEN, 0),
+    ]);
 }
 
 /// `vlan and ip` must check the inner ethertype at offset 16 (not 12).
@@ -805,20 +738,6 @@ fn vlan_and_ip_shifts_inner_ethertype_offset() {
     assert!(
         inner_ethertype_load,
         "'vlan and ip' must load inner ethertype from offset 16, got: {insns:?}"
-    );
-}
-
-/// `vlan and tcp port 80` must load the IP header starting at offset 18
-/// (Ethernet 14 + VLAN tag 4 = 18), not the unshifted offset 14.
-#[test]
-fn vlan_and_tcp_port_shifts_ip_header_offset() {
-    let insns = cbpf("vlan and tcp port 80");
-    // The ldx_msh instruction loads the IP IHL; it must use the shifted
-    // net_offset (18) rather than the plain Ethernet net_offset (14).
-    let has_shifted_msh = insns.iter().any(|i| is_msh(*i) && i.k == 18);
-    assert!(
-        has_shifted_msh,
-        "'vlan and tcp port 80' must emit ldx_msh(18), got: {insns:?}"
     );
 }
 
@@ -858,28 +777,6 @@ fn vlan_and_icmp6_shifts_ip6_nexthdr_offset() {
         nexthdr_load,
         "'vlan and icmp6' must load IPv6 next-header byte from offset 24, got: {insns:?}"
     );
-}
-
-/// `mpls 42` must extract the top 20 bits (RSH 12) of the label stack entry.
-#[test]
-fn mpls_label_filter_uses_rsh() {
-    let insns = cbpf("mpls 42");
-    let has_rsh = insns.iter().any(|i| is_rsh(*i) && i.k == 12);
-    assert!(has_rsh, "no RSH 12 in 'mpls 42': {insns:?}");
-    let has_jeq = insns.iter().any(|i| is_jeq(*i) && i.k == 42);
-    assert!(has_jeq, "no JEQ 42 in 'mpls 42': {insns:?}");
-}
-
-/// `len` filter uses BPF_LD | BPF_LEN (packet-length load).
-#[test]
-fn len_filter_uses_bpf_len_opcode() {
-    let insns = cbpf("len = 60");
-    let has_len = insns.iter().any(|i| {
-        let class = i.code & 0x07;
-        let mode = i.code & 0xe0;
-        class == bpf::BPF_LD && mode == bpf::BPF_LEN
-    });
-    assert!(has_len, "no BPF_LEN load in 'len = 60': {insns:?}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1035,44 +932,22 @@ fn rawip_tcp_has_no_ethertype_check() {
     );
 }
 
+/// The IP source address is 12 bytes into the IP header on every link type.
 #[test]
-fn rawip_net_offset_is_zero() {
-    // On RawIp, the IP src address should be at offset 12 (no Ethernet header).
-    let insns = cbpf_link("src host 1.2.3.4", LinkType::RawIp);
-    // Look for a word load at offset 12 (IP src on RawIp = 0 + 12).
-    let has_offset12 = insns
-        .iter()
-        .any(|i| (i.code & 0xff) == (bpf::BPF_LD | bpf::BPF_W | bpf::BPF_ABS) && i.k == 12);
-    assert!(
-        has_offset12,
-        "RawIp src host should load from offset 12, got: {insns:?}"
-    );
-}
-
-#[test]
-fn ethernet_net_offset_is_14() {
-    // On Ethernet, the IP src address should be at offset 26 (14 + 12).
-    let insns = cbpf_link("src host 1.2.3.4", LinkType::Ethernet);
-    let has_offset26 = insns
-        .iter()
-        .any(|i| (i.code & 0xff) == (bpf::BPF_LD | bpf::BPF_W | bpf::BPF_ABS) && i.k == 26);
-    assert!(
-        has_offset26,
-        "Ethernet src host should load from offset 26, got: {insns:?}"
-    );
-}
-
-#[test]
-fn linux_sll_net_offset_is_16() {
-    // On LinuxSll, net offset is 16. IP src = 16 + 12 = 28.
-    let insns = cbpf_link("src host 1.2.3.4", LinkType::LinuxSll);
-    let has_offset28 = insns
-        .iter()
-        .any(|i| (i.code & 0xff) == (bpf::BPF_LD | bpf::BPF_W | bpf::BPF_ABS) && i.k == 28);
-    assert!(
-        has_offset28,
-        "LinuxSll src host should load from offset 28, got: {insns:?}"
-    );
+fn net_offset_follows_the_link_type() {
+    for (link, net_offset) in [
+        (LinkType::RawIp, 0),
+        (LinkType::Ethernet, 14),
+        (LinkType::LinuxSll, 16),
+    ] {
+        let insns = cbpf_link("src host 1.2.3.4", link);
+        assert!(
+            insns
+                .iter()
+                .any(|i| i.code == LDW_ABS && i.k == net_offset + 12),
+            "{link:?}: no load of the source address: {insns:?}"
+        );
+    }
 }
 
 #[test]
@@ -1395,167 +1270,55 @@ fn complex_expressions_compile_to_ebpf() {
 
 // ── §15a Logical operator aliases: &&, ||, ! ─────────────────────────────────
 
-/// libpcap accepts `&&` as a synonym for `and`.
+/// libpcap accepts `&&`, `||` and `!` for `and`, `or` and `not`.
 #[test]
-fn logical_and_double_ampersand_alias() {
-    let a = cbpf("tcp && port 80");
-    let b = cbpf("tcp and port 80");
-    assert_eq!(
-        a, b,
-        "'tcp && port 80' and 'tcp and port 80' must produce identical programs"
-    );
-}
-
-/// libpcap accepts `||` as a synonym for `or`.
-#[test]
-fn logical_or_double_pipe_alias() {
-    let a = cbpf("tcp || udp");
-    let b = cbpf("tcp or udp");
-    assert_eq!(
-        a, b,
-        "'tcp || udp' and 'tcp or udp' must produce identical programs"
-    );
-}
-
-/// libpcap accepts `!` as a synonym for `not`.
-#[test]
-fn logical_not_bang_alias() {
-    let a = cbpf("! tcp");
-    let b = cbpf("not tcp");
-    assert_eq!(
-        a, b,
-        "'! tcp' and 'not tcp' must produce identical programs"
-    );
-}
-
-/// Compound expression with all three operator aliases.
-#[test]
-fn all_operator_aliases_combined() {
-    let a = cbpf("tcp && port 80 || udp && port 53");
-    let b = cbpf("tcp and port 80 or udp and port 53");
-    assert_eq!(a, b);
+fn logical_operator_aliases() {
+    assert_same_program(&[
+        ("tcp && port 80", "tcp and port 80"),
+        ("tcp || udp", "tcp or udp"),
+        ("! tcp", "not tcp"),
+        (
+            "tcp && port 80 || udp && port 53",
+            "tcp and port 80 or udp and port 53",
+        ),
+    ]);
 }
 
 // ── §15b Named TCP flag constants ────────────────────────────────────────────
 
-/// `tcp-syn` is a named constant for the SYN flag bit (0x02).
+/// `tcpflags` is offset 13, and each `tcp-*` name is its flag bit.
 #[test]
-fn named_constant_tcp_syn() {
-    let a = cbpf("tcp[tcpflags] & tcp-syn != 0");
-    let b = cbpf("tcp[13] & 0x02 != 0");
-    assert_eq!(a, b, "tcp-syn and 0x02 should produce identical programs");
-}
-
-/// `tcp-ack` is a named constant for the ACK flag bit (0x10).
-#[test]
-fn named_constant_tcp_ack() {
-    let a = cbpf("tcp[tcpflags] & tcp-ack != 0");
-    let b = cbpf("tcp[13] & 0x10 != 0");
-    assert_eq!(a, b, "tcp-ack and 0x10 should produce identical programs");
-}
-
-/// `tcp-fin` is a named constant for the FIN flag bit (0x01).
-#[test]
-fn named_constant_tcp_fin() {
-    let a = cbpf("tcp[tcpflags] & tcp-fin != 0");
-    let b = cbpf("tcp[13] & 0x01 != 0");
-    assert_eq!(a, b);
-}
-
-/// `tcp-rst` is a named constant for the RST flag bit (0x04).
-#[test]
-fn named_constant_tcp_rst() {
-    let a = cbpf("tcp[tcpflags] & tcp-rst != 0");
-    let b = cbpf("tcp[13] & 0x04 != 0");
-    assert_eq!(a, b);
-}
-
-/// `tcp-push` is a named constant for the PSH flag bit (0x08).
-#[test]
-fn named_constant_tcp_push() {
-    let a = cbpf("tcp[tcpflags] & tcp-push != 0");
-    let b = cbpf("tcp[13] & 0x08 != 0");
-    assert_eq!(a, b);
-}
-
-/// `tcp-urg` is a named constant for the URG flag bit (0x20).
-#[test]
-fn named_constant_tcp_urg() {
-    let a = cbpf("tcp[tcpflags] & tcp-urg != 0");
-    let b = cbpf("tcp[13] & 0x20 != 0");
-    assert_eq!(a, b);
-}
-
-/// `tcp-ece` and `tcp-cwr` are named constants for ECN bits.
-#[test]
-fn named_constants_tcp_ecn_bits() {
-    let ece = cbpf("tcp[tcpflags] & tcp-ece != 0");
-    let ece_raw = cbpf("tcp[13] & 0x40 != 0");
-    assert_eq!(ece, ece_raw);
-
-    let cwr = cbpf("tcp[tcpflags] & tcp-cwr != 0");
-    let cwr_raw = cbpf("tcp[13] & 0x80 != 0");
-    assert_eq!(cwr, cwr_raw);
-}
-
-/// `tcpflags` resolves to offset 13 in the TCP header.
-#[test]
-fn tcpflags_offset_alias() {
-    let a = cbpf("tcp[tcpflags] & 0x12 != 0");
-    let b = cbpf("tcp[13] & 0x12 != 0");
-    assert_eq!(a, b, "tcpflags should resolve to offset 13");
-}
-
-/// Common real-world TCP flag combination: SYN but not SYN+ACK.
-#[test]
-fn named_constants_syn_not_ack() {
-    let a = cbpf("tcp[tcpflags] & tcp-syn != 0 and tcp[tcpflags] & tcp-ack = 0");
-    let b = cbpf("tcp[13] & 0x02 != 0 and tcp[13] & 0x10 = 0");
-    assert_well_formed("tcp-syn not tcp-ack", &a);
-    assert_jumps_in_bounds("tcp-syn not tcp-ack", &a);
-    assert_eq!(a, b);
+fn named_tcp_flag_constants() {
+    assert_same_program(&[
+        ("tcp[tcpflags] & 0x12 != 0", "tcp[13] & 0x12 != 0"),
+        ("tcp[tcpflags] & tcp-syn != 0", "tcp[13] & 0x02 != 0"),
+        ("tcp[tcpflags] & tcp-ack != 0", "tcp[13] & 0x10 != 0"),
+        ("tcp[tcpflags] & tcp-fin != 0", "tcp[13] & 0x01 != 0"),
+        ("tcp[tcpflags] & tcp-rst != 0", "tcp[13] & 0x04 != 0"),
+        ("tcp[tcpflags] & tcp-push != 0", "tcp[13] & 0x08 != 0"),
+        ("tcp[tcpflags] & tcp-urg != 0", "tcp[13] & 0x20 != 0"),
+        ("tcp[tcpflags] & tcp-ece != 0", "tcp[13] & 0x40 != 0"),
+        ("tcp[tcpflags] & tcp-cwr != 0", "tcp[13] & 0x80 != 0"),
+        (
+            "tcp[tcpflags] & tcp-syn != 0 and tcp[tcpflags] & tcp-ack = 0",
+            "tcp[13] & 0x02 != 0 and tcp[13] & 0x10 = 0",
+        ),
+    ]);
 }
 
 // ── §15c Named ICMP type constants ──────────────────────────────────────────
 
-/// `icmptype` resolves to offset 0 in the ICMP header.
+/// `icmptype`, `icmpcode` and `icmp6type` are offsets; `icmp-*` are type values.
 #[test]
-fn icmptype_offset_alias() {
-    let a = cbpf("icmp[icmptype] = 8");
-    let b = cbpf("icmp[0] = 8");
-    assert_eq!(a, b, "icmptype should resolve to ICMP byte offset 0");
-}
-
-/// `icmpcode` resolves to offset 1 in the ICMP header.
-#[test]
-fn icmpcode_offset_alias() {
-    let a = cbpf("icmp[icmpcode] = 0");
-    let b = cbpf("icmp[1] = 0");
-    assert_eq!(a, b, "icmpcode should resolve to ICMP byte offset 1");
-}
-
-/// `icmp-echo` is a named constant for ICMP type 8 (Echo Request).
-#[test]
-fn named_constant_icmp_echo() {
-    let a = cbpf("icmp[icmptype] = icmp-echo");
-    let b = cbpf("icmp[0] = 8");
-    assert_eq!(a, b);
-}
-
-/// `icmp-echoreply` is a named constant for ICMP type 0.
-#[test]
-fn named_constant_icmp_echoreply() {
-    let a = cbpf("icmp[icmptype] = icmp-echoreply");
-    let b = cbpf("icmp[0] = 0");
-    assert_eq!(a, b);
-}
-
-/// `icmp-unreach` is a named constant for ICMP type 3.
-#[test]
-fn named_constant_icmp_unreach() {
-    let a = cbpf("icmp[icmptype] = icmp-unreach");
-    let b = cbpf("icmp[0] = 3");
-    assert_eq!(a, b);
+fn named_icmp_constants() {
+    assert_same_program(&[
+        ("icmp[icmptype] = 8", "icmp[0] = 8"),
+        ("icmp[icmpcode] = 0", "icmp[1] = 0"),
+        ("icmp[icmptype] = icmp-echo", "icmp[0] = 8"),
+        ("icmp[icmptype] = icmp-echoreply", "icmp[0] = 0"),
+        ("icmp[icmptype] = icmp-unreach", "icmp[0] = 3"),
+        ("icmp6[icmp6type] = 135", "icmp6[0] = 135"),
+    ]);
 }
 
 /// All ICMP type constants compile without error.
@@ -1585,80 +1348,19 @@ fn all_icmp_named_constants_compile() {
     }
 }
 
-/// ICMPv6 type/code offset aliases.
-#[test]
-fn icmp6_offset_aliases() {
-    let a = cbpf("icmp6[icmp6type] = 135"); // Neighbor Solicitation
-    let b = cbpf("icmp6[0] = 135");
-    assert_eq!(a, b);
-}
-
 // ── §15d Additional IP protocol keywords ────────────────────────────────────
 
-/// `ah` is Authentication Header (IP proto 51).
+/// Each keyword checks its IP protocol number.
 #[test]
-fn ah_protocol_keyword() {
-    let insns = cbpf("ah");
-    assert_well_formed("ah", &insns);
-    let has_proto51 = insns.iter().any(|i| is_jeq(*i) && i.k == 51);
-    assert!(has_proto51, "ah filter should check IP proto 51: {insns:?}");
-}
-
-/// `esp` is Encapsulating Security Payload (IP proto 50).
-#[test]
-fn esp_protocol_keyword() {
-    let insns = cbpf("esp");
-    assert_well_formed("esp", &insns);
-    let has_proto50 = insns.iter().any(|i| is_jeq(*i) && i.k == 50);
-    assert!(
-        has_proto50,
-        "esp filter should check IP proto 50: {insns:?}"
-    );
-}
-
-/// `pim` is Protocol Independent Multicast (IP proto 103).
-#[test]
-fn pim_protocol_keyword() {
-    let insns = cbpf("pim");
-    assert_well_formed("pim", &insns);
-    let has_proto103 = insns.iter().any(|i| is_jeq(*i) && i.k == 103);
-    assert!(
-        has_proto103,
-        "pim filter should check IP proto 103: {insns:?}"
-    );
-}
-
-/// `vrrp` is Virtual Router Redundancy Protocol (IP proto 112).
-#[test]
-fn vrrp_protocol_keyword() {
-    let insns = cbpf("vrrp");
-    assert_well_formed("vrrp", &insns);
-    let has_proto112 = insns.iter().any(|i| is_jeq(*i) && i.k == 112);
-    assert!(
-        has_proto112,
-        "vrrp filter should check IP proto 112: {insns:?}"
-    );
-}
-
-/// `igrp` is Interior Gateway Routing Protocol (IP proto 9).
-#[test]
-fn igrp_protocol_keyword() {
-    let insns = cbpf("igrp");
-    assert_well_formed("igrp", &insns);
-    let has_proto9 = insns.iter().any(|i| is_jeq(*i) && i.k == 9);
-    assert!(has_proto9, "igrp filter should check IP proto 9: {insns:?}");
-}
-
-/// `sctp` compiles to IP proto 132.
-#[test]
-fn sctp_protocol_keyword() {
-    let insns = cbpf("sctp");
-    assert_well_formed("sctp", &insns);
-    let has_proto132 = insns.iter().any(|i| is_jeq(*i) && i.k == 132);
-    assert!(
-        has_proto132,
-        "sctp filter should check IP proto 132: {insns:?}"
-    );
+fn ip_protocol_keywords() {
+    assert_emits(&[
+        ("ah", JEQ, 51),
+        ("esp", JEQ, 50),
+        ("pim", JEQ, 103),
+        ("vrrp", JEQ, 112),
+        ("igrp", JEQ, 9),
+        ("sctp", JEQ, 132),
+    ]);
 }
 
 /// `sctp port` and `sctp portrange` compile correctly.
@@ -1698,63 +1400,19 @@ fn raw_proto_numbers() {
 
 // ── §15e `ether proto` variants ──────────────────────────────────────────────
 
-/// `ether proto` with a hex ethertype number.
+/// `ether proto` takes a protocol keyword or its EtherType.
 #[test]
-fn ether_proto_hex_number() {
-    let a = cbpf("ether proto 0x0800");
-    let b = cbpf("ip");
-    assert_eq!(a, b, "'ether proto 0x0800' should equal 'ip'");
-}
-
-/// `ether proto ip` is a named shorthand for ethertype 0x0800.
-/// pktbaffle supports named protocol keywords after `ether proto` (libpcap parity).
-#[test]
-fn ether_proto_ip_keyword() {
-    let a = cbpf("ether proto ip");
-    let b = cbpf("ip");
-    assert_eq!(a, b, "'ether proto ip' should produce the same BPF as 'ip'");
-    // Also verify it equals the hex literal form.
-    let c = cbpf("ether proto 0x0800");
-    assert_eq!(a, c, "'ether proto ip' should equal 'ether proto 0x0800'");
-}
-
-/// `ether proto ip6` is a named shorthand for ethertype 0x86dd.
-#[test]
-fn ether_proto_ip6_keyword() {
-    let a = cbpf("ether proto ip6");
-    let b = cbpf("ip6");
-    assert_eq!(
-        a, b,
-        "'ether proto ip6' should produce the same BPF as 'ip6'"
-    );
-    let c = cbpf("ether proto 0x86dd");
-    assert_eq!(a, c, "'ether proto ip6' should equal 'ether proto 0x86dd'");
-}
-
-/// `ether proto arp` is a named shorthand for ethertype 0x0806.
-#[test]
-fn ether_proto_arp_keyword() {
-    let a = cbpf("ether proto arp");
-    let b = cbpf("arp");
-    assert_eq!(
-        a, b,
-        "'ether proto arp' should produce the same BPF as 'arp'"
-    );
-    let c = cbpf("ether proto 0x0806");
-    assert_eq!(a, c, "'ether proto arp' should equal 'ether proto 0x0806'");
-}
-
-/// `ether proto rarp` is a named shorthand for ethertype 0x8035.
-#[test]
-fn ether_proto_rarp_keyword() {
-    let a = cbpf("ether proto rarp");
-    let b = cbpf("rarp");
-    assert_eq!(
-        a, b,
-        "'ether proto rarp' should produce the same BPF as 'rarp'"
-    );
-    let c = cbpf("ether proto 0x8035");
-    assert_eq!(a, c, "'ether proto rarp' should equal 'ether proto 0x8035'");
+fn ether_proto_keywords_and_numbers() {
+    assert_same_program(&[
+        ("ether proto ip", "ip"),
+        ("ether proto 0x0800", "ip"),
+        ("ether proto ip6", "ip6"),
+        ("ether proto 0x86dd", "ip6"),
+        ("ether proto arp", "arp"),
+        ("ether proto 0x0806", "arp"),
+        ("ether proto rarp", "rarp"),
+        ("ether proto 0x8035", "rarp"),
+    ]);
 }
 
 /// Arbitrary ethertype values can be matched with `ether proto`.
@@ -1777,122 +1435,55 @@ fn ether_proto_arbitrary_ethertypes() {
 
 /// libpcap allows omitting the `host` keyword after `ether src/dst`.
 #[test]
-fn ether_src_mac_without_host_keyword() {
-    let a = cbpf("ether src aa:bb:cc:dd:ee:ff");
-    let b = cbpf("ether src host aa:bb:cc:dd:ee:ff");
-    assert_eq!(a, b);
-}
-
-#[test]
-fn ether_dst_mac_without_host_keyword() {
-    let a = cbpf("ether dst aa:bb:cc:dd:ee:ff");
-    let b = cbpf("ether dst host aa:bb:cc:dd:ee:ff");
-    assert_eq!(a, b);
+fn ether_mac_without_host_keyword() {
+    assert_same_program(&[
+        (
+            "ether src aa:bb:cc:dd:ee:ff",
+            "ether src host aa:bb:cc:dd:ee:ff",
+        ),
+        (
+            "ether dst aa:bb:cc:dd:ee:ff",
+            "ether dst host aa:bb:cc:dd:ee:ff",
+        ),
+    ]);
 }
 
 // ── §15g `broadcast` / `multicast` bare keywords ─────────────────────────────
 
-/// Bare `broadcast` keyword matches dst MAC ff:ff:ff:ff:ff:ff.
+/// `broadcast` and `ether broadcast` match destination MAC ff:ff:ff:ff:ff:ff.
 #[test]
-fn broadcast_bare_keyword() {
-    let insns = cbpf("broadcast");
-    assert_well_formed("broadcast", &insns);
-    // Should check dst MAC bytes for 0xff patterns.
-    let has_ff_word = insns.iter().any(|i| is_jeq(*i) && i.k == 0xffff_ffff);
-    assert!(
-        has_ff_word,
-        "'broadcast' should check for 0xffffffff in destination MAC"
-    );
+fn broadcast_checks_for_the_all_ones_mac() {
+    assert_emits(&[
+        ("broadcast", JEQ, 0xffff_ffff),
+        ("ether broadcast", JEQ, 0xffff_ffff),
+    ]);
 }
 
-/// Bare `multicast` keyword matches multicast bit in destination MAC.
+/// Bare `multicast` is `ether multicast`.
 #[test]
 fn multicast_bare_keyword() {
-    let a = cbpf("multicast");
-    let b = cbpf("ether multicast");
-    assert_eq!(a, b, "'multicast' should equal 'ether multicast'");
-}
-
-/// `ether broadcast` matches destination MAC ff:ff:ff:ff:ff:ff.
-#[test]
-fn ether_broadcast_keyword() {
-    let insns = cbpf("ether broadcast");
-    assert_well_formed("ether broadcast", &insns);
-    let has_ff_word = insns.iter().any(|i| is_jeq(*i) && i.k == 0xffff_ffff);
-    assert!(has_ff_word, "'ether broadcast' should check for 0xffffffff");
+    assert_same_program(&[("multicast", "ether multicast")]);
 }
 
 // ── §15h Classful network inference ──────────────────────────────────────────
 
-/// `net 10` is equivalent to `net 10.0.0.0/8` (single-octet classful shorthand).
+/// The octets written set the prefix length, and `mask` spells one out.
 #[test]
-fn net_classful_single_octet_infers_slash8() {
-    let a = cbpf("net 10");
-    let b = cbpf("net 10.0.0.0/8");
-    assert_well_formed("net 10", &a);
-    assert_eq!(a, b, "'net 10' should equal 'net 10.0.0.0/8'");
+fn net_shorthand_and_mask_equal_cidr() {
+    assert_same_program(&[
+        ("net 10", "net 10.0.0.0/8"),
+        ("net 192.168", "net 192.168.0.0/16"),
+        ("net 10.0.1", "net 10.0.1.0/24"),
+        ("src net 10", "src net 10.0.0.0/8"),
+        ("dst net 192.168", "dst net 192.168.0.0/16"),
+        ("net 192.168.0.0 mask 255.255.0.0", "net 192.168.0.0/16"),
+    ]);
 }
 
-/// `net 192.168` is equivalent to `net 192.168.0.0/16` (two-octet classful shorthand).
-#[test]
-fn net_classful_double_octet_infers_slash16() {
-    let a = cbpf("net 192.168");
-    let b = cbpf("net 192.168.0.0/16");
-    assert_well_formed("net 192.168", &a);
-    assert_eq!(a, b, "'net 192.168' should equal 'net 192.168.0.0/16'");
-}
-
-/// `net 10.0.1` is equivalent to `net 10.0.1.0/24` (three-octet classful shorthand).
-#[test]
-fn net_classful_triple_octet_infers_slash24() {
-    let a = cbpf("net 10.0.1");
-    let b = cbpf("net 10.0.1.0/24");
-    assert_well_formed("net 10.0.1", &a);
-    assert_eq!(a, b, "'net 10.0.1' should equal 'net 10.0.1.0/24'");
-}
-
-/// Direction qualifiers work with classful shorthand.
-#[test]
-fn net_classful_direction_qualifiers() {
-    let src_short = cbpf("src net 10");
-    let src_cidr = cbpf("src net 10.0.0.0/8");
-    assert_eq!(
-        src_short, src_cidr,
-        "'src net 10' should equal 'src net 10.0.0.0/8'"
-    );
-
-    let dst_short = cbpf("dst net 192.168");
-    let dst_cidr = cbpf("dst net 192.168.0.0/16");
-    assert_eq!(
-        dst_short, dst_cidr,
-        "'dst net 192.168' should equal 'dst net 192.168.0.0/16'"
-    );
-}
-
-/// `net <addr> mask <netmask>` explicit mask notation.
-#[test]
-fn net_explicit_mask_notation() {
-    let a = cbpf("net 192.168.0.0 mask 255.255.0.0");
-    let b = cbpf("net 192.168.0.0/16");
-    assert_eq!(
-        a, b,
-        "'net <addr> mask <netmask>' should equal CIDR notation"
-    );
-}
-
-/// Non-contiguous mask is supported via explicit `mask` syntax.
+/// A non-contiguous mask can only be expressed with `mask`.
 #[test]
 fn net_non_contiguous_mask_notation() {
-    // A non-contiguous mask can only be expressed with `mask`.
-    let insns = cbpf("net 10.0.0.0 mask 255.0.255.0");
-    assert_well_formed("net 10.0.0.0 mask 255.0.255.0", &insns);
-    assert_jumps_in_bounds("net 10.0.0.0 mask 255.0.255.0", &insns);
-    // Mask 0xff00ff00 should appear as an AND instruction.
-    let has_mask = insns.iter().any(|i| is_and_k(*i) && i.k == 0xff00_ff00);
-    assert!(
-        has_mask,
-        "non-contiguous mask should appear as AND 0xff00ff00"
-    );
+    assert_emits(&[("net 10.0.0.0 mask 255.0.255.0", AND, 0xff00_ff00)]);
 }
 
 // ── §15i `ip proto N` and `ip6 proto N` ──────────────────────────────────────
@@ -1979,20 +1570,13 @@ fn ip6_proto_named_keywords() {
 
 // ── §15j `src or dst` direction qualifier ───────────────────────────────────
 
-/// libpcap allows explicit `src or dst` direction qualifier.
+/// An explicit `src or dst` equals no direction at all.
 #[test]
-fn src_or_dst_explicit_direction() {
-    let a = cbpf("src or dst host 1.2.3.4");
-    let b = cbpf("host 1.2.3.4");
-    assert_eq!(a, b, "'src or dst host' should equal default 'host'");
-}
-
-/// Explicit `src or dst port` matches both directions.
-#[test]
-fn src_or_dst_port_explicit_direction() {
-    let a = cbpf("src or dst port 80");
-    let b = cbpf("port 80");
-    assert_eq!(a, b, "'src or dst port 80' should equal default 'port 80'");
+fn src_or_dst_is_the_default_direction() {
+    assert_same_program(&[
+        ("src or dst host 1.2.3.4", "host 1.2.3.4"),
+        ("src or dst port 80", "port 80"),
+    ]);
 }
 
 // ── §15k Byte-access with all size variants ───────────────────────────────────
@@ -2047,17 +1631,13 @@ fn byte_access_all_comparison_operators() {
     );
 }
 
-/// Byte access at the transport layer uses indirect loads.
+/// Byte access at the transport layer sets X from the IP header length.
 #[test]
 fn transport_byte_access_uses_indirect_load() {
-    let insns = cbpf("tcp[0:2] != 0");
-    let has_ind = insns.iter().any(|i| is_ld_ind(*i));
-    assert!(
-        has_ind,
-        "tcp[...] should use indirect load (X-relative): {insns:?}"
-    );
-    let has_msh = insns.iter().any(|i| is_msh(*i));
-    assert!(has_msh, "tcp[...] should set X via MSH: {insns:?}");
+    assert_emits(&[
+        ("tcp[0:2] != 0", LDX_MSH, 14),
+        ("tcp[0:2] != 0", LDH_IND, 14),
+    ]);
 }
 
 /// Byte access at the net layer uses absolute loads (no MSH).
@@ -2074,54 +1654,17 @@ fn net_byte_access_uses_absolute_load_no_msh() {
 
 // ── §15l PPPoE ────────────────────────────────────────────────────────────────
 
-/// `pppoed` matches PPPoE Discovery packets (ethertype 0x8863).
+/// PPPoE Discovery is EtherType 0x8863 and Session 0x8864.
 #[test]
-fn pppoed_checks_correct_ethertype() {
-    let insns = cbpf("pppoed");
-    assert_well_formed("pppoed", &insns);
-    let has_et = insns.iter().any(|i| is_jeq(*i) && i.k == 0x8863);
-    assert!(has_et, "pppoed should check ethertype 0x8863: {insns:?}");
-}
-
-/// `pppoes` matches PPPoE Session packets (ethertype 0x8864).
-#[test]
-fn pppoes_checks_correct_ethertype() {
-    let insns = cbpf("pppoes");
-    assert_well_formed("pppoes", &insns);
-    let has_et = insns.iter().any(|i| is_jeq(*i) && i.k == 0x8864);
-    assert!(has_et, "pppoes should check ethertype 0x8864: {insns:?}");
-}
-
-/// `pppoes 100` must check both ethertype 0x8864 and PPPoE session ID 100.
-#[test]
-fn pppoes_with_session_id_checks_ethertype() {
-    let insns = cbpf("pppoes 100");
-    assert_well_formed("pppoes 100", &insns);
-    let has_et = insns.iter().any(|i| is_jeq(*i) && i.k == 0x8864);
-    assert!(
-        has_et,
-        "pppoes 100 should check ethertype 0x8864: {insns:?}"
-    );
-}
-
-/// `pppoes 100` must emit a JEQ against session ID 100 after the ethertype check.
-#[test]
-fn pppoes_with_session_id_checks_id() {
-    let insns = cbpf("pppoes 100");
-    assert_well_formed("pppoes 100", &insns);
-    let has_sid = insns.iter().any(|i| is_jeq(*i) && i.k == 100);
-    assert!(has_sid, "pppoes 100 should check session ID 100: {insns:?}");
-}
-
-/// `pppoes 0` compiles correctly and checks session ID 0.
-#[test]
-fn pppoes_with_session_id_zero() {
-    let insns = cbpf("pppoes 0");
-    assert_well_formed("pppoes 0", &insns);
-    let has_et = insns.iter().any(|i| is_jeq(*i) && i.k == 0x8864);
-    assert!(has_et, "pppoes 0 should check ethertype 0x8864: {insns:?}");
-    let has_sid = insns.iter().any(|i| is_jeq(*i) && i.k == 0);
-    assert!(has_sid, "pppoes 0 should check session ID 0: {insns:?}");
+fn pppoe_checks_ethertype_and_session_id() {
+    assert_emits(&[
+        ("pppoed", JEQ, 0x8863),
+        ("pppoes", JEQ, 0x8864),
+        ("pppoes 100", JEQ, 0x8864),
+        ("pppoes 100", JEQ, 100),
+        ("pppoes 0", JEQ, 0x8864),
+        ("pppoes 0", JEQ, 0),
+    ]);
 }
 
 // ── §15m IPv6 host addresses ─────────────────────────────────────────────────
@@ -2194,13 +1737,10 @@ fn ipv6_host_generates_eight_segment_checks() {
 
 // ── §15n `rarp` protocol ─────────────────────────────────────────────────────
 
-/// `rarp` matches Reverse ARP frames (ethertype 0x8035).
+/// `rarp` matches Reverse ARP frames.
 #[test]
 fn rarp_filter_checks_ethertype_8035() {
-    let insns = cbpf("rarp");
-    assert_well_formed("rarp", &insns);
-    let has_rarp = insns.iter().any(|i| is_jeq(*i) && i.k == 0x8035);
-    assert!(has_rarp, "'rarp' should check ethertype 0x8035: {insns:?}");
+    assert_emits(&[("rarp", JEQ, 0x8035)]);
 }
 
 // ── §15o Unsupported constructs return Err ───────────────────────────────────
@@ -2358,15 +1898,10 @@ fn existing_ipv4_net_filters_unaffected() {
     assert_well_formed("src net 192.168.0.0/16", &b);
 }
 
-/// `net 2001:db8::/32` emits an IPv6 ethertype guard (0x86dd).
+/// `net 2001:db8::/32` emits an IPv6 ethertype guard.
 #[test]
 fn ipv6_net_checks_ipv6_ethertype() {
-    let insns = cbpf("net 2001:db8::/32");
-    let has_ipv6_et = insns.iter().any(|i| is_jeq(*i) && i.k == 0x86dd);
-    assert!(
-        has_ipv6_et,
-        "IPv6 net filter should check ethertype 0x86dd: {insns:?}"
-    );
+    assert_emits(&[("net 2001:db8::/32", JEQ, 0x86dd)]);
 }
 
 /// A partial-group prefix emits an AND instruction to apply the bit mask.
