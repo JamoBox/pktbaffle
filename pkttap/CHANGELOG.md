@@ -26,6 +26,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Npcap's read timeout on Windows, `BIOCSRTIMEOUT` on macOS and the ring's
   `retire_timeout` on Linux. Without a ring, Linux delivers each packet at once,
   so there it still has no effect. Captures that don't set it behave as before.
+- **A ring's `retire_timeout` above 65,535 ms no longer wraps to a short one.**
+  Many kernels store it in 16 bits, so 65,536 ms held packets for only a few
+  milliseconds. Longer timeouts now count as 65,535 ms.
 
 ## [0.5.0] - 2026-12-27
 
