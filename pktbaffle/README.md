@@ -145,7 +145,19 @@ portrange 1024-65535      # src or dst in range (TCP, UDP or SCTP)
 tcp portrange 1024-65535  # TCP only
 udp portrange 5000-6000   # UDP only
 src portrange 32768-60999 # source port range
+
+port http                 # by service name: TCP port 80
+port domain               # port 53 (TCP, UDP or SCTP)
+portrange ftp-ssh         # TCP ports 21-22
+portrange 80-https        # ports 80-443
 ```
+
+Service names come from a built-in copy of Debian 12's `/etc/services`, aliases included, and not from the system as in libpcap, so a filter compiles to the same program on every machine. Names a machine adds to its own services file are unknown here (`unknown port '...'`); use the number. Otherwise the rules are libpcap's:
+
+- Names are case-sensitive.
+- A service listed for only one of TCP and UDP matches only that protocol: `port http` is `tcp port 80`, and `udp port http` is an error. One listed for both matches SCTP as well.
+- A `portrange` splits at its first `-` and needs a name or number on both sides. It is limited to one protocol only if both ends are services of that protocol. `portrange ftp-data` is therefore an error, but `port ftp-data` and `portrange 20-ftp-data` work.
+- `pop-3` and `x11-0` to `x11-7` are not recognised, unlike in libpcap; use `pop3` or the number.
 
 ### Protocols
 
@@ -394,6 +406,8 @@ tcp[tcpflags] & tcp-rst != 0          # RST flag
 tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)  # SYN-ACK
 icmp[icmptype] == icmp-echo           # ping request
 icmp[icmptype] == icmp-unreach        # destination unreachable
+icmp6[icmp6type] == icmp6-echo        # IPv6 ping request
+tcp[tcpflags:1] == tcp-syn            # with an explicit size
 ```
 
 ### Named constants
@@ -445,6 +459,40 @@ Named constants expand to their numeric equivalents, making raw byte access more
 | `icmp-tstampreply`    | 14    | Timestamp Reply |
 | `icmp-maskreq`        | 17    | Address Mask Request |
 | `icmp-maskreply`      | 18    | Address Mask Reply |
+
+**ICMPv6 type values (for use with `icmp6[icmp6type] ==`):**
+
+| Name | Value |
+|------|-------|
+| `icmp6-destinationunreach` | 1 |
+| `icmp6-packettoobig` | 2 |
+| `icmp6-timeexceeded` | 3 |
+| `icmp6-parameterproblem` | 4 |
+| `icmp6-echo` | 128 |
+| `icmp6-echoreply` | 129 |
+| `icmp6-multicastlistenerquery` | 130 |
+| `icmp6-multicastlistenerreportv1` | 131 |
+| `icmp6-multicastlistenerdone` | 132 |
+| `icmp6-routersolicit` | 133 |
+| `icmp6-routeradvert` | 134 |
+| `icmp6-neighborsolicit` | 135 |
+| `icmp6-neighboradvert` | 136 |
+| `icmp6-redirect` | 137 |
+| `icmp6-routerrenum` | 138 |
+| `icmp6-nodeinformationquery` | 139 |
+| `icmp6-nodeinformationresponse` | 140 |
+| `icmp6-ineighbordiscoverysolicit` | 141 |
+| `icmp6-ineighbordiscoveryadvert` | 142 |
+| `icmp6-multicastlistenerreportv2` | 143 |
+| `icmp6-homeagentdiscoveryrequest` | 144 |
+| `icmp6-homeagentdiscoveryreply` | 145 |
+| `icmp6-mobileprefixsolicit` | 146 |
+| `icmp6-mobileprefixadvert` | 147 |
+| `icmp6-certpathsolicit` | 148 |
+| `icmp6-certpathadvert` | 149 |
+| `icmp6-multicastrouteradvert` | 151 |
+| `icmp6-multicastroutersolicit` | 152 |
+| `icmp6-multicastrouterterm` | 153 |
 
 ### Combining expressions
 

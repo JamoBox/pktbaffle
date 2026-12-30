@@ -20,6 +20,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ip[ip[0] & 0xf * 4]`, `tcp[((tcp[12] & 0xf0) >> 2):4] = 0x47455420`,
   `ether[len - 1]`. The entry for 0.2.0 claimed these, but only constant
   arithmetic worked.
+- **Service names in `port` and `portrange`** (#171): `port http`,
+  `tcp port ssh`, `portrange 80-https`. They come from a built-in table and not
+  the system's services file, so filters compile the same everywhere. As in
+  libpcap 1.10.3, `port http` is TCP only and `udp port http` is an error.
+- **The 29 `icmp6-*` type constants** (#175), such as `icmp6-echo` and
+  `icmp6-neighborsolicit`, can be used wherever a number can.
 
 ### Changed
 
@@ -39,6 +45,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   read as `len & 1 != 0`.
 - **`ether[...]` compiles on `LinkType::RawIp` for classic BPF** (#177), counting
   from the start of the IP header, as in libpcap and the eBPF target.
+- **A named offset can be followed directly by a size** (#166).
+  `tcp[tcpflags:1]` and `icmp[icmptype:1]` were rejected because the lexer
+  took the `:` as part of the name.
 
 ## [0.3.0] - 2026-12-27
 
