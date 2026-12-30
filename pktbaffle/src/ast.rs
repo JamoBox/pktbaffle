@@ -137,15 +137,21 @@ pub enum Primitive {
     /// Match on an IP protocol number over IPv4 or IPv6: `proto N`, `esp`,
     /// `ah`, `pim`.
     AnyIpProto(u8),
-    /// Match on Ethernet MAC address.
+    /// Match on Ethernet MAC address. [`LinkType::Ethernet`] only, as are
+    /// [`EtherMulticast`](Self::EtherMulticast), [`Vlan`](Self::Vlan) and
+    /// [`Mpls`](Self::Mpls).
+    ///
+    /// [`LinkType::Ethernet`]: crate::LinkType::Ethernet
     EtherHost { addr: MacAddr, dir: Dir },
-    /// Match on Ethernet type field (e.g. 0x0800 for IP).
+    /// Match on Ethernet type field (e.g. 0x0800 for IP). As in libpcap, a
+    /// number up to 1500 is looked for in the 802.2 LLC header instead, as the
+    /// DSAP, and 0xe0 (IPX), 0x809b and 0x80f3 (AppleTalk) in both.
     EtherProto(u16),
     /// Match Ethernet multicast (bit 0 of destination MAC first byte is set).
     EtherMulticast,
     /// Match IP broadcast (destination IP == 255.255.255.255).
     IpBroadcast,
-    /// Match IP multicast (destination IP in 224.0.0.0/4).
+    /// Match IP multicast (destination IP 224.0.0.0 or above, as in libpcap).
     IpMulticast,
     /// Match IPv6 multicast (first byte of destination IPv6 address == 0xff).
     Ip6Multicast,

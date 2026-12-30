@@ -264,7 +264,7 @@ port 22 or (port 80 and host 10.0.0.1)
 
 ### Ethernet and link layer
 
-Match by MAC address or EtherType (only meaningful with `LinkType::Ethernet`):
+Match by MAC address (only with `LinkType::Ethernet`, an error otherwise) or EtherType:
 
 ```
 ether host aa:bb:cc:dd:ee:ff     # src or dst MAC
@@ -274,7 +274,17 @@ ether broadcast                  # ff:ff:ff:ff:ff:ff
 ether proto 0x0800               # EtherType = IPv4
 ether proto 0x0806               # EtherType = ARP
 ether proto 0x86dd               # EtherType = IPv6
+ether proto 0x42                 # 802.2 LLC frame with DSAP 0x42 (spanning tree)
 ```
+
+An EtherType is above 1500: a lower value in that field is the length of an 802.3 frame with an 802.2 LLC header. As in libpcap, `ether proto` looks there for some numbers:
+
+| Number | Matches |
+|--------|---------|
+| up to 1500 | LLC frames with that DSAP; for 0x06, 0xf0 and 0xfe the SSAP has to be the same |
+| 0xe0 (IPX) | LLC frames with that DSAP, or EtherType 0x8137, itself or in a SNAP header, or IPX directly in an 802.3 frame |
+| 0x809b, 0x80f3 (AppleTalk, AARP) | that EtherType, itself or in a SNAP header |
+| any other | that EtherType |
 
 ### VLAN and MPLS
 
@@ -321,7 +331,7 @@ As libpcap does for a live handle, the first `vlan` of the filter then looks in 
 
 If the tag was in the metadata, the headers after it have not moved, so raw offsets differ between the two: in `vlan and ether[12:2] = 0x800`, libpcap and pktbaffle read the EtherType of a received frame, but the TPID of one that still has its tag.
 
-libpcap has no `vlan` or `mpls` for `LinkType::LinuxSll`; pktbaffle accepts them and expects the tag or label in the packet data.
+As in libpcap, `vlan` and `mpls` are a `CodegenError` for `LinkType::LinuxSll` and `LinkType::RawIp`. `mpls` inside a PPPoE session (`pppoes and mpls`) works on `LinuxSll`.
 
 ### Packet direction
 
@@ -333,11 +343,13 @@ The header of `LinkType::LinuxSll` says which it is, so there these work with ev
 
 ```
 ip broadcast              # IPv4 broadcast destination
-ip multicast              # IPv4 multicast destination (224.0.0.0/4)
+ip multicast              # IPv4 destination 224.0.0.0 or above, 255.255.255.255 included
 ip6 multicast             # IPv6 multicast destination (ff00::/8)
 ether broadcast           # Ethernet broadcast (ff:ff:ff:ff:ff:ff)
 ether multicast           # Ethernet group address, broadcast included
 ```
+
+`ip multicast` includes 240.0.0.0/4, which is not multicast, because libpcap does. The `ether` ones, and `broadcast` and `multicast` alone, which mean the same, need `LinkType::Ethernet`.
 
 ### Packet length
 
@@ -802,6 +814,14 @@ compile("tcp port 80", LinkType::RawIp, Target::Classic)?;
 // "any" interface
 compile("tcp port 80", LinkType::LinuxSll, Target::Classic)?;
 ```
+
+Not every primitive exists for every link type. These are a `CodegenError` where they are not supported, as in libpcap:
+
+| Primitive | `Ethernet` | `RawIp` | `LinuxSll` |
+|-----------|:---:|:---:|:---:|
+| `ether host` / `src` / `dst`, `[ether] broadcast`, `[ether] multicast` | ✓ | | |
+| `vlan`, `mpls` | ✓ | | |
+| `inbound`, `outbound` ([elsewhere live only](#packet-direction)) | | | ✓ |
 
 The 20-byte SLL2 header (`DLT_LINUX_SLL2`), which newer versions of `tcpdump` write for `-i any` by default, is not supported.
 
