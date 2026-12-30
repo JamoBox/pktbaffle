@@ -120,21 +120,19 @@ fn ip_broadcast_checks_destination_ip() {
     assert_eq!(prog.len(), 6);
 }
 
-// `ip multicast` must AND the dest IP with 0xf0000000 and compare to 0xe0000000.
+// `ip multicast` tests the first byte of the destination, as libpcap 1.10.3
+// does (#184).
 #[test]
-fn ip_multicast_masks_and_compares_224_block() {
+fn ip_multicast_compares_first_dest_byte() {
     let prog = eth("ip multicast");
     // [0] ldh[12]
     // [1] jeq 0x800
-    // [2] ldw[30]
-    // [3] and 0xf0000000
-    // [4] jeq 0xe0000000
-    // [5] ACCEPT  [6] DROP
-    assert_eq!(prog[2], insn(LDW_ABS, 0, 0, 30));
-    assert_eq!(prog[3], insn(AND_K, 0, 0, 0xf000_0000));
-    assert_eq!(prog[4].code, JEQ_K);
-    assert_eq!(prog[4].k, 0xe000_0000);
-    assert_eq!(prog.len(), 7);
+    // [2] ldb[30]
+    // [3] jge 224
+    // [4] ACCEPT  [5] DROP
+    assert_eq!(prog[2], insn(LDB_ABS, 0, 0, 30));
+    assert_eq!(prog[3], insn(JGE_K, 0, 1, 224));
+    assert_eq!(prog.len(), 6);
 }
 
 // `ip6 multicast` checks first byte of IPv6 destination == 0xff.

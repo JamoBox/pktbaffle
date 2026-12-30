@@ -702,9 +702,8 @@ fn primitives_emit_their_key_instructions() {
         ("portrange 1000-2000", JGT, 2000),
         ("net 192.168.0.0/24", AND, 0xffff_ff00),
         ("tcp[13] & 0x02 != 0", AND, 0x02),
-        // Destination in 224.0.0.0/4
-        ("ip multicast", AND, 0xf000_0000),
-        ("ip multicast", JEQ, 0xe000_0000),
+        // Destination 224.0.0.0 or above
+        ("ip multicast", JGE, 224),
         // Bit 0 of the first destination MAC byte
         ("ether multicast", JSET, 0x01),
         // The label is the top 20 bits of the stack entry

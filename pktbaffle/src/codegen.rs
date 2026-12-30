@@ -70,7 +70,8 @@ pub enum LinkType {
     /// Raw IPv4 or IPv6 (no link-layer header).
     RawIp,
     /// Linux "cooked" capture v1 (`DLT_LINUX_SLL`, 16-byte header). SLL2 is not
-    /// supported.
+    /// supported. As in libpcap, `ether host`, `broadcast`, `multicast`, `vlan`
+    /// and `mpls` are errors here and on [`RawIp`](Self::RawIp).
     LinuxSll,
 }
 
@@ -124,6 +125,17 @@ impl Encap {
     fn in_ppp(&self) -> bool {
         self.link > 0
     }
+}
+
+/// The highest value of the Ethernet type field that is a frame length. What
+/// follows then is an 802.2 LLC header, and `ether proto` numbers up to this
+/// are LLC SAPs.
+const ETHERMTU: u32 = 1500;
+
+/// True for the `ether proto` numbers that libpcap looks for in an 802.2 LLC
+/// header: SAPs and, as SNAP, AppleTalk and its ARP.
+fn may_be_llc(et: u32) -> bool {
+    et <= ETHERMTU || matches!(et, 0x809b | 0x80f3)
 }
 
 /// The PPP protocol number for an ethertype, as libpcap maps them.
@@ -553,7 +565,9 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         Primitive::Port { proto, .. } | Primitive::PortRange { proto, .. } => {
             g.port_prereqs = l4set_for(*proto).ok();
         }
-        Primitive::EtherProto(et) => g.ethertype = Some(*et as u32),
+        Primitive::EtherProto(et) => {
+            g.ethertype = Some(*et as u32).filter(|&et| !may_be_llc(et));
+        }
         Primitive::Vlan { .. } | Primitive::Mpls { .. } | Primitive::PppoeSession { .. } => {
             g.shifts = true;
         }
@@ -988,10 +1002,10 @@ impl Codegen {
                 self.emit_portrange(*lo, *hi, *dir, *proto)
             }
             Primitive::EtherHost { addr, dir } => self.emit_ether_host(addr, *dir),
-            Primitive::EtherProto(et) => self.emit_ethertype(*et as u32),
+            Primitive::EtherProto(et) => self.emit_ether_proto(*et as u32),
             Primitive::EtherMulticast => self.emit_ether_multicast(),
-            Primitive::IpBroadcast => self.emit_ip4_dst(u32::MAX, u32::MAX),
-            Primitive::IpMulticast => self.emit_ip4_dst(0xe000_0000, 0xf000_0000),
+            Primitive::IpBroadcast => self.emit_ip_broadcast(),
+            Primitive::IpMulticast => self.emit_ip_multicast(),
             Primitive::Ip6Multicast => self.emit_ip6_multicast(),
             Primitive::Vlan { id } => self.emit_vlan(*id),
             Primitive::Mpls { label } => self.emit_mpls(*label),
@@ -1011,6 +1025,11 @@ impl Codegen {
     /// Fail unless A == `k`.
     fn eq(&mut self, k: u32) -> Patch {
         Patch::Jf(self.push(Insn::jeq_k(k, 0, 0)))
+    }
+
+    /// Succeed at once if A == `k`.
+    fn is(&mut self, k: u32) -> Patch {
+        Patch::Jt(self.push(Insn::jeq_k(k, 0, 0)))
     }
 
     /// Emit `check` at the source and/or destination offset, as `dir` asks,
@@ -1096,6 +1115,78 @@ impl Codegen {
         // runtime and the original fact stays.
         self.facts.ethertype.get_or_insert(et);
         Ok(p)
+    }
+
+    /// Match `ether proto et`. A number that [`may_be_llc`] is looked for in
+    /// the 802.2 LLC header of a frame that has one, as libpcap does (#160), so
+    /// it proves no ethertype. The order of the loads is libpcap's too: it
+    /// decides the verdict on a truncated frame.
+    fn emit_ether_proto(&mut self, et: u32) -> Result<Patches> {
+        let off = match self.ether_proto_offset() {
+            Some(off) if may_be_llc(et) && !self.encap.in_ppp() => off,
+            _ => return self.emit_ethertype(et),
+        };
+        let sll = self.link == LinkType::LinuxSll;
+        let mut p = Patches::default();
+
+        self.push(Insn::ldh_abs(off));
+        // The ethertypes of the protocols that have one.
+        match et {
+            0xe0 => p.success.push(self.is(0x8137)),
+            0x809b | 0x80f3 => p.success.push(self.is(et)),
+            _ => {}
+        }
+        // LINUX_SLL_P_802_3: Novell's IPX frames, without an LLC header.
+        if et == 0xe0 && sll {
+            p.success.push(self.is(1));
+        }
+        p.failure.push(if sll {
+            self.eq(4) // LINUX_SLL_P_802_2
+        } else {
+            Patch::Jt(self.push(Insn::jgt_k(ETHERMTU, 0, 0)))
+        });
+
+        let llc = self.net_offset();
+        match et {
+            // IP, NetBEUI and OSI: the DSAP and the SSAP.
+            0x06 | 0xf0 | 0xfe => {
+                self.push(Insn::ldh_abs(llc));
+                p.failure.push(self.eq(et << 8 | et));
+            }
+            0x809b => p.failure.extend(self.emit_snap(0x08_0007, et)),
+            0x80f3 => p.failure.extend(self.emit_snap(0, et)),
+            // IPX: by its DSAP or in SNAP.
+            0xe0 if sll => {
+                self.push(Insn::ldb_abs(llc));
+                p.success.push(self.is(et));
+                p.failure.extend(self.emit_snap(0, 0x8137));
+            }
+            // Likewise, or without an LLC header.
+            0xe0 => {
+                let not_snap = self.emit_snap(0, 0x8137);
+                p.success.push(Patch::Ja(self.push(Insn::ja(0))));
+                self.resolve_all(not_snap.into(), self.insns.len());
+                self.push(Insn::ldb_abs(llc));
+                p.success.push(self.is(et));
+                self.push(Insn::ldh_abs(llc));
+                p.failure.push(self.eq(0xffff));
+            }
+            // Any other: the DSAP.
+            _ => {
+                self.push(Insn::ldb_abs(llc));
+                p.failure.push(self.eq(et));
+            }
+        }
+        Ok(p)
+    }
+
+    /// Fail unless the LLC header is a SNAP header for protocol `et` of `oui`.
+    fn emit_snap(&mut self, oui: u32, et: u32) -> [Patch; 2] {
+        let llc = self.net_offset();
+        self.push(Insn::ldw_abs(llc + 4));
+        let proto = self.eq((oui & 0xffff) << 16 | et);
+        self.push(Insn::ldw_abs(llc));
+        [proto, self.eq(0xaaaa_0300 | oui >> 16)]
     }
 
     // ── protocol ──────────────────────────────────────────────────────────────
@@ -1232,11 +1323,19 @@ impl Codegen {
         }))
     }
 
-    /// Match the destination address of an IPv4 packet.
-    fn emit_ip4_dst(&mut self, addr: u32, mask: u32) -> Result<Patches> {
+    fn emit_ip_broadcast(&mut self) -> Result<Patches> {
         let mut p = self.emit_ethertype(0x0800)?;
-        let off = self.net_offset() + 16;
-        p.failure.extend(self.emit_ip4_word(off, addr, mask));
+        self.push(Insn::ldw_abs(self.net_offset() + 16));
+        p.failure.push(self.eq(u32::MAX));
+        Ok(p)
+    }
+
+    /// As in libpcap, 240.0.0.0/4 and 255.255.255.255 count too (#184).
+    fn emit_ip_multicast(&mut self) -> Result<Patches> {
+        let mut p = self.emit_ethertype(0x0800)?;
+        // First byte of the destination address.
+        self.push(Insn::ldb_abs(self.net_offset() + 16));
+        p.failure.push(Patch::Jf(self.push(Insn::jge_k(224, 0, 0))));
         Ok(p)
     }
 
@@ -1443,8 +1542,9 @@ impl Codegen {
     // ── Ethernet addresses ────────────────────────────────────────────────────
 
     fn require_ether(&self, what: &str) -> Result<()> {
-        if self.link == LinkType::RawIp {
-            return unsupported(format!("{what} cannot be used with RawIp link type"));
+        if self.link != LinkType::Ethernet {
+            // `LinuxSll` has the sender's address only, and no destination.
+            return unsupported(format!("{what} are supported only on Ethernet"));
         }
         if self.encap.in_ppp() {
             return unsupported(format!("{what} cannot be used after pppoes"));
@@ -1453,7 +1553,7 @@ impl Codegen {
     }
 
     fn emit_ether_host(&mut self, addr: &MacAddr, dir: Dir) -> Result<Patches> {
-        self.require_ether("ether host")?;
+        self.require_ether("ethernet addresses")?;
         let [a, b, c, d, e, f] = addr.0;
         Ok(self.check_dir(Patches::default(), (6, 0), dir, |cg, off| {
             cg.push(Insn::ldw_abs(off));
@@ -1464,7 +1564,7 @@ impl Codegen {
     }
 
     fn emit_ether_multicast(&mut self) -> Result<Patches> {
-        self.require_ether("ether multicast")?;
+        self.require_ether("link-layer multicast filters")?;
         // Bit 0 of the first byte of the destination MAC.
         self.push(Insn::ldb_abs(0));
         Ok(Patch::Jf(self.push(Insn::jset_k(0x01, 0, 0))).into())
@@ -1505,7 +1605,7 @@ impl Codegen {
     // ── VLAN ──────────────────────────────────────────────────────────────────
 
     fn emit_vlan(&mut self, id: Option<u16>) -> Result<Patches> {
-        // The first and last are libpcap's wording.
+        // All but the RawIp one are libpcap's wording.
         if self.encap.mpls {
             return unsupported("no VLAN match after MPLS");
         }
@@ -1515,7 +1615,10 @@ impl Codegen {
         if self.encap.in_ppp() {
             return unsupported("no VLAN support for PPP");
         }
-        if self.live && self.link == LinkType::Ethernet && self.tag_in_data.is_none() {
+        if self.link == LinkType::LinuxSll {
+            return unsupported("no VLAN support for Linux cooked v1");
+        }
+        if self.live && self.tag_in_data.is_none() {
             self.push(Insn::ldb_abs(SKF_AD_VLAN_TAG_PRESENT));
             self.tag_in_data = Some(self.eq(1));
             let mut p = Patches::default();
@@ -1554,6 +1657,8 @@ impl Codegen {
             Patch::Jt(self.load_bottom_of_stack()).into()
         } else if self.ether_proto_offset().is_none() {
             return unsupported("mpls cannot be matched on RawIp captures");
+        } else if self.link == LinkType::LinuxSll && !self.encap.in_ppp() {
+            return unsupported("no MPLS support for Linux cooked v1");
         } else {
             // Unicast only, as libpcap 1.10.3 (#185).
             self.emit_ethertype(if self.encap.in_ppp() { 0x0281 } else { 0x8847 })?
@@ -1716,7 +1821,7 @@ impl Codegen {
 ///
 /// Returns [`Error::CodegenError`] for filter
 /// constructs that are valid syntax but cannot be represented in classic BPF
-/// for the requested link type (e.g. `mpls` on [`LinkType::RawIp`]),
+/// for the requested link type (e.g. `mpls` on anything but [`LinkType::Ethernet`]),
 /// for `inbound` and `outbound` unless the link type is [`LinkType::LinuxSll`]
 /// (see [`compile_linux_live`]),
 /// and when the finished program is longer than

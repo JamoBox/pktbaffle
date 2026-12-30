@@ -19,11 +19,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The 29 `icmp6-*` type constants** (#175), such as `icmp6-echo` and
   `icmp6-neighborsolicit`, can be used wherever a number can.
 
+### Changed
+
+- **Breaking: primitives of the Ethernet header are rejected on
+  `LinkType::LinuxSll`** (#181), for both targets and for `compile_linux_live`,
+  as in libpcap: `ether host` / `src` / `dst`, `broadcast`, `multicast` (with or
+  without `ether`), `vlan` and `mpls`. They read other fields of the cooked
+  header, so they missed what they should match and `ether dst` could match
+  anything. They are now an `Err(CodegenError)`; `pppoes and mpls` still works.
+
 ### Fixed
 
 - **A named offset can be followed directly by a size** (#166).
   `tcp[tcpflags:1]` and `icmp[icmptype:1]` were rejected because the lexer
   took the `:` as part of the name.
+- **`ip multicast` matches every destination from 224.0.0.0 up** (#184), as in
+  libpcap. It missed 240.0.0.0/4 and 255.255.255.255.
+- **`ether proto N` looks into the 802.2 LLC header** (#160), as in libpcap. A
+  number up to 1500 is the DSAP of an LLC frame, so `ether proto 0x42` matches
+  spanning tree; it was compared with the type/length field, which is a length
+  there. 0xe0 (IPX), 0x809b (AppleTalk) and 0x80f3 (AARP) are also looked for in
+  a SNAP header.
 
 ## [0.3.0] - 2026-12-27
 
