@@ -10,7 +10,7 @@
 //! not_expr  ::= ('not' | '!')* atom
 //! atom      ::= '(' expr ')' | qualifier id | id | relation | primitive
 //! qualifier ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') | ...
-//! id        ::= ('not' | '!')* (address | number | '(' id (('and' | 'or') id)* ')')
+//! id        ::= ('not' | '!')* (address | number | service | '(' id (('and' | 'or') id)* ')')
 //! relation  ::= arith ('=' | '!=' | '<' | '<=' | '>' | '>=') arith
 //! arith     ::= number | proto '[' arith (':' size)? ']' | '(' arith ')' | '-' arith
 //!             | arith ('*' | '/' | '%' | '+' | '-' | '<<' | '>>' | '&' | '^' | '|') arith
@@ -29,6 +29,7 @@ use std::net::IpAddr;
 use crate::ast::*;
 use crate::error::{Error, Result};
 use crate::lexer::{Spanned, Token};
+use crate::services;
 
 /// Parse a slice of [`Spanned`] tokens into a filter expression tree.
 ///
@@ -451,7 +452,9 @@ impl Parser<'_> {
     fn at_id(&self) -> bool {
         matches!(
             self.cur_tok(),
-            Some(Token::Ipv4(..) | Token::Ipv6(_) | Token::Num(_) | Token::Mac(_))
+            Some(
+                Token::Ipv4(..) | Token::Ipv6(_) | Token::Num(_) | Token::Mac(_) | Token::Ident(_)
+            )
         )
     }
 
@@ -947,20 +950,37 @@ impl Parser<'_> {
     }
 
     fn parse_port(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
-        Ok(Primitive::Port {
-            port: self.parse_port_num()?,
-            dir,
-            proto,
-        })
+        let (port, service) = self.parse_port_num()?;
+        let proto = self.service_proto(proto, service)?;
+        Ok(Primitive::Port { port, dir, proto })
     }
 
     fn parse_portrange(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
-        let lo = self.parse_port_num()?;
-        // A single port is a range of one, as in libpcap.
-        let hi = match self.eat(&Token::Minus) {
-            true => self.parse_port_num()?,
-            false => lo,
+        let ((lo, lo_service), (hi, hi_service)) = match self.cur_tok() {
+            // `http-https` is one token. libpcap splits at the first `-`, so
+            // `ftp-data` is no service here but a range from `ftp` to `data`.
+            Some(Token::Ident(range)) if range.contains('-') => {
+                let (lo, hi) = range.split_once('-').expect("a `-`");
+                let bounds = (self.service(lo)?, self.service(hi)?);
+                self.advance();
+                bounds
+            }
+            tok => {
+                let is_name = matches!(tok, Some(Token::Ident(_)));
+                let lo = self.parse_port_num()?;
+                match self.eat(&Token::Minus) {
+                    true => (lo, self.parse_port_num()?),
+                    false if is_name => {
+                        return Err(self.err("expected '-' after a service name in 'portrange'"))
+                    }
+                    // A single port is a range of one, as in libpcap.
+                    false => (lo, lo),
+                }
+            }
         };
+        // Services on different protocols leave the range on any.
+        let service = lo_service.filter(|_| lo_service == hi_service);
+        let proto = self.service_proto(proto, service)?;
         // libpcap swaps reversed bounds: `portrange 100-50` is `50-100`.
         let (lo, hi) = if lo > hi { (hi, lo) } else { (lo, hi) };
         Ok(Primitive::PortRange { lo, hi, dir, proto })
@@ -1303,7 +1323,34 @@ impl Parser<'_> {
         self.parse_num("integer", u32::MAX)
     }
 
-    fn parse_port_num(&mut self) -> Result<u16> {
-        self.parse_num("port number", u16::MAX)
+    /// Parse a port number or service name; see [`Self::service`].
+    fn parse_port_num(&mut self) -> Result<(u16, Option<Proto>)> {
+        if let Some(Token::Ident(name)) = self.cur_tok() {
+            let service = self.service(name)?;
+            self.advance();
+            return Ok(service);
+        }
+        Ok((self.parse_num("port number", u16::MAX)?, None))
+    }
+
+    /// The port of a service, and its protocol if it has only one.
+    fn service(&self, name: &str) -> Result<(u16, Option<Proto>)> {
+        services::lookup(name).ok_or_else(|| self.err(format!("unknown port '{name}'")))
+    }
+
+    /// The protocol of a port primitive: the one written, else the service's.
+    /// It is an error if they differ, as in `udp port http`.
+    fn service_proto(
+        &self,
+        written: Option<Proto>,
+        service: Option<Proto>,
+    ) -> Result<Option<Proto>> {
+        match (written, service) {
+            (Some(w), Some(s)) if w != s => {
+                let msg = format!("the port is a {s:?} service, not {w:?}");
+                Err(self.err(msg.to_lowercase()))
+            }
+            _ => Ok(written.or(service)),
+        }
     }
 }
