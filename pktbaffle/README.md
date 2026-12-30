@@ -145,7 +145,19 @@ portrange 1024-65535      # src or dst in range (TCP, UDP or SCTP)
 tcp portrange 1024-65535  # TCP only
 udp portrange 5000-6000   # UDP only
 src portrange 32768-60999 # source port range
+
+port http                 # by service name: TCP port 80
+port domain               # port 53 (TCP, UDP or SCTP)
+portrange ftp-ssh         # TCP ports 21-22
+portrange 80-https        # ports 80-443
 ```
+
+Service names come from a built-in copy of Debian 12's `/etc/services`, aliases included, and not from the system as in libpcap, so a filter compiles to the same program on every machine. Names a machine adds to its own services file are unknown here (`unknown port '...'`); use the number. Otherwise the rules are libpcap's:
+
+- Names are case-sensitive.
+- A service listed for only one of TCP and UDP matches only that protocol: `port http` is `tcp port 80`, and `udp port http` is an error. One listed for both matches SCTP as well.
+- A `portrange` splits at its first `-` and needs a name or number on both sides. It is limited to one protocol only if both ends are services of that protocol. `portrange ftp-data` is therefore an error, but `port ftp-data` and `portrange 20-ftp-data` work.
+- `pop-3` and `x11-0` to `x11-7` are not recognised, unlike in libpcap; use `pop3` or the number.
 
 ### Protocols
 
@@ -401,6 +413,8 @@ tcp[tcpflags] & tcp-rst != 0          # RST flag
 tcp[tcpflags] & (tcp-syn|tcp-ack) == (tcp-syn|tcp-ack)  # SYN-ACK
 icmp[icmptype] == icmp-echo           # ping request
 icmp[icmptype] == icmp-unreach        # destination unreachable
+icmp6[icmp6type] == icmp6-echo        # IPv6 ping request
+tcp[tcpflags:1] == tcp-syn            # with an explicit size
 ```
 
 ### Named constants
@@ -452,6 +466,40 @@ Named constants expand to their numeric equivalents, making raw byte access more
 | `icmp-tstampreply`    | 14    | Timestamp Reply |
 | `icmp-maskreq`        | 17    | Address Mask Request |
 | `icmp-maskreply`      | 18    | Address Mask Reply |
+
+**ICMPv6 type values (for use with `icmp6[icmp6type] ==`):**
+
+| Name | Value |
+|------|-------|
+| `icmp6-destinationunreach` | 1 |
+| `icmp6-packettoobig` | 2 |
+| `icmp6-timeexceeded` | 3 |
+| `icmp6-parameterproblem` | 4 |
+| `icmp6-echo` | 128 |
+| `icmp6-echoreply` | 129 |
+| `icmp6-multicastlistenerquery` | 130 |
+| `icmp6-multicastlistenerreportv1` | 131 |
+| `icmp6-multicastlistenerdone` | 132 |
+| `icmp6-routersolicit` | 133 |
+| `icmp6-routeradvert` | 134 |
+| `icmp6-neighborsolicit` | 135 |
+| `icmp6-neighboradvert` | 136 |
+| `icmp6-redirect` | 137 |
+| `icmp6-routerrenum` | 138 |
+| `icmp6-nodeinformationquery` | 139 |
+| `icmp6-nodeinformationresponse` | 140 |
+| `icmp6-ineighbordiscoverysolicit` | 141 |
+| `icmp6-ineighbordiscoveryadvert` | 142 |
+| `icmp6-multicastlistenerreportv2` | 143 |
+| `icmp6-homeagentdiscoveryrequest` | 144 |
+| `icmp6-homeagentdiscoveryreply` | 145 |
+| `icmp6-mobileprefixsolicit` | 146 |
+| `icmp6-mobileprefixadvert` | 147 |
+| `icmp6-certpathsolicit` | 148 |
+| `icmp6-certpathadvert` | 149 |
+| `icmp6-multicastrouteradvert` | 151 |
+| `icmp6-multicastroutersolicit` | 152 |
+| `icmp6-multicastrouterterm` | 153 |
 
 ### Combining expressions
 
@@ -782,7 +830,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
-- **Byte-access arithmetic** — constants can be applied to one packet field, on the left of the comparison. Unlike libpcap, arithmetic between two fields (`ip[0] + ip[1] == 3`), on a field on the right, on a constant that comes first (`1 == ip[0]`), and an offset read from the packet (`ip[ip[0]]`) are a `ParseError`; `%` on a field is a `CodegenError`.
+- **Byte-access arithmetic** — constants can be applied to one packet field, on the left of the comparison. Unlike libpcap, arithmetic between two fields (`ip[0] + ip[1] == 3`), on a field on the right, on a constant that comes first (`1 == ip[0]`), and an offset that is not a constant (`ip[ip[0]]`, `ether[len:1]`) are a `ParseError`; `%` on a field is a `CodegenError`.
 - **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).

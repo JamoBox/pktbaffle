@@ -727,6 +727,8 @@ let mut cap = Capture::live("lo").filter("icmp").open()?;
 
 **Receive path:** `recvmsg()` by default, with packet arrival times taken from the kernel's `SO_TIMESTAMP` ancillary data. Opting into [`.ring()`](#zero-copy-ring-buffer-linux) switches to a `TPACKET_V3` mmap ring, which drops the per-packet syscall and copy and takes timestamps from the frame header instead (nanosecond resolution).
 
+**VLAN tags:** the kernel moves the outermost VLAN tag of a received frame from its data to packet metadata. As libpcap does, pkttap puts it back, so `data()` holds the frame as it was on the wire, on both receive paths. The tag counts towards the snaplen and `orig_len()`. The filter runs before that, on the frame without its tag; see [Pre-compiled filters](#pre-compiled-filters).
+
 **Multi-threaded capture:** `FanoutGroup` opens several sockets joined to one `PACKET_FANOUT` group, letting the kernel distribute packets across worker threads with no userspace fan-out layer.
 
 ### macOS

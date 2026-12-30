@@ -12,6 +12,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   length of a packet that a snaplen cut short. `len`, `less` and `greater` use
   it, as in libpcap's `pcap_offline_filter`. `matches` and `vm::run` still use
   the length of the slice, which gave the opposite result for such packets.
+- **Service names in `port` and `portrange`** (#171): `port http`,
+  `tcp port ssh`, `portrange 80-https`. They come from a built-in table and not
+  the system's services file, so filters compile the same everywhere. As in
+  libpcap 1.10.3, `port http` is TCP only and `udp port http` is an error.
+- **The 29 `icmp6-*` type constants** (#175), such as `icmp6-echo` and
+  `icmp6-neighborsolicit`, can be used wherever a number can.
 
 ### Changed
 
@@ -24,6 +30,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A named offset can be followed directly by a size** (#166).
+  `tcp[tcpflags:1]` and `icmp[icmptype:1]` were rejected because the lexer
+  took the `:` as part of the name.
 - **`ip multicast` matches every destination from 224.0.0.0 up** (#184), as in
   libpcap. It missed 240.0.0.0/4 and 255.255.255.255.
 - **`ether proto N` looks into the 802.2 LLC header** (#160), as in libpcap. A

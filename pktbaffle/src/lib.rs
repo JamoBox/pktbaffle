@@ -99,6 +99,7 @@ pub mod error;
 mod lexer;
 pub mod optimizer;
 mod parser;
+mod services;
 #[cfg(feature = "vm")]
 pub mod vm;
 

@@ -33,6 +33,13 @@
 //! The ring path carries its own per-frame timestamp in the frame header at
 //! nanosecond resolution and does not consult [`TimestampMode`].
 //!
+//! # VLAN tags
+//!
+//! The kernel moves the outermost VLAN tag of a frame from its data to packet
+//! metadata: the `PACKET_AUXDATA` control message, or the ring's frame header.
+//! As libpcap does, [`packet_ref`] puts it back in place, for which both paths
+//! keep [`VLAN_TAG_LEN`] spare bytes in front of each frame.
+//!
 //! # Injection
 //!
 //! [`LinuxInjector`] is the transmit side: a separate, receive-nothing
@@ -61,6 +68,8 @@ pub(super) const SOL_PACKET: libc::c_int = 263;
 /// Selects the ring ABI version; the ring backend sets it to `TPACKET_V3`.
 pub(super) const PACKET_VERSION: libc::c_int = 10;
 const PACKET_STATISTICS: libc::c_int = 6;
+/// Delivers a [`TpacketAuxdata`] with each packet as ancillary data.
+const PACKET_AUXDATA: libc::c_int = 8;
 const PACKET_FANOUT: libc::c_int = 18;
 const SIOCGIFINDEX: libc::c_ulong = 0x8933;
 
@@ -85,6 +94,67 @@ const SCM_TIMESTAMPING: libc::c_int = SO_TIMESTAMPING;
 struct TpacketStats {
     tp_packets: u32,
     tp_drops: u32,
+}
+
+/// `struct tpacket_auxdata`, as returned in `PACKET_AUXDATA` ancillary data.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TpacketAuxdata {
+    tp_status: u32,
+    tp_len: u32,
+    tp_snaplen: u32,
+    tp_mac: u16,
+    tp_net: u16,
+    tp_vlan_tci: u16,
+    tp_vlan_tpid: u16,
+}
+
+/// `TP_STATUS_VLAN_VALID`: the packet has a tag in its metadata.
+const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
+/// Bytes of a VLAN tag: its TPID and TCI.
+pub(super) const VLAN_TAG_LEN: usize = 4;
+/// Offset of the outermost tag in an Ethernet frame: after both addresses.
+const VLAN_OFFSET: usize = 12;
+
+/// The tag described by a packet's metadata, as it was on the wire.
+///
+/// Kernels before 3.0 don't set the status flag, and those before 3.14 don't
+/// report the TPID.
+pub(super) fn vlan_tag(status: u32, tci: u16, tpid: u16) -> Option<[u8; VLAN_TAG_LEN]> {
+    if tci == 0 && status & TP_STATUS_VLAN_VALID == 0 {
+        return None;
+    }
+    let [a, b] = if tpid == 0 { 0x8100 } else { tpid }.to_be_bytes();
+    let [c, d] = tci.to_be_bytes();
+    Some([a, b, c, d])
+}
+
+/// The packet in `buf`: [`VLAN_TAG_LEN`] spare bytes, then the frame as the
+/// kernel stored it, into which `vlan` is put back.
+///
+/// As in libpcap, the tag counts towards both `snaplen` and the original length.
+pub(super) fn packet_ref(
+    buf: &mut [u8],
+    vlan: Option<[u8; VLAN_TAG_LEN]>,
+    snaplen: usize,
+    (ts_sec, ts_nsec): (u64, u32),
+    mut orig_len: u32,
+    link_type: LinkType,
+) -> PacketRef<'_> {
+    const TAG_END: usize = VLAN_OFFSET + VLAN_TAG_LEN;
+    let mut start = VLAN_TAG_LEN;
+    if let Some(tag) = vlan {
+        if link_type == LinkType::Ethernet && buf.len() >= TAG_END {
+            // Moving the two addresses is cheaper than moving all that follows.
+            buf.copy_within(VLAN_TAG_LEN..TAG_END, 0);
+            buf[VLAN_OFFSET..TAG_END].copy_from_slice(&tag);
+            start = 0;
+            orig_len += VLAN_TAG_LEN as u32;
+        }
+    }
+    let data = &buf[start..];
+    let data = &data[..data.len().min(snaplen)];
+    PacketRef::new(data, ts_sec, ts_nsec, orig_len, link_type)
 }
 
 fn arphrd_to_link_type(arphrd: u32) -> LinkType {
@@ -124,6 +194,7 @@ struct CmsgBuf([u8; 128]);
 /// `scm_timestamping` as returned in `SCM_TIMESTAMPING` ancillary data.
 /// Contains three `timespec` values (software, deprecated hw-transformed, raw hw).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ScmTimestamping {
     /// Software timestamp (kernel receive queue).
     ts_sw: libc::timespec,
@@ -139,7 +210,7 @@ struct ScmTimestamping {
 /// per packet; they differ in how the frame gets there.
 enum Rx {
     /// `recvmsg()` into a reusable heap buffer: one syscall and one
-    /// kernel→userspace copy per packet.
+    /// kernel→userspace copy per packet. Packets start at [`VLAN_TAG_LEN`].
     Recv { buf: Vec<u8> },
     /// A `TPACKET_V3` mmap ring the kernel writes frames into directly.
     Ring(Ring),
@@ -212,8 +283,10 @@ impl LinuxLive {
                         setsockopt(fd.as_raw_fd(), SOL_SOCKET, SO_TIMESTAMPING, &flags)?;
                     }
                 }
+                let one: libc::c_int = 1;
+                setsockopt(fd.as_raw_fd(), SOL_PACKET, PACKET_AUXDATA, &one)?;
                 Rx::Recv {
-                    buf: vec![0u8; snaplen.max(65535)],
+                    buf: vec![0u8; VLAN_TAG_LEN + snaplen.max(65535)],
                 }
             }
         };
@@ -354,15 +427,16 @@ fn recv_packet<'a>(
     link_type: LinkType,
     timestamp_mode: TimestampMode,
 ) -> Result<Option<PacketRef<'a>>> {
+    let frame = &mut buf[VLAN_TAG_LEN..];
     let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: buf.len(),
+        iov_base: frame.as_mut_ptr() as *mut libc::c_void,
+        iov_len: frame.len(),
     };
-    // 128 bytes is always enough for a single cmsghdr plus either a
-    // `timespec` (SCM_TIMESTAMPNS) or an `scm_timestamping` (3×
-    // `timespec`, SCM_TIMESTAMPING). `cmsghdr` requires 8-byte alignment
-    // (it holds a `size_t` length field); a plain `[u8; 128]` only
-    // guarantees 1-byte alignment, and CMSG_FIRSTHDR/CMSG_DATA hand back
+    // 128 bytes is always enough for a cmsghdr plus either a `timespec`
+    // (SCM_TIMESTAMPNS) or an `scm_timestamping` (3× `timespec`,
+    // SCM_TIMESTAMPING), and another with a `TpacketAuxdata`.
+    // `cmsghdr` requires 8-byte alignment (it holds a `size_t` length field); a
+    // plain `[u8; 128]` only guarantees 1-byte alignment, and CMSG_FIRSTHDR/CMSG_DATA hand back
     // pointers into this buffer without re-aligning them. On an unlucky
     // stack layout that produced a misaligned `cmsghdr` read here, which
     // is undefined behavior and aborts under Rust's runtime alignment
@@ -385,22 +459,41 @@ fn recv_packet<'a>(
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let orig_len = n as u32;
-    let n = n.min(snaplen);
-
-    // Extract timestamp from ancillary data.
-    let (ts_sec, ts_nsec) = extract_timestamp(&mhdr, timestamp_mode);
+    let n = n as usize;
+    let vlan = find_cmsg::<TpacketAuxdata>(&mhdr, SOL_PACKET, PACKET_AUXDATA)
+        .and_then(|aux| vlan_tag(aux.tp_status, aux.tp_vlan_tci, aux.tp_vlan_tpid));
 
     // Zero-copy: borrow the receive buffer rather than allocating. The
     // kernel→userspace copy recvmsg performs is what the TPACKET_V3 ring path
     // avoids.
-    Ok(Some(PacketRef::new(
-        &buf[..n],
-        ts_sec,
-        ts_nsec,
-        orig_len,
+    Ok(Some(packet_ref(
+        &mut buf[..VLAN_TAG_LEN + n],
+        vlan,
+        snaplen,
+        extract_timestamp(&mhdr, timestamp_mode),
+        n as u32,
         link_type,
     )))
+}
+
+/// The payload of the first control message of type `level`/`ty`, which must
+/// have the C layout `T`.
+fn find_cmsg<T: Copy>(mhdr: &libc::msghdr, level: libc::c_int, ty: libc::c_int) -> Option<T> {
+    // SAFETY: we only read control messages within the buffer we provided and
+    // that the kernel has filled; all pointer arithmetic uses the CMSG_* macros,
+    // and a payload shorter than `T` is skipped.
+    unsafe {
+        let min_len = libc::CMSG_LEN(std::mem::size_of::<T>() as libc::c_uint) as usize;
+        let mut cmsg = libc::CMSG_FIRSTHDR(mhdr);
+        while !cmsg.is_null() {
+            let hdr = &*cmsg;
+            if hdr.cmsg_level == level && hdr.cmsg_type == ty && hdr.cmsg_len as usize >= min_len {
+                return Some(std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const T));
+            }
+            cmsg = libc::CMSG_NXTHDR(mhdr, cmsg);
+        }
+    }
+    None
 }
 
 /// Extract a (seconds, nanoseconds) timestamp from `recvmsg()` ancillary data.
@@ -414,40 +507,21 @@ fn recv_packet<'a>(
 /// to `SystemTime::now()` as a last resort — this matches the pre-#88 behaviour
 /// and is safe even on paths that should never reach it.
 fn extract_timestamp(mhdr: &libc::msghdr, mode: TimestampMode) -> (u64, u32) {
-    // SAFETY: we only read cmsg headers within the buffer we provided and that
-    // the kernel has filled; all pointer arithmetic uses the CMSG_* macros.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(mhdr);
-        while !cmsg.is_null() {
-            let level = (*cmsg).cmsg_level;
-            let ty = (*cmsg).cmsg_type;
-
-            if level == SOL_SOCKET {
-                match mode {
-                    TimestampMode::Software if ty == SCM_TIMESTAMPNS => {
-                        // SCM_TIMESTAMPNS delivers a single timespec.
-                        let data = libc::CMSG_DATA(cmsg) as *const libc::timespec;
-                        let ts = std::ptr::read_unaligned(data);
-                        return timespec_to_pair(ts);
-                    }
-                    TimestampMode::Hardware if ty == SCM_TIMESTAMPING => {
-                        // SCM_TIMESTAMPING delivers ScmTimestamping (3 × timespec).
-                        let data = libc::CMSG_DATA(cmsg) as *const ScmTimestamping;
-                        let scts = std::ptr::read_unaligned(data);
-                        // Prefer raw hardware timestamp; fall back to software.
-                        let ts = if scts.ts_hw_raw.tv_sec != 0 || scts.ts_hw_raw.tv_nsec != 0 {
-                            scts.ts_hw_raw
-                        } else {
-                            scts.ts_sw
-                        };
-                        return timespec_to_pair(ts);
-                    }
-                    _ => {}
+    let ts = match mode {
+        TimestampMode::Software => find_cmsg(mhdr, SOL_SOCKET, SCM_TIMESTAMPNS),
+        TimestampMode::Hardware => {
+            find_cmsg::<ScmTimestamping>(mhdr, SOL_SOCKET, SCM_TIMESTAMPING).map(|scts| {
+                // Prefer raw hardware timestamp; fall back to software.
+                if scts.ts_hw_raw.tv_sec != 0 || scts.ts_hw_raw.tv_nsec != 0 {
+                    scts.ts_hw_raw
+                } else {
+                    scts.ts_sw
                 }
-            }
-
-            cmsg = libc::CMSG_NXTHDR(mhdr, cmsg);
+            })
         }
+    };
+    if let Some(ts) = ts {
+        return timespec_to_pair(ts);
     }
 
     // Fallback: no matching cmsg found. This should not happen when the socket
@@ -630,6 +704,36 @@ mod tests {
             buf.0.as_ptr() as usize % std::mem::align_of::<libc::cmsghdr>(),
             0
         );
+    }
+
+    #[test]
+    fn vlan_tag_reads_the_metadata() {
+        const VALID: u32 = TP_STATUS_VLAN_VALID;
+        for (status, tci, tpid, want) in [
+            (0, 0, 0, None),
+            (!VALID, 0, 0, None),
+            (VALID, 0, 0x8100, Some([0x81, 0, 0, 0])),
+            (VALID, 0x2064, 0x88a8, Some([0x88, 0xa8, 0x20, 0x64])),
+            // Old kernels: no flag, no TPID.
+            (0, 0x2064, 0, Some([0x81, 0, 0x20, 0x64])),
+        ] {
+            assert_eq!(vlan_tag(status, tci, tpid), want, "{status:#x} {tci:#x}");
+        }
+    }
+
+    #[test]
+    fn tag_is_only_restored_to_ethernet_with_both_addresses() {
+        let tag = Some([0x81, 0, 0, 1]);
+        for (len, link_type, want_len) in [
+            (11, LinkType::Ethernet, 11),
+            (12, LinkType::Ethernet, 16),
+            (12, LinkType::RawIp, 12),
+        ] {
+            let mut buf = vec![7; VLAN_TAG_LEN + len];
+            let pkt = packet_ref(&mut buf, tag, 65535, (0, 0), len as u32, link_type);
+            assert_eq!(pkt.data().len(), want_len);
+            assert_eq!(pkt.orig_len(), want_len as u32);
+        }
     }
 
     #[test]
