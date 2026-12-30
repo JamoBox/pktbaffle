@@ -839,16 +839,30 @@ fn ip_broadcast_rejects_unicast_dst() {
 
 // ── ip multicast ─────────────────────────────────────────────────────────────
 
+/// Any destination from 224.0.0.0 up, with class E and the limited broadcast
+/// (#184). Verdicts from libpcap 1.10.3, the same on all three link types.
 #[test]
-fn ip_multicast_matches_class_d() {
-    // 224.0.0.0/4 = IPv4 multicast range
-    let pkt = tcp(IP_A, [224, 0, 0, 1], 1234, 80);
-    assert!(run_filter("ip multicast", &pkt));
-}
-
-#[test]
-fn ip_multicast_rejects_unicast() {
-    assert!(!run_filter("ip multicast", &tcp(IP_A, IP_B, 1234, 80)));
+fn ip_multicast_has_libpcap_verdicts() {
+    let ip = |dst| tcp(IP_A, dst, 1234, 80);
+    let mut ip6 = vec![0xff; 14 + 40];
+    ip6[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
+    let frames = [
+        ip([224, 0, 0, 1]),
+        ip([239, 255, 255, 250]),
+        ip([240, 0, 0, 1]),
+        ip([255; 4]),
+        ip([223, 255, 255, 255]),
+        ip([10, 0, 0, 1]),
+        ip6,
+        // Only the first byte of the address is read.
+        ip([224, 0, 0, 1])[..31].to_vec(),
+    ];
+    let table = [
+        ("ip multicast", [1, 1, 1, 1, 0, 0, 0, 1]),
+        ("not ip multicast", [0, 0, 0, 0, 1, 1, 1, 0]),
+        ("ip multicast or ip6 multicast", [1, 1, 1, 1, 0, 0, 1, 1]),
+    ];
+    check_verdicts(ALL_LINKS, &table, &frames);
 }
 
 // ── IPv6 host filters ─────────────────────────────────────────────────────────
@@ -1240,9 +1254,10 @@ fn octal_ip_proto_ether_proto_vlan_and_len() {
     assert!(run_filter("ip proto 017", &proto15));
     assert!(!run_filter("ip proto 017", &tcp(IP_A, IP_B, 1234, 80)));
 
-    let mut etype40 = tcp(IP_A, IP_B, 1234, 80);
-    etype40[12..14].copy_from_slice(&[0x00, 0x40]);
-    assert!(run_filter("ether proto 0100", &etype40));
+    // 0100 is 64, an LLC SAP (#160).
+    let mut dsap40 = tcp(IP_A, IP_B, 1234, 80);
+    dsap40[12..15].copy_from_slice(&[0x00, 0x28, 0x40]);
+    assert!(run_filter("ether proto 0100", &dsap40));
     assert!(!run_filter("ether proto 0100", &tcp(IP_A, IP_B, 1234, 80)));
 
     assert!(run_filter(
@@ -1674,16 +1689,11 @@ fn encapsulation_has_libpcap_verdicts() {
 }
 
 /// libpcap 1.10.3 gives a cooked capture the same shift for `pppoes`. It has
-/// no `vlan` or `mpls` there; pktbaffle takes the tag or label from the data.
+/// no `vlan` or `mpls` there (#181).
 #[test]
 fn encapsulation_on_linux_sll() {
     let frames = encap_frames();
-    for filter in [
-        "pppoes and ip",
-        "pppoes 0x27 and tcp port 80",
-        "vlan and vlan and ip",
-        "mpls 100 and tcp",
-    ] {
+    for filter in ["pppoes and ip", "pppoes 0x27 and tcp port 80"] {
         let (_, row) = ENCAP_VERDICTS.iter().find(|r| r.0 == filter).unwrap();
         let frames: Vec<_> = frames
             .iter()
@@ -1874,7 +1884,7 @@ fn linux_live_differs_only_where_metadata_is_needed() {
         ("tcp port 80 or arp", LinkType::Ethernet),
         ("pppoes and ip", LinkType::Ethernet),
         ("tcp port 80", LinkType::RawIp),
-        ("vlan 100 and ip", LinkType::LinuxSll),
+        ("pppoes and ip", LinkType::LinuxSll),
         ("inbound and tcp", LinkType::LinuxSll),
     ] {
         let (live, file) = both(filter, link);
@@ -2344,6 +2354,15 @@ fn list(n: u32, op: &str, term: impl Fn(u32) -> String) -> String {
     terms.join(&format!(" {op} "))
 }
 
+/// An Ethernet frame as `link` has it.
+fn reframe(link: LinkType, frame: &[u8]) -> Vec<u8> {
+    match link {
+        LinkType::Ethernet => frame.to_vec(),
+        LinkType::RawIp => frame[14..].to_vec(),
+        LinkType::LinuxSll => [&[0; 14], &frame[12..]].concat(),
+    }
+}
+
 /// Every jump of `filter` stays inside the program, and it gives each Ethernet
 /// frame, re-framed for the link type, the stated verdict.
 fn check_list(links: &[LinkType], filter: &str, frames: &[(Vec<u8>, bool)]) {
@@ -2360,12 +2379,7 @@ fn check_list(links: &[LinkType], filter: &str, frames: &[(Vec<u8>, bool)]) {
             assert!(i + far < insns.len(), "insn {i}");
         }
         for (n, (frame, want)) in frames.iter().enumerate() {
-            let pkt = match link {
-                LinkType::Ethernet => frame.clone(),
-                LinkType::RawIp => frame[14..].to_vec(),
-                LinkType::LinuxSll => [&[0; 14], &frame[12..]].concat(),
-            };
-            let got = pktbaffle::vm::run(insns, &pkt);
+            let got = pktbaffle::vm::run(insns, &reframe(link, frame));
             assert_eq!(got, *want, "{link:?} frame {n}: {filter:.60}");
         }
     }
@@ -2506,8 +2520,8 @@ fn long_lists_that_only_overflow_before_optimization() {
 
 // ── A qualified primitive is one operand of `not` (#136) ─────────────────────
 
-/// Each filter gives `frames` the verdicts of its row (1 = match): classic on
-/// `links`, eBPF on Ethernet.
+/// Each filter gives `frames` the verdicts of its row (1 = match) on `links`,
+/// for both targets.
 fn check_verdicts<const N: usize>(
     links: &[LinkType],
     table: &[(&str, [u8; N])],
@@ -2518,12 +2532,14 @@ fn check_verdicts<const N: usize>(
     for (filter, want) in table {
         let frames: Vec<_> = frames.iter().cloned().zip(want.map(|w| w == 1)).collect();
         check_list(links, filter, &frames);
-        let prog = compile(filter, LinkType::Ethernet, Target::Extended).unwrap();
-        let insns = prog.as_extended().unwrap().instructions();
-        for (n, (frame, want)) in frames.iter().enumerate() {
-            for host in [Endian::Little, Endian::Big] {
-                let got = run_ebpf(insns, frame, host) == Ok(Verdict::Match);
-                assert_eq!(got, *want, "eBPF {host:?} frame {n}: {filter}");
+        for &link in links {
+            let prog = compile(filter, link, Target::Extended).unwrap();
+            let insns = prog.as_extended().unwrap().instructions();
+            for (n, (frame, want)) in frames.iter().enumerate() {
+                for host in [Endian::Little, Endian::Big] {
+                    let got = run_ebpf(insns, &reframe(link, frame), host) == Ok(Verdict::Match);
+                    assert_eq!(got, *want, "eBPF {link:?} {host:?} frame {n}: {filter}");
+                }
             }
         }
     }
@@ -3289,6 +3305,158 @@ fn len_of_a_truncated_packet_is_the_wire_length() {
             // Without the wire length, it is a 60-byte packet.
             assert_eq!(prog.matches(&pkt), !want, "{filter} {link:?}");
         }
+    }
+}
+
+// ── `ether proto` numbers in an 802.2 LLC header (#160) ──────────────────────
+
+/// Verdicts of libpcap 1.10.3 (`pcap_compile` + `bpf_filter`) on DLT_EN10MB and
+/// on DLT_LINUX_SLL, for the frames of [`ether_proto_looks_into_llc`].
+type LlcRow = (&'static str, [u8; 16], [u8; 16]);
+#[rustfmt::skip]
+const LLC_VERDICTS: &[LlcRow] = &[
+    (
+        "ether proto 0x42",
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+    ),
+    (
+        "not ether proto 0x42",
+        [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1],
+        [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1],
+    ),
+    (
+        "ether proto 0100",
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ether proto 1",
+        [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ether proto 1500",
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ether proto 0xfe",
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ether proto 0xe0",
+        [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1],
+    ),
+    (
+        "ether proto 0x809b",
+        [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ether proto 0x80f3",
+        [0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ether proto 0x5dd",
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+    ),
+    (
+        "ether proto 0x8137",
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ether proto 0x42 or 0xfe",
+        [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+        [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+    ),
+    (
+        "not ether proto 0xe0 and not ether proto 0x809b",
+        [1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],
+        [1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0],
+    ),
+    (
+        "ether proto 0x42 or ether proto 0x809b",
+        [1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0],
+        [1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0],
+    ),
+];
+
+/// Up to 1500 the number is an LLC SAP, not an ethertype, and AppleTalk, its
+/// ARP and IPX are looked for in SNAP too.
+#[test]
+fn ether_proto_looks_into_llc() {
+    for link in [LinkType::Ethernet, LinkType::LinuxSll] {
+        // The field before the LLC header: a length or, on a cooked capture, a
+        // number for each kind of frame.
+        let sll = link == LinkType::LinuxSll;
+        let llc = |len: u16| if sll { 4 } else { len };
+        let frame = |field: u16, payload: &[u8]| {
+            [&[0; 12][..], &field.to_be_bytes(), payload, &[0; 12]].concat()
+        };
+        let cut = |payload: &[u8]| [&[0; 12][..], &llc(5).to_be_bytes(), payload].concat();
+        let frames = [
+            frame(llc(5), &[0x42, 0x42, 3]),
+            frame(llc(0x42), &[0x43, 0x43, 3]),
+            frame(0x42, &[1, 2, 3]),
+            frame(llc(5), &[0xfe, 0xfe, 3]),
+            frame(llc(5), &[0xfe, 0x06, 3]),
+            frame(llc(20), &[0xaa, 0xaa, 3, 0, 0, 0, 0x80, 0xf3]),
+            frame(llc(20), &[0xaa, 0xaa, 3, 8, 0, 7, 0x80, 0x9b]),
+            frame(llc(20), &[0xaa, 0xaa, 3, 0, 0, 0, 0x81, 0x37]),
+            frame(0x809b, &[]),
+            frame(0x80f3, &[]),
+            frame(0x8137, &[]),
+            frame(llc(5), &[0xe0, 0xe0, 3]),
+            frame(if sll { 1 } else { 1500 }, &[0xff, 0xff]), // IPX without LLC
+            frame(1501, &[0x42, 0x42, 3]),
+            cut(&[0x42]),
+            cut(&[0xe0]),
+        ];
+        for &(filter, ethernet, cooked) in LLC_VERDICTS {
+            let want = if sll { cooked } else { ethernet };
+            check_verdicts(&[link], &[(filter, want)], &frames);
+        }
+    }
+}
+
+/// An LLC number says nothing about the ethertype, so nothing that follows can
+/// skip its own check. libpcap 1.10.3 has the same length for each number.
+#[test]
+fn ether_proto_llc_program_lengths() {
+    for (n, ethernet, cooked) in [
+        ("0", 6, 6),
+        ("6", 6, 6),
+        ("0x42", 6, 6),
+        ("0xfe", 6, 6),
+        ("1500", 6, 6),
+        ("0xe0", 13, 12),
+        ("0x809b", 9, 9),
+        ("0x80f3", 9, 9),
+        ("0x5dd", 4, 4),
+        ("0x0800", 4, 4),
+    ] {
+        for (link, want) in [(LinkType::Ethernet, ethernet), (LinkType::LinuxSll, cooked)] {
+            let filter = format!("ether proto {n}");
+            let prog = compile(&filter, link, Target::Classic).unwrap();
+            assert_eq!(prog.instructions().len(), want, "{filter} {link:?}");
+        }
+    }
+    // The frame is IPv4 only in the first of these.
+    let [ip, stp] = [[0x08, 0x00], [0x00, 0x26]].map(|field| {
+        let mut frame = udp(IP_A, IP_B, 1234, 53);
+        frame[12..14].copy_from_slice(&field);
+        frame
+    });
+    for filter in ["ether proto 0x45 or udp", "udp or ether proto 0x45"] {
+        assert!(run_filter(filter, &ip) && run_filter(filter, &stp));
+        let both = format!("({filter}) and udp");
+        assert!(run_filter(&both, &ip) && !run_filter(&both, &stp));
     }
 }
 
