@@ -26,7 +26,7 @@
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::linux::{setsockopt, PACKET_VERSION, SOL_PACKET};
+use super::linux::{packet_ref, setsockopt, vlan_tag, PACKET_VERSION, SOL_PACKET, VLAN_TAG_LEN};
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
 use crate::ring::RingConfig;
@@ -35,6 +35,8 @@ use crate::ring::RingConfig;
 
 /// `PACKET_RX_RING` — allocates the ring (`man 7 packet`).
 const PACKET_RX_RING: libc::c_int = 5;
+/// `PACKET_RESERVE` — spare bytes to keep in front of each frame.
+const PACKET_RESERVE: libc::c_int = 12;
 /// `TPACKET_V3`, the value written to `PACKET_VERSION`.
 const TPACKET_V3: libc::c_int = 2;
 /// `TP_STATUS_USER`: the kernel has finished with this block.
@@ -112,9 +114,10 @@ struct Tpacket3Hdr {
     /// Offset from this header to the link-layer header.
     tp_mac: u16,
     tp_net: u16,
-    // `union tpacket_hdr_variant1` (rxhash / VLAN) plus tail padding. Never
-    // read, but they are part of the struct's size, which TPACKET3_HDRLEN —
-    // and therefore the kernel's minimum frame size — is derived from.
+    // `union tpacket_hdr_variant1` (rxhash / VLAN) plus tail padding. Only the
+    // VLAN fields are read, but all are part of the struct's size, which
+    // TPACKET3_HDRLEN — and therefore the kernel's minimum frame size — is
+    // derived from.
     hv1_rxhash: u32,
     hv1_vlan_tci: u32,
     hv1_vlan_tpid: u16,
@@ -165,8 +168,10 @@ fn ring_geometry(cfg: &RingConfig, snaplen: usize, page_size: usize) -> Result<G
         return Err(Error::Platform("ring block_size must be non-zero".into()));
     }
 
-    // One frame must hold the captured bytes plus the frame header.
-    let frame_size = tpacket_align(snaplen.saturating_add(tpacket3_hdrlen())).max(MIN_FRAME_SIZE);
+    // One frame must hold the captured bytes plus the frame header and the
+    // room for a VLAN tag.
+    let frame_size =
+        tpacket_align(snaplen.saturating_add(tpacket3_hdrlen() + VLAN_TAG_LEN)).max(MIN_FRAME_SIZE);
 
     // Blocks are page-aligned and hold at least one whole frame.
     let block_size = round_up(cfg.block_size.max(frame_size), page_size);
@@ -224,8 +229,10 @@ fn page_size() -> usize {
 struct FrameMeta {
     /// Offset of the packet bytes, relative to the start of the block.
     offset: usize,
-    /// Number of bytes available at `offset`, already clamped to snaplen.
+    /// Number of bytes stored at `offset`, which may exceed the snaplen.
     len: usize,
+    /// The VLAN tag that the kernel took out of the frame.
+    vlan: Option<[u8; VLAN_TAG_LEN]>,
     ts_sec: u64,
     ts_nsec: u32,
     orig_len: u32,
@@ -248,12 +255,13 @@ fn parse_block_desc(block: &[u8]) -> Option<TpacketBlockDesc> {
 ///
 /// Returns the frame's index metadata and the offset of the next frame, which
 /// is `None` for the last frame in the block (`tp_next_offset == 0`). Yields
-/// `None` when the header or its payload would run past the end of the block —
-/// a malformed block, which the caller handles by releasing it.
+/// `None` when the header or its payload would run past the end of the block, or
+/// the payload overlaps the header — a malformed block, which the caller handles
+/// by releasing it.
 ///
 /// Pure and side-effect-free so the walk can be exercised against a synthetic
 /// block in unit tests.
-fn parse_frame(block: &[u8], offset: usize, snaplen: usize) -> Option<(FrameMeta, Option<usize>)> {
+fn parse_frame(block: &[u8], offset: usize) -> Option<(FrameMeta, Option<usize>)> {
     let hdr_size = std::mem::size_of::<Tpacket3Hdr>();
     if offset.checked_add(hdr_size)? > block.len() {
         return None;
@@ -264,7 +272,8 @@ fn parse_frame(block: &[u8], offset: usize, snaplen: usize) -> Option<(FrameMeta
 
     let data_start = offset.checked_add(hdr.tp_mac as usize)?;
     let stored = hdr.tp_snaplen as usize;
-    if data_start.checked_add(stored)? > block.len() {
+    // The first condition also ensures that there is room for a VLAN tag.
+    if (hdr.tp_mac as usize) < hdr_size || data_start.checked_add(stored)? > block.len() {
         return None;
     }
 
@@ -276,9 +285,8 @@ fn parse_frame(block: &[u8], offset: usize, snaplen: usize) -> Option<(FrameMeta
     Some((
         FrameMeta {
             offset: data_start,
-            // The kernel sizes frames from the on-wire packet, so apply the
-            // requested snaplen here — matching the `recvmsg` path.
-            len: stored.min(snaplen),
+            len: stored,
+            vlan: vlan_tag(hdr.tp_status, hdr.hv1_vlan_tci as u16, hdr.hv1_vlan_tpid),
             ts_sec: hdr.tp_sec as u64,
             ts_nsec: hdr.tp_nsec,
             orig_len: hdr.tp_len,
@@ -346,6 +354,13 @@ impl Ring {
             ))
         })?;
 
+        setsockopt(
+            fd,
+            SOL_PACKET,
+            PACKET_RESERVE,
+            &(VLAN_TAG_LEN as libc::c_uint),
+        )?;
+
         let geom = ring_geometry(cfg, snaplen, page_size())?;
         let req = TpacketReq3 {
             tp_block_size: geom.block_size as libc::c_uint,
@@ -409,16 +424,25 @@ impl Ring {
             return Ok(None);
         };
         // SAFETY: `meta.offset .. meta.offset + meta.len` was bounds-checked
-        // against the current block by `parse_frame`, and the block lies within
-        // the mapping. We hold the block (the kernel does not write to a block
-        // marked TP_STATUS_USER until we release it), and the returned borrow
-        // ends at the next `&mut self` call — which is the earliest point the
-        // block can be released.
-        let data = unsafe { std::slice::from_raw_parts(self.map.add(meta.offset), meta.len) };
-        Ok(Some(PacketRef::new(
-            data,
-            meta.ts_sec,
-            meta.ts_nsec,
+        // against the current block by `parse_frame`, as was that the frame's
+        // header, which has been read and is longer than a tag, precedes it; and
+        // the block lies within the mapping. We hold the block (the kernel does
+        // not write to a block marked TP_STATUS_USER until we release it), so
+        // the slice is unique: the returned borrow ends at the next `&mut self`
+        // call — which is the earliest point the block can be released.
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.map.add(meta.offset - VLAN_TAG_LEN),
+                VLAN_TAG_LEN + meta.len,
+            )
+        };
+        // The kernel sizes frames from the on-wire packet, so the snaplen is
+        // applied here, as on the `recvmsg` path.
+        Ok(Some(packet_ref(
+            buf,
+            meta.vlan,
+            self.snaplen,
+            (meta.ts_sec, meta.ts_nsec),
             meta.orig_len,
             link_type,
         )))
@@ -462,7 +486,7 @@ impl Ring {
 
             let block_start = self.cur_block * self.geom.block_size;
             let block = self.block(self.cur_block);
-            let Some((meta, next)) = parse_frame(block, walk.offset, self.snaplen) else {
+            let Some((meta, next)) = parse_frame(block, walk.offset) else {
                 // Malformed block — nothing more can be trusted in it.
                 self.release_block();
                 continue;
@@ -887,7 +911,7 @@ mod tests {
             &[frame(1234, 60, &[0xaa, 0xbb, 0xcc])],
         );
 
-        let (meta, next) = parse_frame(&block, desc_size, 65535).expect("frame");
+        let (meta, next) = parse_frame(&block, desc_size).expect("frame");
         assert_eq!(meta.offset, desc_size + hdr_size);
         assert_eq!(meta.len, 3);
         assert_eq!(
@@ -910,9 +934,9 @@ mod tests {
             &[frame(10, 3, &[1, 2, 3]), frame(20, 5, &[9, 8, 7, 6, 5])],
         );
 
-        let (first, next) = parse_frame(&block, desc_size, 65535).expect("frame 1");
+        let (first, next) = parse_frame(&block, desc_size).expect("frame 1");
         assert_eq!(&block[first.offset..first.offset + first.len], &[1, 2, 3]);
-        let (second, tail) = parse_frame(&block, next.expect("chained"), 65535).expect("frame 2");
+        let (second, tail) = parse_frame(&block, next.expect("chained")).expect("frame 2");
         assert_eq!(
             &block[second.offset..second.offset + second.len],
             &[9, 8, 7, 6, 5],
@@ -923,18 +947,41 @@ mod tests {
 
     #[test]
     fn snaplen_clamps_the_captured_range() {
-        let desc_size = std::mem::size_of::<TpacketBlockDesc>();
         let block = build_block(4096, TP_STATUS_USER, &[frame(0, 1500, &[0xff; 200])]);
-        let (meta, _) = parse_frame(&block, desc_size, 64).expect("frame");
-        assert_eq!(meta.len, 64, "captured bytes clamp to snaplen");
-        assert_eq!(meta.orig_len, 1500, "on-wire length is unaffected");
+        let got = drain(&mut fake_ring(4096, &[block], 64));
+        assert_eq!(got[0].0.len(), 64, "captured bytes clamp to snaplen");
+        assert_eq!(got[0].2, 1500, "on-wire length is unaffected");
+    }
+
+    /// Restoring a tag writes in front of the frame, which must not disturb the
+    /// next one.
+    #[test]
+    fn vlan_tag_in_the_header_is_restored() {
+        let desc_size = std::mem::size_of::<TpacketBlockDesc>();
+        let payload: Vec<u8> = (0..20).collect();
+        let frames = [frame(1, 20, &payload), frame(2, 20, &payload)];
+        let mut block = build_block(4096, TP_STATUS_USER, &frames);
+        block[desc_size + 32..desc_size + 36].copy_from_slice(&0x2064u32.to_ne_bytes());
+        block[desc_size + 36..desc_size + 38].copy_from_slice(&0x88a8u16.to_ne_bytes());
+
+        let got = drain(&mut fake_ring(4096, &[block], 65535));
+        let tagged = [&payload[..12], &[0x88, 0xa8, 0x20, 0x64], &payload[12..]].concat();
+        assert_eq!(got, [(tagged, 1, 24), (payload, 2, 20)]);
+    }
+
+    #[test]
+    fn payload_over_the_header_is_rejected() {
+        let desc_size = std::mem::size_of::<TpacketBlockDesc>();
+        let mut block = build_block(4096, TP_STATUS_USER, &[frame(0, 3, &[1, 2, 3])]);
+        block[desc_size + 24..desc_size + 26].copy_from_slice(&0u16.to_ne_bytes()); // tp_mac
+        assert!(parse_frame(&block, desc_size).is_none());
     }
 
     #[test]
     fn frame_header_past_the_block_is_rejected() {
         let block = build_block(4096, TP_STATUS_USER, &[frame(0, 3, &[1, 2, 3])]);
-        assert!(parse_frame(&block, 4090, 65535).is_none());
-        assert!(parse_frame(&block, usize::MAX - 8, 65535).is_none());
+        assert!(parse_frame(&block, 4090).is_none());
+        assert!(parse_frame(&block, usize::MAX - 8).is_none());
     }
 
     #[test]
@@ -944,7 +991,7 @@ mod tests {
         // Claim a snaplen that runs off the end of the block.
         let snaplen_at = desc_size + 12;
         block[snaplen_at..snaplen_at + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
-        assert!(parse_frame(&block, desc_size, 65535).is_none());
+        assert!(parse_frame(&block, desc_size).is_none());
     }
 
     #[test]
