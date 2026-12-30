@@ -459,6 +459,9 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
                 }
             }
 
+            // Neither, so a `:` is a separator, as in `tcp[tcpflags:1]` (#166).
+            let word = word.split(':').next().unwrap_or(word);
+            pos = start + word.len();
             tokens.push(Spanned {
                 token: keyword_or_ident(word),
                 offset: start,
@@ -658,6 +661,36 @@ fn keyword_or_ident(s: &str) -> Token {
         "icmp-ireqreply" => Token::Num(16),
         "icmp-maskreq" => Token::Num(17),
         "icmp-maskreply" => Token::Num(18),
+        // ICMPv6 type values
+        "icmp6-destinationunreach" => Token::Num(1),
+        "icmp6-packettoobig" => Token::Num(2),
+        "icmp6-timeexceeded" => Token::Num(3),
+        "icmp6-parameterproblem" => Token::Num(4),
+        "icmp6-echo" => Token::Num(128),
+        "icmp6-echoreply" => Token::Num(129),
+        "icmp6-multicastlistenerquery" => Token::Num(130),
+        "icmp6-multicastlistenerreportv1" => Token::Num(131),
+        "icmp6-multicastlistenerdone" => Token::Num(132),
+        "icmp6-routersolicit" => Token::Num(133),
+        "icmp6-routeradvert" => Token::Num(134),
+        "icmp6-neighborsolicit" => Token::Num(135),
+        "icmp6-neighboradvert" => Token::Num(136),
+        "icmp6-redirect" => Token::Num(137),
+        "icmp6-routerrenum" => Token::Num(138),
+        "icmp6-nodeinformationquery" => Token::Num(139),
+        "icmp6-nodeinformationresponse" => Token::Num(140),
+        "icmp6-ineighbordiscoverysolicit" => Token::Num(141),
+        "icmp6-ineighbordiscoveryadvert" => Token::Num(142),
+        "icmp6-multicastlistenerreportv2" => Token::Num(143),
+        "icmp6-homeagentdiscoveryrequest" => Token::Num(144),
+        "icmp6-homeagentdiscoveryreply" => Token::Num(145),
+        "icmp6-mobileprefixsolicit" => Token::Num(146),
+        "icmp6-mobileprefixadvert" => Token::Num(147),
+        "icmp6-certpathsolicit" => Token::Num(148),
+        "icmp6-certpathadvert" => Token::Num(149),
+        "icmp6-multicastrouteradvert" => Token::Num(151),
+        "icmp6-multicastroutersolicit" => Token::Num(152),
+        "icmp6-multicastrouterterm" => Token::Num(153),
         s => Token::Ident(s.to_string()),
     }
 }
@@ -775,6 +808,21 @@ mod tests {
                 .map(|t| t.token)
                 .collect();
             assert_eq!(tokens, [want], "{src:?}");
+        }
+    }
+
+    #[test]
+    fn colon_after_a_name_is_a_separator() {
+        // #166. libpcap 1.10.3 lexes these the same way.
+        let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
+        use Token::{Colon, Num};
+        assert_eq!(toks("tcpflags:1"), [Num(13), Colon, Num(1)]);
+        assert_eq!(toks("tcpflags: 1"), [Num(13), Colon, Num(1)]);
+        assert_eq!(toks("tcp-fin:2"), [Num(1), Colon, Num(2)]);
+        assert_eq!(toks("len:1"), [Token::Len, Colon, Num(1)]);
+        assert_eq!(lex("tcpflags:1").unwrap()[2].offset, 9);
+        for literal in ["fe80::1", "abcd:ef01::1", "aa:bb:cc:dd:ee:ff"] {
+            assert_eq!(toks(literal).len(), 1, "{literal}");
         }
     }
 

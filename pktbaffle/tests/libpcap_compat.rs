@@ -34,7 +34,8 @@
 //! |---------|-----------|-------|
 //! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
 //! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
-//! | `ip[0] = ip[1] + 1`, `ip[0] + ip[1] = 3`, `1 = ip[0]`, `ip[ip[0]] = 0` | `Err(ParseError)` | Arithmetic is limited to constants applied to one field on the left (#169, #152) |
+//! | `ip[0] = ip[1] + 1`, `ip[0] + ip[1] = 3`, `1 = ip[0]`, `ip[ip[0]] = 0`, `ether[len:1] = 0` | `Err(ParseError)` | Arithmetic is limited to constants applied to one field on the left (#169, #152) |
+//! | `port pop-3`, `port x11-0` to `x11-7` | `Err(ParseError)` | `-` before a digit is a minus sign; other service names come from a built-in table |
 //! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
@@ -1307,5 +1308,123 @@ fn ipv6_fragment_header_verdicts() {
                 );
             }
         }
+    }
+}
+
+// ── Named constants and service names (#166, #171, #175) ─────────────────────
+// Every pair compiles to one program in libpcap 1.10.3 too, with Debian 12's
+// /etc/services, and it rejects every filter in the second test.
+
+#[test]
+fn names_compile_like_the_numbers_they_stand_for() {
+    let mut pairs = vec![
+        ("tcp[tcpflags:1] & tcp-syn != 0", "tcp[13] & 2 != 0"),
+        ("tcp[tcpflags:2] = 2", "tcp[13:2] = 2"),
+        ("tcp[tcpflags: 1] = 2", "tcp[13:1] = 2"),
+        ("tcp[tcp-fin:2] = 0", "tcp[1:2] = 0"),
+        ("icmp[icmptype:1] = 8", "icmp[0:1] = 8"),
+        ("icmp[icmptype:icmpcode] = 8", "icmp[0:1] = 8"),
+        ("icmp6[icmp6type:1] = 128", "icmp6[0:1] = 128"),
+        ("ip[icmptype:1] = 0x45", "ip[0:1] = 0x45"),
+        ("icmp6[icmp6type] = icmp6-echo", "icmp6[0] = 128"),
+        ("ip6 proto icmp6-echo", "ip6 proto 128"),
+        ("port icmp6-echo", "port 128"),
+        ("port http", "tcp port 80"),
+        ("port www", "tcp port 80"),
+        ("tcp port ssh", "tcp port 22"),
+        ("src port telnet", "tcp src port 23"),
+        ("port ftp-data", "tcp port 20"),
+        ("port tftp", "udp port 69"),
+        ("port domain", "port 53"),
+        ("udp port domain", "udp port 53"),
+        ("sctp port domain", "sctp port 53"),
+        // The `\` that protocol names take (#170) works here too.
+        (r"port \http", "tcp port 80"),
+        (r"portrange \ssh-telnet", "tcp portrange 22-23"),
+        (r"ip proto \tcp or port http", "ip proto 6 or tcp port 80"),
+        ("port http or https", "tcp port 80 or port 443"),
+        ("port (http or 22)", "tcp port 80 or port 22"),
+        ("port not http", "not tcp port 80"),
+        ("portrange ssh-telnet", "tcp portrange 22-23"),
+        ("portrange telnet-ssh", "tcp portrange 22-23"),
+        ("portrange http-https", "portrange 80-443"),
+        ("portrange tftp-http", "portrange 69-80"),
+        ("udp portrange tftp-http", "udp portrange 69-80"),
+        ("portrange 80-http", "portrange 80"),
+        ("portrange http-80", "portrange 80"),
+        ("udp portrange 80-http", "udp portrange 80"),
+        ("portrange 20-ftp-data", "portrange 20"),
+    ];
+    let icmp6 = [
+        ("len = icmp6-destinationunreach", "len = 1"),
+        ("len = icmp6-packettoobig", "len = 2"),
+        ("len = icmp6-timeexceeded", "len = 3"),
+        ("len = icmp6-parameterproblem", "len = 4"),
+        ("len = icmp6-echo", "len = 128"),
+        ("len = icmp6-echoreply", "len = 129"),
+        ("len = icmp6-multicastlistenerquery", "len = 130"),
+        ("len = icmp6-multicastlistenerreportv1", "len = 131"),
+        ("len = icmp6-multicastlistenerdone", "len = 132"),
+        ("len = icmp6-routersolicit", "len = 133"),
+        ("len = icmp6-routeradvert", "len = 134"),
+        ("len = icmp6-neighborsolicit", "len = 135"),
+        ("len = icmp6-neighboradvert", "len = 136"),
+        ("len = icmp6-redirect", "len = 137"),
+        ("len = icmp6-routerrenum", "len = 138"),
+        ("len = icmp6-nodeinformationquery", "len = 139"),
+        ("len = icmp6-nodeinformationresponse", "len = 140"),
+        ("len = icmp6-ineighbordiscoverysolicit", "len = 141"),
+        ("len = icmp6-ineighbordiscoveryadvert", "len = 142"),
+        ("len = icmp6-multicastlistenerreportv2", "len = 143"),
+        ("len = icmp6-homeagentdiscoveryrequest", "len = 144"),
+        ("len = icmp6-homeagentdiscoveryreply", "len = 145"),
+        ("len = icmp6-mobileprefixsolicit", "len = 146"),
+        ("len = icmp6-mobileprefixadvert", "len = 147"),
+        ("len = icmp6-certpathsolicit", "len = 148"),
+        ("len = icmp6-certpathadvert", "len = 149"),
+        ("len = icmp6-multicastrouteradvert", "len = 151"),
+        ("len = icmp6-multicastroutersolicit", "len = 152"),
+        ("len = icmp6-multicastrouterterm", "len = 153"),
+    ];
+    pairs.extend(icmp6);
+    for (named, number) in pairs {
+        for target in [Target::Classic, Target::Extended] {
+            let [named, number] = [named, number].map(|f| {
+                let prog = compile(f, LinkType::Ethernet, target);
+                format!("{:?}", prog.unwrap_or_else(|e| panic!("{f:?}: {e}")))
+            });
+            assert_eq!(named, number);
+        }
+    }
+}
+
+#[test]
+fn unknown_names_are_rejected() {
+    for (f, why) in [
+        ("udp port http", "the port is a tcp service, not udp"),
+        ("sctp port http", "the port is a tcp service, not sctp"),
+        ("tcp port tftp", "the port is a udp service, not tcp"),
+        ("udp portrange ssh-telnet", "the port is a tcp service"),
+        ("port nosuchservice", "unknown port 'nosuchservice'"),
+        ("port HTTP", "unknown port 'HTTP'"),
+        // Services and protocols are looked up separately.
+        (r"port \tcp", "unknown port 'tcp'"),
+        ("ip proto http", "unknown ip proto 'http'"),
+        ("portrange ssh-nosuch", "unknown port 'nosuch'"),
+        ("portrange ftp-data", "unknown port 'data'"),
+        ("portrange ftp-data-22", "unknown port 'data'"),
+        ("portrange http", "expected '-'"),
+        ("http", "needs a qualifier"),
+        ("tcp or http", "needs a qualifier"),
+        ("host http", "expected IP address"),
+        ("tcp[tcpflags::1] = 2", ""),
+        ("tcp[tcpflags:1:1] = 2", ""),
+        ("len = icmp6-unreach", ""),
+        ("len = icmp6-toobig", ""),
+        ("len = icmp6-paramprob", ""),
+        ("len = icmp6-multicastlistenerreport", ""),
+    ] {
+        let err = try_eth(f).expect_err(f).to_string();
+        assert!(err.contains(why), "{f:?}: {err}");
     }
 }

@@ -16,6 +16,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ip proto \tcp`, `proto \udp`, `ip protochain \tcp`, `ip proto gre`,
   `ether proto \arp`. `ip proto tcp` and `ether proto ip` without the `\` are
   still accepted, which is an extension to libpcap's syntax.
+- **Service names in `port` and `portrange`** (#171): `port http`,
+  `tcp port ssh`, `portrange 80-https`. They come from a built-in table and not
+  the system's services file, so filters compile the same everywhere. As in
+  libpcap 1.10.3, `port http` is TCP only and `udp port http` is an error.
+- **The 29 `icmp6-*` type constants** (#175), such as `icmp6-echo` and
+  `icmp6-neighborsolicit`, can be used wherever a number can.
 
 ### Changed
 
@@ -26,6 +32,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   error, as in libpcap. So do `ether ip`, `ether ip6`, `ether arp` and
   `ether rarp` (write `ether proto \ip`, or `ip`), and a MAC address right after
   `ether` (write `ether host 00:11:22:33:44:55`).
+
+### Fixed
+
+- **A named offset can be followed directly by a size** (#166).
+  `tcp[tcpflags:1]` and `icmp[icmptype:1]` were rejected because the lexer
+  took the `:` as part of the name.
 
 ## [0.3.0] - 2026-12-27
 

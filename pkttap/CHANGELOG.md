@@ -29,6 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A ring's `retire_timeout` above 65,535 ms no longer wraps to a short one.**
   Many kernels store it in 16 bits, so 65,536 ms held packets for only a few
   milliseconds. Longer timeouts now count as 65,535 ms.
+- **Linux live captures deliver VLAN-tagged frames with their tag** (#277), with
+  and without a ring. The kernel moves the outermost tag to packet metadata, and
+  it was left out of the data and of saved files. As in libpcap, it now counts
+  towards the snaplen and `orig_len()`. Code that relied on received frames being
+  untagged now finds the EtherType 4 bytes further on.
 
 ## [0.5.0] - 2026-12-27
 

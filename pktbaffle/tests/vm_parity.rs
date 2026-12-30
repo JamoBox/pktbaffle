@@ -3291,3 +3291,37 @@ fn len_of_a_truncated_packet_is_the_wire_length() {
         }
     }
 }
+
+// ── Named constants and service names (#166, #171, #175) ─────────────────────
+
+/// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`], with Debian 12's
+/// `/etc/services`.
+const NAME_VERDICTS: &[(&str, [u8; 6])] = &[
+    ("port http", [1, 0, 0, 0, 0, 0]),
+    ("not port http", [0, 1, 1, 1, 1, 1]),
+    ("port domain", [0, 0, 0, 1, 0, 0]),
+    ("portrange 80-http", [1, 0, 1, 0, 0, 0]),
+    ("portrange http-www", [1, 0, 0, 0, 0, 0]),
+    ("tcp[tcpflags:1] = tcp-syn", [1, 0, 0, 0, 0, 0]),
+    ("icmp6[icmp6type] = icmp6-echo", [0, 0, 0, 0, 1, 0]),
+    ("icmp6[icmp6type:1] = icmp6-echoreply", [0, 0, 0, 0, 0, 1]),
+];
+
+#[test]
+fn names_have_libpcap_verdicts() {
+    let icmp6 = |ty| {
+        let mut p = eth_ipv6_tcp(IPV6_A, IPV6_B, 0, 0, 0);
+        p[20] = 58;
+        p[54] = ty;
+        p
+    };
+    let frames = [
+        tcp(IP_A, IP_B, 1234, 80),
+        eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, 81, 0x10, 0),
+        eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1234, 80),
+        eth_ipv4_udp(MAC_B, MAC_A, IP_A, IP_B, 1234, 53),
+        icmp6(128),
+        icmp6(129),
+    ];
+    check_verdicts(ALL_LINKS, NAME_VERDICTS, &frames);
+}
