@@ -1,6 +1,6 @@
 //! Every filter in the README's filter-language code blocks must compile.
 
-use pktbaffle::{compile, LinkType, Target};
+use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
 #[test]
 fn readme_filter_examples_compile() {
@@ -10,6 +10,8 @@ fn readme_filter_examples_compile() {
         .skip(1)
         .take_while(|l| !l.starts_with("## "));
     let (mut count, mut failed) = (0, Vec::new());
+    // Only `ip broadcast` needs it.
+    let netmask = [255, 255, 255, 0].into();
     // Filter blocks are the fences with no language; one filter per line.
     while let Some(fence) = lines.find(|l| l.starts_with("```")) {
         let is_filters = fence == "```";
@@ -20,7 +22,9 @@ fn readme_filter_examples_compile() {
             }
             count += 1;
             for target in [Target::Classic, Target::Extended] {
-                if let Err(error) = compile(filter, LinkType::Ethernet, target) {
+                if let Err(error) =
+                    compile_with_netmask(filter, LinkType::Ethernet, target, netmask)
+                {
                     failed.push(format!("{filter:?} ({target:?}): {error:?}"));
                 }
             }

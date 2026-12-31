@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`CaptureBuilder::netmask` and `FanoutGroup::netmask`**
+  ([#159](https://github.com/JamoBox/pktbaffle/issues/159)) give the IPv4 netmask
+  that `ip broadcast` in a filter string needs, as in libpcap. Without one,
+  opening a capture with such a filter is now an error; it matched only
+  255.255.255.255.
+
 ### Fixed
 
 - **Filters on pcapng files use the link type of each packet's interface**

@@ -1,7 +1,7 @@
 //! Abstract syntax tree for libpcap-style filter expressions.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Direction qualifier: which address(es) to test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +149,13 @@ pub enum Primitive {
     EtherProto(u16),
     /// Match Ethernet multicast (bit 0 of destination MAC first byte is set).
     EtherMulticast,
-    /// Match IP broadcast (destination IP == 255.255.255.255).
-    IpBroadcast,
+    /// Match IPv4 broadcast, as in libpcap: a destination whose host bits, those
+    /// not in `netmask`, are all ones or all zeros.
+    ///
+    /// [`parse`](crate::parse) leaves `netmask` at `None`, because the filter
+    /// does not contain it, and [`Expr::set_netmask`] fills it in. Compiling
+    /// `None` or 255.255.255.255, which has no host bits, is an error.
+    IpBroadcast { netmask: Option<Ipv4Addr> },
     /// Match IP multicast (destination IP 224.0.0.0 or above, as in libpcap).
     IpMulticast,
     /// Match IPv6 multicast (first byte of destination IPv6 address == 0xff).
@@ -334,13 +339,8 @@ pub enum Expr {
 impl Drop for Expr {
     fn drop(&mut self) {
         fn take_children(e: &mut Expr, stack: &mut Vec<Expr>) {
-            // A unit-like leaf: replacing a child with it allocates nothing.
-            let mut take = |b: &mut Box<Expr>| {
-                stack.push(std::mem::replace(
-                    &mut **b,
-                    Expr::Primitive(Primitive::IpBroadcast),
-                ))
-            };
+            let mut take =
+                |b: &mut Box<Expr>| stack.push(std::mem::replace(&mut **b, placeholder()));
             match e {
                 Expr::And(l, r) | Expr::Or(l, r) => {
                     take(l);
@@ -362,7 +362,40 @@ impl Drop for Expr {
 
 /// A unit-like leaf: building or replacing a node with it allocates nothing.
 pub(crate) fn placeholder() -> Expr {
-    Expr::Primitive(Primitive::IpBroadcast)
+    Expr::Primitive(Primitive::IpBroadcast { netmask: None })
+}
+
+impl Expr {
+    /// Set the IPv4 netmask of the network the packets come from, which every
+    /// `ip broadcast` in the filter needs. It is the `netmask` argument of
+    /// libpcap's `pcap_compile`, and changes nothing else.
+    ///
+    /// [`compile_with_netmask`](crate::compile_with_netmask) does this for a
+    /// filter string. Use this method with the lower-level entry points, such as
+    /// [`compile_linux_live`](crate::codegen::compile_linux_live).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use pktbaffle::{codegen::compile_linux_live, parse, LinkType};
+    ///
+    /// let mut filter = parse("inbound and ip broadcast")?;
+    /// filter.set_netmask([255, 255, 255, 0].into());
+    /// let prog = compile_linux_live(&filter, LinkType::Ethernet)?;
+    /// # Ok::<(), pktbaffle::Error>(())
+    /// ```
+    pub fn set_netmask(&mut self, netmask: Ipv4Addr) {
+        // An explicit stack, as everywhere: chains are deep trees (#149).
+        let mut stack = vec![self];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::And(l, r) | Expr::Or(l, r) => stack.extend([&mut **l, &mut **r]),
+                Expr::Not(x) => stack.push(x),
+                Expr::Primitive(Primitive::IpBroadcast { netmask: m }) => *m = Some(netmask),
+                Expr::Primitive(_) => {}
+            }
+        }
+    }
 }
 
 /// Clones with an explicit stack (#229): each entry pairs a source node with

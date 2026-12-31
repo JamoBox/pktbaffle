@@ -711,7 +711,7 @@ impl Parser<'_> {
             Some(Token::Ip) => {
                 self.advance();
                 if self.eat(&Token::Broadcast) {
-                    return Ok(Primitive::IpBroadcast);
+                    return Ok(Primitive::IpBroadcast { netmask: None });
                 }
                 if self.eat(&Token::Multicast) {
                     return Ok(Primitive::IpMulticast);

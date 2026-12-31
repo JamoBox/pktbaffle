@@ -14,6 +14,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use pcap_file::DataLink;
 use pktbaffle::ast::Expr;
 use pktbaffle::bpf::Program;
 
-use crate::capture::FilterSpec;
+use crate::capture::{parse_filter, FilterSpec};
 use crate::codec::datalink_to_link_type;
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
@@ -57,11 +58,11 @@ enum Filter {
 }
 
 impl Filter {
-    fn new(spec: FilterSpec) -> Result<Self> {
+    fn new(spec: FilterSpec, netmask: Option<Ipv4Addr>) -> Result<Self> {
         Ok(match spec {
             FilterSpec::Program(p) => Filter::Program(p),
             FilterSpec::String(s) => Filter::Expr {
-                expr: pktbaffle::parse(&s)?,
+                expr: parse_filter(&s, netmask)?,
                 programs: Vec::new(),
             },
         })
@@ -99,7 +100,11 @@ pub struct FileCapture {
 }
 
 impl FileCapture {
-    pub fn open(path: &Path, filter: Option<FilterSpec>) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        filter: Option<FilterSpec>,
+        netmask: Option<Ipv4Addr>,
+    ) -> Result<Self> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         let magic = reader.fill_buf()?;
@@ -117,7 +122,7 @@ impl FileCapture {
             let datalink = pcap.header().datalink;
             (Inner::Pcap(pcap), Some(datalink))
         };
-        let mut filter = filter.map(Filter::new).transpose()?;
+        let mut filter = filter.map(|f| Filter::new(f, netmask)).transpose()?;
         if let (Some(filter), Some(datalink)) = (&mut filter, datalink) {
             // Report a filter that can't be compiled now, not at the first packet.
             filter.program(datalink)?;

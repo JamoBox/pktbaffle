@@ -10,7 +10,7 @@
 //!   clobbered between OR arms.
 
 use pktbaffle::bpf::Insn;
-use pktbaffle::{compile, LinkType, Target};
+use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
 const LDH_ABS: u16 = 0x28;
 const LDB_ABS: u16 = 0x30;
@@ -347,7 +347,9 @@ mod semantics {
     /// `filter` compiled for Ethernet, or `None` if no packet can match it: an
     /// error, as in libpcap 1.10.3.
     fn satisfiable(filter: &str) -> Option<pktbaffle::Program> {
-        match compile(filter, LinkType::Ethernet, Target::Classic) {
+        // Only `ip broadcast` needs the netmask.
+        let netmask = [255, 255, 255, 0].into();
+        match compile_with_netmask(filter, LinkType::Ethernet, Target::Classic, netmask) {
             Err(e) if e.to_string().contains("rejects all packets") => None,
             result => Some(result.unwrap_or_else(|e| panic!("compile({filter:?}): {e}"))),
         }
@@ -661,13 +663,7 @@ mod semantics {
             }
         }
 
-        let progs: Vec<_> = pool
-            .iter()
-            .map(|f| {
-                compile(f, LinkType::Ethernet, Target::Classic)
-                    .unwrap_or_else(|e| panic!("compile({f:?}): {e}"))
-            })
-            .collect();
+        let progs: Vec<_> = pool.iter().map(|f| satisfiable(f).unwrap()).collect();
         let truth: Vec<Vec<bool>> = progs
             .iter()
             .map(|p| {

@@ -8,7 +8,7 @@
 
 use pktbaffle::bpf::Insn;
 use pktbaffle::optimizer::dedup_loads;
-use pktbaffle::{compile, LinkType, Target};
+use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
 // ── derived opcode constants ─────────────────────────────────────────────────
 // BPF_LD=0x00, BPF_LDX=0x01, BPF_ALU=0x04, BPF_JMP=0x05, BPF_RET=0x06
@@ -99,25 +99,25 @@ fn ether_multicast_checks_bit0_of_dst_mac() {
 
 // ── ip broadcast / multicast ─────────────────────────────────────────────────
 
-// `ip broadcast` checks destination IP == 255.255.255.255.
+// libpcap's program (1.10.3 and 1.10.5) for `ip broadcast` on a /24 (#159).
 #[test]
-fn ip_broadcast_checks_destination_ip() {
-    let prog = eth("ip broadcast");
-    // [0] ldh[12]   — IPv4 guard
-    // [1] jeq 0x800 jt=0 jf→DROP
-    // [2] ldw[30]   — dst IP (14+16)
-    // [3] jeq 0xffffffff jt=0 jf→DROP
-    // [4] ACCEPT
-    // [5] DROP
-    assert_eq!(prog[0], insn(LDH_ABS, 0, 0, 12));
-    assert_eq!(prog[1].code, JEQ_K);
-    assert_eq!(prog[1].k, 0x0800);
-    assert_eq!(prog[2], insn(LDW_ABS, 0, 0, 30));
-    assert_eq!(prog[3].code, JEQ_K);
-    assert_eq!(prog[3].k, 0xffff_ffff);
-    assert_eq!(prog[4], insn(RET_K, 0, 0, ACCEPT));
-    assert_eq!(prog[5], insn(RET_K, 0, 0, DROP));
-    assert_eq!(prog.len(), 6);
+fn ip_broadcast_tests_the_host_bits() {
+    let (link, target) = (LinkType::Ethernet, Target::Classic);
+    let prog =
+        compile_with_netmask("ip broadcast", link, target, [255, 255, 255, 0].into()).unwrap();
+    assert_eq!(
+        prog.instructions(),
+        [
+            insn(LDH_ABS, 0, 0, 12),
+            insn(JEQ_K, 0, 5, 0x0800),
+            insn(LDW_ABS, 0, 0, 30),
+            insn(JSET_K, 0, 2, 0xff),
+            insn(AND_K, 0, 0, 0xff),
+            insn(JEQ_K, 0, 1, 0xff),
+            insn(RET_K, 0, 0, ACCEPT),
+            insn(RET_K, 0, 0, DROP),
+        ]
+    );
 }
 
 // `ip multicast` tests the first byte of the destination, as libpcap 1.10.3

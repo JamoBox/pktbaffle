@@ -27,6 +27,8 @@
 //!
 //! [#91]: https://github.com/JamoBox/pktbaffle/issues/91
 
+use std::net::Ipv4Addr;
+
 use crate::capture::{compile_live_filter, Capture, FilterSpec};
 use crate::error::{Error, Result};
 use crate::live::{query_link_type, Live};
@@ -82,6 +84,7 @@ impl FanoutMode {
 pub struct FanoutGroup {
     iface: String,
     filter: Option<FilterSpec>,
+    netmask: Option<Ipv4Addr>,
     snaplen: u32,
     promiscuous: bool,
     mode: FanoutMode,
@@ -101,6 +104,7 @@ impl FanoutGroup {
         Self {
             iface: iface.to_owned(),
             filter: None,
+            netmask: None,
             snaplen: 65535,
             promiscuous: false,
             mode,
@@ -124,6 +128,15 @@ impl FanoutGroup {
     /// Set a filter expression applied to every member socket.
     pub fn filter<'a>(mut self, expr: impl Into<Option<&'a str>>) -> Self {
         self.filter = expr.into().map(|s| FilterSpec::String(s.to_owned()));
+        self
+    }
+
+    /// Set the IPv4 netmask that `ip broadcast` in the filter needs — see
+    /// [`CaptureBuilder::netmask`].
+    ///
+    /// [`CaptureBuilder::netmask`]: crate::CaptureBuilder::netmask
+    pub fn netmask(mut self, netmask: Ipv4Addr) -> Self {
+        self.netmask = Some(netmask);
         self
     }
 
@@ -187,7 +200,7 @@ impl FanoutGroup {
         }
 
         let link_type = query_link_type(&self.iface)?;
-        let prog = compile_live_filter(self.filter, link_type)?;
+        let prog = compile_live_filter(self.filter, self.netmask, link_type)?;
         let mode = self.mode.kernel_value();
 
         let mut captures = Vec::with_capacity(n);

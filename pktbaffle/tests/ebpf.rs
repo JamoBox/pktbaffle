@@ -10,7 +10,7 @@ use pktbaffle::ebpf::{
     Insn, BPF_ALU, BPF_ALU64, BPF_END, BPF_EXIT, BPF_H, BPF_JGT, BPF_JMP, BPF_JNE, BPF_K, BPF_LDX,
     BPF_MEM, BPF_MOV, BPF_TO_BE, BPF_W, BPF_X, R1, R2, R3, R4, XDP_DROP, XDP_PASS,
 };
-use pktbaffle::{compile, LinkType, Target};
+use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
 fn ebpf_eth(filter: &str) -> Vec<Insn> {
     compile(filter, LinkType::Ethernet, Target::Extended)
@@ -134,7 +134,7 @@ fn programs_have_a_body_and_bounds_checks() {
         (RawIp, "host 192.168.1.1", 5, 1),
         (LinuxSll, "tcp port 443", 7, 0),
     ] {
-        let prog = compile(filter, link, Target::Extended)
+        let prog = compile_with_netmask(filter, link, Target::Extended, [255, 255, 255, 0].into())
             .unwrap_or_else(|e| panic!("ebpf compile({filter:?}, {link:?}): {e}"));
         let prog = prog.as_extended().unwrap().instructions();
         let (len, checks) = (prog.len(), count_bounds_checks(prog));
@@ -305,7 +305,8 @@ fn multibyte_packet_loads_are_followed_by_byte_swap() {
     for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
         for filter in filters {
             // Some filters are rejected on some link types (e.g. ether host on RawIp).
-            let Ok(prog) = compile(filter, link, Target::Extended) else {
+            let netmask = [255, 255, 255, 0].into();
+            let Ok(prog) = compile_with_netmask(filter, link, Target::Extended, netmask) else {
                 continue;
             };
             let prog = prog.as_extended().unwrap().instructions();

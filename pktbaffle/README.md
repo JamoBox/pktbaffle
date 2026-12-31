@@ -354,12 +354,23 @@ The header of `LinkType::LinuxSll` says which it is, so there these work with ev
 ### Broadcast and multicast
 
 ```
-ip broadcast              # IPv4 broadcast destination
+ip broadcast              # IPv4 broadcast destination; needs a netmask, see below
 ip multicast              # IPv4 destination 224.0.0.0 or above, 255.255.255.255 included
 ip6 multicast             # IPv6 multicast destination (ff00::/8)
 ether broadcast           # Ethernet broadcast (ff:ff:ff:ff:ff:ff)
 ether multicast           # Ethernet group address, broadcast included
 ```
+
+`ip broadcast` depends on the netmask of the network the packets come from. As in libpcap, it matches a destination whose host bits are all ones or all zeros: with 255.255.255.0 that is 192.168.1.255, 192.168.1.0 and 255.255.255.255, among others. Pass the netmask to `compile_with_netmask`, which is `compile` with the `netmask` argument of `pcap_compile`:
+
+```rust
+use pktbaffle::{compile_with_netmask, LinkType, Target};
+
+let netmask = [255, 255, 255, 0].into(); // a std::net::Ipv4Addr
+let prog = compile_with_netmask("ip broadcast", LinkType::Ethernet, Target::Classic, netmask)?;
+```
+
+With `compile`, or the netmask 255.255.255.255, `ip broadcast` is a `CodegenError`. To match only the limited broadcast address, write `ip dst host 255.255.255.255`. For `codegen::compile_linux_live` and the other functions that take a parsed filter, call `Expr::set_netmask` on it first.
 
 `ip multicast` includes 240.0.0.0/4, which is not multicast, because libpcap does. The `ether` ones, and `broadcast` and `multicast` alone, which mean the same, need `LinkType::Ethernet`.
 

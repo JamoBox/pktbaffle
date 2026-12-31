@@ -298,13 +298,33 @@ fn ether_direction_needs_a_mac_address() {
 
 #[test]
 fn broadcast_and_multicast() {
-    compiles(&[
-        "broadcast",
-        "multicast",
-        "ip broadcast",
-        "ip multicast",
-        "ip6 multicast",
-    ]);
+    compiles(&["broadcast", "multicast", "ip multicast", "ip6 multicast"]);
+}
+
+/// As in libpcap 1.10.3, `ip broadcast` needs a netmask, and 255.255.255.255
+/// (`PCAP_NETMASK_UNKNOWN`) is none (#159).
+#[test]
+fn ip_broadcast_needs_a_netmask() {
+    use pktbaffle::{codegen::compile_linux_live, compile_with_netmask, parse};
+
+    let live = |expr: &_, link| compile_linux_live(expr, link).map(pktbaffle::Program::Classic);
+    for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+        for f in ["ip broadcast", "tcp or not ip broadcast"] {
+            let mut expr = parse(f).unwrap();
+            let mut errors = vec![live(&expr, link)];
+            for target in [Target::Classic, Target::Extended] {
+                compile_with_netmask(f, link, target, [255, 255, 255, 0].into()).unwrap();
+                errors.push(compile(f, link, target));
+                errors.push(compile_with_netmask(f, link, target, [255; 4].into()));
+            }
+            for e in errors {
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains("netmask not known"), "{f} {link:?}: {e}");
+            }
+            expr.set_netmask([255, 255, 255, 0].into());
+            live(&expr, link).unwrap();
+        }
+    }
 }
 
 // ── Syntax parity: packet length ─────────────────────────────────────────────

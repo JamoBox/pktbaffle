@@ -6,7 +6,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use pktbaffle::{compile, vm, LinkType, Target};
+use pktbaffle::{compile_with_netmask, vm, LinkType, Target};
 
 // A representative set of filter expressions that exercise different code paths
 // in the VM: arithmetic, comparisons, BPF_MSH (IHL multiply), BPF_IND,
@@ -53,7 +53,8 @@ fuzz_target!(|data: &[u8]| {
     let filter = FILTERS[data[0] as usize % FILTERS.len()];
     let pkt = &data[1..];
 
-    if let Ok(prog) = compile(filter, LinkType::Ethernet, Target::Classic) {
+    let netmask = [255, 255, 255, 0].into();
+    if let Ok(prog) = compile_with_netmask(filter, LinkType::Ethernet, Target::Classic, netmask) {
         // vm::run must never panic — it should return true/false.
         let _ = vm::run(prog.instructions(), pkt);
     }

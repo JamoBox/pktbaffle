@@ -170,7 +170,6 @@ fn broadcast_and_multicast() {
         "ether multicast",
         "broadcast",
         "multicast",
-        "ip broadcast",
         "ip multicast",
         "ip6 multicast",
     ]);

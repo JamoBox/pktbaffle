@@ -411,3 +411,26 @@ fn len_filters_use_the_original_length() {
         }
     }
 }
+
+/// `ip broadcast` needs the netmask, whichever order the two are set in.
+#[test]
+fn ip_broadcast_filter_uses_the_netmask() {
+    let mut pkts = [common::tcp_frame(80), common::tcp_frame(80)];
+    pkts[0][30..34].copy_from_slice(&[172, 16, 9, 255]);
+    pkts[1][30..34].copy_from_slice(&[172, 16, 9, 7]);
+    let tmp = common::temp_file(&common::pcap_bytes(1, &[&pkts[0], &pkts[1]]));
+
+    let open = || Capture::from_file(tmp.path());
+    let err = open().filter("ip broadcast").open().err();
+    assert!(err.unwrap().to_string().contains("netmask not known"));
+
+    let mask = [255, 255, 255, 0].into();
+    for cap in [
+        open().filter("ip broadcast").netmask(mask),
+        open().netmask(mask).filter("ip broadcast"),
+    ] {
+        let mut cap = cap.open().unwrap();
+        assert_eq!(cap.next().unwrap().unwrap().data(), pkts[0]);
+        assert!(cap.next().unwrap().is_none());
+    }
+}

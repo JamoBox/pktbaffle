@@ -103,6 +103,8 @@ mod services;
 #[cfg(feature = "vm")]
 pub mod vm;
 
+use std::net::Ipv4Addr;
+
 pub use codegen::LinkType;
 pub use error::{Error, Result};
 
@@ -226,17 +228,52 @@ impl Program {
 /// [`Error::ParseError`] for grammatically invalid expressions (including
 /// malformed numbers such as `08` or `10.0.0.256`), and
 /// [`Error::CodegenError`] for constructs that cannot be represented in
-/// the chosen target for the chosen link type, for filters that no packet can
-/// match (`tcp and udp`), and for a [`Target::Classic`] program longer than
+/// the chosen target for the chosen link type, for `ip broadcast` (see
+/// [`compile_with_netmask`]), for filters that no packet can match
+/// (`tcp and udp`), and for a [`Target::Classic`] program longer than
 /// [`bpf::BPF_MAXINSNS`] (4096) instructions, which the kernel would reject at
 /// `SO_ATTACH_FILTER`. A program under that length can
 /// still be refused there with `ENOMEM`; see [`bpf::BPF_MAXINSNS`].
 pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> {
-    let tokens = lexer::lex(filter)?;
-    let ast = parser::parse(&tokens)?;
+    compile_expr(&parse(filter)?, link, target)
+}
+
+/// [`compile`] for packets from an IPv4 network with this netmask, which
+/// `ip broadcast` needs to tell a broadcast address. Nothing else uses it.
+///
+/// This is the `netmask` argument of libpcap's `pcap_compile`. As there,
+/// 255.255.255.255 means that it is not known.
+///
+/// # Example
+///
+/// ```rust
+/// use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
+///
+/// let (link, target) = (LinkType::Ethernet, Target::Classic);
+/// // Matches 192.168.1.255, 192.168.1.0 and 255.255.255.255, for example.
+/// let prog = compile_with_netmask("ip broadcast", link, target, [255, 255, 255, 0].into());
+/// assert!(prog.is_ok());
+/// assert!(compile("ip broadcast", link, target).is_err());
+/// ```
+///
+/// # Errors
+///
+/// As [`compile`], but `ip broadcast` compiles.
+pub fn compile_with_netmask(
+    filter: &str,
+    link: LinkType,
+    target: Target,
+    netmask: Ipv4Addr,
+) -> Result<Program> {
+    let mut expr = parse(filter)?;
+    expr.set_netmask(netmask);
+    compile_expr(&expr, link, target)
+}
+
+fn compile_expr(expr: &ast::Expr, link: LinkType, target: Target) -> Result<Program> {
     match target {
-        Target::Classic => codegen::compile(&ast, link).map(Program::Classic),
-        Target::Extended => ebpf_codegen::compile(&ast, link).map(Program::Extended),
+        Target::Classic => codegen::compile(expr, link).map(Program::Classic),
+        Target::Extended => ebpf_codegen::compile(expr, link).map(Program::Extended),
     }
 }
 

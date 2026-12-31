@@ -1,8 +1,10 @@
 //! `Capture` — unified live / file packet source with a builder API.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use pktbaffle::ast::Expr;
 use pktbaffle::codegen::{self, LinkType};
 
 use crate::error::Result;
@@ -34,6 +36,7 @@ enum Source {
 pub struct CaptureBuilder {
     source: Source,
     filter: Option<FilterSpec>,
+    netmask: Option<Ipv4Addr>,
     snaplen: u32,
     promiscuous: bool,
     buffer_timeout: Option<Duration>,
@@ -48,6 +51,7 @@ impl CaptureBuilder {
         Self {
             source,
             filter: None,
+            netmask: None,
             snaplen: 65535,
             promiscuous: false,
             buffer_timeout: None,
@@ -85,6 +89,26 @@ impl CaptureBuilder {
     /// [`Capture::next`] returns the error when it gets to a packet from it.
     pub fn filter<'a>(mut self, expr: impl Into<Option<&'a str>>) -> Self {
         self.filter = expr.into().map(|s| FilterSpec::String(s.to_owned()));
+        self
+    }
+
+    /// Set the IPv4 netmask of the network the packets come from, which
+    /// `ip broadcast` in a [`filter`](Self::filter) string needs. Without it,
+    /// [`open`](Self::open) returns an error for such a filter.
+    ///
+    /// It has no effect on anything else, and is not looked up for you. See
+    /// [`pktbaffle::compile_with_netmask`].
+    ///
+    /// ```no_run
+    /// # fn example() -> pkttap::Result<()> {
+    /// let cap = pkttap::Capture::live("eth0")
+    ///     .filter("ip broadcast")
+    ///     .netmask([255, 255, 255, 0].into())
+    ///     .open()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn netmask(mut self, netmask: Ipv4Addr) -> Self {
+        self.netmask = Some(netmask);
         self
     }
 
@@ -211,7 +235,7 @@ impl CaptureBuilder {
                 // Query the interface's actual link type before compiling the filter
                 // so that field offsets in the BPF program match the captured frames.
                 let link_type = live::query_link_type(&iface)?;
-                let prog = compile_live_filter(self.filter, link_type)?;
+                let prog = compile_live_filter(self.filter, self.netmask, link_type)?;
                 #[cfg(target_os = "linux")]
                 let ring = self.ring.map(|cfg| match self.buffer_timeout {
                     Some(d) => cfg.retire_timeout(d),
@@ -238,7 +262,7 @@ impl CaptureBuilder {
             Source::File(path) => {
                 // Pass the raw filter spec to FileCapture so it can compile the
                 // string expression for the link types it finds in the file.
-                let fc = FileCapture::open(&path, self.filter)?;
+                let fc = FileCapture::open(&path, self.filter, self.netmask)?;
                 Ok(Capture {
                     inner: Inner::File(Box::new(fc)),
                 })
@@ -347,6 +371,15 @@ impl Capture {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// Parse a filter string, for a network with this netmask if it is known.
+pub(crate) fn parse_filter(filter: &str, netmask: Option<Ipv4Addr>) -> Result<Expr> {
+    let mut expr = pktbaffle::parse(filter)?;
+    if let Some(netmask) = netmask {
+        expr.set_netmask(netmask);
+    }
+    Ok(expr)
+}
+
 /// The program for `spec`, to attach to a live capture.
 ///
 /// On Linux, `vlan`, `inbound` and `outbound` have to look in the kernel's
@@ -355,13 +388,14 @@ impl Capture {
 /// and neither do files, whose filters `FileCapture` compiles.
 pub(crate) fn compile_live_filter(
     spec: Option<FilterSpec>,
+    netmask: Option<Ipv4Addr>,
     link: LinkType,
 ) -> Result<Option<pktbaffle::bpf::Program>> {
     match spec {
         None => Ok(None),
         Some(FilterSpec::Program(p)) => Ok(Some(p)),
         Some(FilterSpec::String(s)) => {
-            let expr = pktbaffle::parse(&s)?;
+            let expr = parse_filter(&s, netmask)?;
             let prog = if cfg!(target_os = "linux") {
                 codegen::compile_linux_live(&expr, link)?
             } else {
