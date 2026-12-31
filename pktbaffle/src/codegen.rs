@@ -577,6 +577,8 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         // The rest imply no hoistable guard.
         Primitive::EtherHost { .. }
         | Primitive::EtherMulticast
+        | Primitive::IsoProto(_)
+        | Primitive::Llc
         | Primitive::Len { .. }
         | Primitive::Relation(_)
         | Primitive::Inbound
@@ -1146,6 +1148,8 @@ impl Codegen {
             }
             Primitive::EtherHost { addr, dir } => self.emit_ether_host(addr, *dir),
             Primitive::EtherProto(et) => self.emit_ether_proto(*et as u32),
+            Primitive::IsoProto(n) => self.emit_iso_proto(*n),
+            Primitive::Llc => self.emit_llc(),
             Primitive::EtherMulticast => self.emit_ether_multicast(),
             Primitive::IpBroadcast => self.emit_ip_broadcast(),
             Primitive::IpMulticast => self.emit_ip_multicast(),
@@ -1330,6 +1334,32 @@ impl Codegen {
         let proto = self.eq((oui & 0xffff) << 16 | et);
         self.push(Insn::ldw_abs(llc));
         [proto, self.eq(0xaaaa_0300 | oui >> 16)]
+    }
+
+    /// Match OSI protocol `n`, the first byte after the LLC header. PPP frames
+    /// have no such header.
+    fn emit_iso_proto(&mut self, n: u8) -> Result<Patches> {
+        let mut p = self.emit_ether_proto(0xfe)?;
+        // libpcap 1.10.3 leaves the header out on DLT_LINUX_SLL too, and so
+        // never matches there.
+        let llc_len = if self.encap.in_ppp() { 0 } else { 3 };
+        self.push(Insn::ldb_abs(self.net_offset() + llc_len));
+        p.failure.push(self.eq(n as u32));
+        Ok(p)
+    }
+
+    /// Match frames with an LLC header: those with a length, except Novell's
+    /// IPX frames, which start with 0xffff instead.
+    fn emit_llc(&mut self) -> Result<Patches> {
+        self.require_ether("LLC filters")?;
+        let Some(off) = self.ether_proto_offset() else {
+            return unsupported("unsupported protocol over mpls");
+        };
+        self.push(Insn::ldh_abs(off));
+        let mut p: Patches = Patch::Jt(self.push(Insn::jgt_k(ETHERMTU, 0, 0))).into();
+        self.push(Insn::ldh_abs(self.net_offset()));
+        p.failure.push(self.is(0xffff));
+        Ok(p)
     }
 
     // ── protocol ──────────────────────────────────────────────────────────────

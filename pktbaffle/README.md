@@ -176,6 +176,7 @@ ah                        # Authentication Header (IPsec, proto 51)
 esp                       # Encapsulating Security Payload (IPsec, proto 50)
 pim                       # Protocol Independent Multicast (proto 103)
 vrrp                      # Virtual Router Redundancy Protocol (proto 112)
+carp                      # Common Address Redundancy Protocol (proto 112 too)
 
 ip                        # Any IPv4 packet
 ip6                       # Any IPv6 packet
@@ -190,9 +191,9 @@ ip proto \tcp             # A name that is also a keyword takes a backslash
 
 `proto`, `ip proto`, `ip6 proto`, `ip protochain` and `ip6 protochain` take a number or a name. The names are those in Debian's `/etc/protocols`, such as `gre`, `ospf`, `eigrp`, `l2tp` and `ipv6-icmp`, in upper or lower case. They are built in, whereas libpcap reads the file on the host. Any other name is a `ParseError`; as in libpcap, that includes `\icmp6` and `\igrp`.
 
-As in libpcap, a name that is also a keyword (`tcp`, `udp`, `icmp`, `ip`, ...) needs a backslash. pktbaffle also accepts these without one after `ip proto`, `ip6 proto` and the `protochain`s (`ip proto tcp`), and `ip`, `ip6`, `arp` and `rarp` after `ether proto`. That is an extension: libpcap and tcpdump report a syntax error, so write the backslash in filters you share with them. A backslash also needs quoting in most shells and in Rust strings: `r"ip proto \tcp"`.
+As in libpcap, a name that is also a keyword (`tcp`, `udp`, `icmp`, `ip`, ...) needs a backslash. pktbaffle also accepts these without one after `ip proto`, `ip6 proto` and the `protochain`s (`ip proto tcp`), and `ip`, `ip6`, `arp`, `rarp` and the [link-layer protocols](#link-layer-protocols) after `ether proto` and `iso proto`. That is an extension: libpcap and tcpdump report a syntax error, so write the backslash in filters you share with them. A backslash also needs quoting in most shells and in Rust strings: `r"ip proto \tcp"`.
 
-`tcp`, `udp`, `sctp`, `ah`, `esp`, `pim` and `proto N` match IPv4 and IPv6, as in libpcap; `icmp`, `igmp` and `vrrp` are IPv4-only. On IPv6 the protocol is the header's next-header field or, if that is a fragment header, the next header inside it.
+`tcp`, `udp`, `sctp`, `ah`, `esp`, `pim` and `proto N` match IPv4 and IPv6, as in libpcap; `icmp`, `igmp`, `vrrp` and `carp` are IPv4-only. On IPv6 the protocol is the header's next-header field or, if that is a fragment header, the next header inside it.
 
 ### Direction qualifiers
 
@@ -285,7 +286,7 @@ ether proto \arp                 # EtherType by name
 ether proto 0x42                 # 802.2 LLC frame with DSAP 0x42 (spanning tree)
 ```
 
-The EtherType names are `ip`, `ip6`, `arp`, `rarp`, `decnet`, `lat`, `loopback`, `mopdl`, `moprc` and `sca`; see [Protocols](#protocols) for the backslash. libpcap's other names are not supported; write the number: `aarp` is 0x80f3, `atalk` 0x809b, `ipx` 0xe0, `iso` 0xfe, `netbeui` 0xf0 and `stp` 0x42.
+The names are `ip`, `ip6`, `arp`, `rarp`, `loopback` and those in the first table [below](#link-layer-protocols); see [Protocols](#protocols) for the backslash. `link` is another word for `ether`, as in `link host aa:bb:cc:dd:ee:ff`.
 
 `src` and `dst` apply to a MAC address only: `ether src broadcast` and `ether src proto 0x0800` are a `ParseError`, as in libpcap.
 
@@ -297,6 +298,31 @@ An EtherType is above 1500: a lower value in that field is the length of an 802.
 | 0xe0 (IPX) | LLC frames with that DSAP, or EtherType 0x8137, itself or in a SNAP header, or IPX directly in an 802.3 frame |
 | 0x809b, 0x80f3 (AppleTalk, AARP) | that EtherType, itself or in a SNAP header |
 | any other | that EtherType |
+
+### Link-layer protocols
+
+Each of these keywords is short for `ether proto` and a number, which may be an LLC one from the table above:
+
+| Keyword | Number | Protocol |
+|---------|--------|----------|
+| `stp` | 0x42 | Spanning tree |
+| `ipx` | 0xe0 | IPX |
+| `netbeui` | 0xf0 | NetBEUI |
+| `iso` | 0xfe | OSI protocols |
+| `atalk`, `aarp` | 0x809b, 0x80f3 | AppleTalk and its ARP |
+| `mopdl`, `moprc`, `decnet`, `lat`, `sca` | 0x6001, 0x6002, 0x6003, 0x6004, 0x6007 | DEC protocols |
+
+These look further into the frame:
+
+```
+isis                      # iso proto 0x83; is-is is the same
+esis                      # iso proto 0x82; es-is is the same
+clnp                      # iso proto 0x81
+iso proto \isis           # by name: clnp, esis or isis
+llc                       # any frame with an 802.2 LLC header (LinkType::Ethernet only)
+```
+
+These work after `vlan` and, except for `llc`, after `pppoes`. libpcap 1.10.3 never matches `isis`, `esis` and `clnp` on `LinkType::LinuxSll`, because it reads the wrong byte; pktbaffle does match them.
 
 ### VLAN and MPLS
 
@@ -392,9 +418,9 @@ Compare arbitrary bytes within the packet, read with the `proto[offset:size]` sy
 
   | `proto` | Offset 0 | Matches only |
   |---------|----------|--------------|
-  | `ether` | start of the frame | any packet |
-  | `ip`, `ip6`, `arp`, `rarp` | the network header | packets of that protocol |
-  | `tcp`, `udp`, `icmp`, `igmp`, `igrp`, `pim`, `sctp`, `vrrp` | the transport header | IPv4 packets of that protocol that are not later fragments |
+  | `ether`, `link` | start of the frame | any packet |
+  | `ip`, `ip6`, `arp`, `rarp`, `atalk`, `decnet`, `lat`, `mopdl`, `moprc`, `sca` | the network header | packets of that protocol |
+  | `tcp`, `udp`, `icmp`, `igmp`, `igrp`, `pim`, `sctp`, `vrrp`, `carp` | the transport header | IPv4 packets of that protocol that are not later fragments |
   | `icmp6` | right after the IPv6 header | IPv6 packets with ICMPv6 directly after that header |
 
 - `offset` is the byte offset from there. It is a `value` too, so it can depend on the packet: `ip[ip[0] & 0xf * 4]`. A packet that ends before that offset does not match, whatever `not` or `or` surrounds the comparison.
@@ -849,6 +875,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression; classic BPF has 16 slots. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
 - **Byte-access arithmetic** — `%` with a packet field or `len` is a `CodegenError`, unlike in libpcap.
 - **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
+- **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets), LLC types (`llc rr`), DECnet addresses (`decnet host 10.1`), IS-IS PDU types (`isis proto N`, `l1`, `iih`, ...) and `gateway` are a `ParseError`. So is any other libpcap keyword not in this document, such as `length`, `wlan`, `fddi`, `ppp` and those for ATM, SS7 and 802.11 fields.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 

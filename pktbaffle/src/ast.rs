@@ -147,6 +147,14 @@ pub enum Primitive {
     /// number up to 1500 is looked for in the 802.2 LLC header instead, as the
     /// DSAP, and 0xe0 (IPX), 0x809b and 0x80f3 (AppleTalk) in both.
     EtherProto(u16),
+    /// Match on the OSI network-layer protocol (NLPID): `iso proto N`, `clnp`
+    /// (0x81), `esis` (0x82), `isis` (0x83).
+    IsoProto(u8),
+    /// Match frames with an 802.2 LLC header: `llc`. [`LinkType::Ethernet`]
+    /// only.
+    ///
+    /// [`LinkType::Ethernet`]: crate::LinkType::Ethernet
+    Llc,
     /// Match Ethernet multicast (bit 0 of destination MAC first byte is set).
     EtherMulticast,
     /// Match IP broadcast (destination IP == 255.255.255.255).
