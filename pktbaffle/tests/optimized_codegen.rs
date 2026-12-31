@@ -10,7 +10,7 @@
 //!   clobbered between OR arms.
 
 use pktbaffle::bpf::Insn;
-use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
+use pktbaffle::{compile, LinkType, Target};
 
 const LDH_ABS: u16 = 0x28;
 const LDB_ABS: u16 = 0x30;
@@ -339,6 +339,7 @@ fn elided_prologue_keeps_fragment_guard_and_msh() {
 #[cfg(feature = "vm")]
 mod semantics {
     use super::*;
+    use pktbaffle::compile_with_netmask;
 
     fn matches(filter: &str, pkt: &[u8]) -> bool {
         matches_on(filter, LinkType::Ethernet, pkt)
