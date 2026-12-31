@@ -73,6 +73,9 @@ pub const BPF_DROP: u32 = 0;
 /// (`net.core.optmem_max`).
 pub const BPF_MAXINSNS: usize = 4096;
 
+/// How many scratch slots `M[]` a classic program has.
+pub(crate) const BPF_MEMWORDS: u32 = 16;
+
 /// `SKF_AD_OFF + SKF_AD_PKTTYPE`: a load here gives the `PACKET_*` type of the
 /// packet, which Linux keeps in its metadata.
 pub(crate) const SKF_AD_PKTTYPE: u32 = 0xffff_f000 + 4;

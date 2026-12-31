@@ -701,7 +701,10 @@ fn primitives_emit_their_key_instructions() {
         ("portrange 1000-2000", JGE, 1000),
         ("portrange 1000-2000", JGT, 2000),
         ("net 192.168.0.0/24", AND, 0xffff_ff00),
-        ("tcp[13] & 0x02 != 0", AND, 0x02),
+        ("tcp[13] & 0x02 != 0", JSET, 0x02),
+        ("tcp[13] & -2 != 0", JSET, 0xffff_fffe),
+        ("ip[0] = -1", JEQ, 0xffff_ffff),
+        ("len > -1", JGT, 0xffff_ffff),
         // Destination 224.0.0.0 or above
         ("ip multicast", JGE, 224),
         // Bit 0 of the first destination MAC byte
@@ -1837,11 +1840,18 @@ fn ether_prefix_byte_access_still_works() {
     let _ = cbpf("ether[0:1] & 1 != 0");
 }
 
-/// Raw link-layer byte access on `RawIp` must return a codegen error
-/// because there is no link-layer header to index into.
+/// `ether[n]` on `RawIp` counts from the start of the packet, as in libpcap
+/// 1.10.3 (#177).
 #[test]
-fn raw_byte_access_rawip_returns_error() {
-    compile_err("ether[0:1] & 1 != 0", LinkType::RawIp);
+fn raw_byte_access_on_rawip_starts_at_the_ip_header() {
+    let prog = compile("ether[0] = 0x45", LinkType::RawIp, Target::Classic).unwrap();
+    let want = [
+        bpf::Insn::ldb_abs(0),
+        bpf::Insn::jeq_k(0x45, 0, 1),
+        bpf::Insn::ret_k(u32::MAX),
+        bpf::Insn::ret_k(0),
+    ];
+    assert_eq!(prog.instructions(), want);
 }
 
 // ── §15p IPv6 network prefix filters ─────────────────────────────────────────

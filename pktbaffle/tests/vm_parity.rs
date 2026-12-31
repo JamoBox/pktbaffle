@@ -621,6 +621,109 @@ fn byte_access_verdicts_match_libpcap() {
     }
 }
 
+/// Arithmetic on both sides and computed offsets (#169, #152), and `ether[n]` on
+/// RawIp (#177).
+#[test]
+fn arithmetic_verdicts_match_libpcap() {
+    let tcp = |flags, options: usize, payload: &[u8]| {
+        let mut p = vec![0x04, 0xd2, 0, 80, 0, 0, 0, 1, 0, 0, 0, 0];
+        p.extend([(5 + options as u8 / 4) << 4, flags, 0x20, 0, 0, 0, 0, 0]);
+        p.extend(vec![1; options]);
+        p.extend(payload);
+        p
+    };
+    let ip = |proto, options: usize, body: &[u8]| {
+        let len = (20 + options + body.len()) as u8;
+        let mut p = vec![0x45 + options as u8 / 4, 0, 0, len, 0, 1, 0, 0, 64, proto];
+        p.extend([0, 0, 10, 0, 0, 1, 192, 168, 1, 1]);
+        p.extend(vec![1; options]);
+        p.extend(body);
+        p
+    };
+    let (get, post) = (b"GET / HTTP/1.1", b"POST / HTTP/1.1");
+    let mut ip6 = vec![0x60, 0, 0, 0, 0, 8, 58, 64];
+    ip6.extend([0; 32]);
+    ip6.extend([128, 0, 0, 0, 0, 0, 0, 0]);
+    let packets = [
+        ip(6, 0, &tcp(0x02, 0, b"")),
+        ip(6, 0, &tcp(0x12, 0, b"")),
+        ip(6, 0, &tcp(0x10, 0, b"")),
+        ip(6, 0, &tcp(0x18, 0, get)),
+        ip(6, 0, &tcp(0x18, 12, get)),
+        ip(6, 8, &tcp(0x18, 12, get)),
+        ip(6, 8, &tcp(0x18, 0, post)),
+        ip(17, 0, &[0, 53, 0, 53, 0, 208, 0, 0].repeat(26)),
+        ip(1, 4, &[8, 0, 0, 0, 0, 1, 0, 1]),
+        // Cut off in the TCP header.
+        ip(6, 0, &tcp(0x02, 0, b"")[..12]),
+        ip6,
+    ];
+    // Per packet, from libpcap 1.10.3 (`pcap_compile`, `pcap_offline_filter`):
+    // on EN10MB and on RAW.
+    #[rustfmt::skip]
+    let table = [
+        ("tcp[tcpflags] & (tcp-syn|tcp-ack) != 0",                           "xxxxxxx....", "xxxxxxx...."),
+        ("tcp[tcpflags] & (tcp-syn|tcp-ack) = (tcp-syn|tcp-ack)",            ".x.........", ".x........."),
+        ("tcp[13] & -17 != 0",                                               "xx.xxxx....", "xx.xxxx...."),
+        ("ip[0] & -16 = 0x40",                                               "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[8] = -1",                                                       "...........", "..........."),
+        ("ip[8] > -1",                                                       "...........", "..........."),
+        ("(ip[0] & 0xf) = 5",                                                "xxxxx..x.x.", "xxxxx..x.x."),
+        ("ip[8] = 60 + 4",                                                   "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[8] = ip[8] & 0xff",                                             "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[8] - ip[9] < 60",                                               "xxxxxxxx.x.", "xxxxxxxx.x."),
+        ("ip[9] = igmp[0]",                                                  "...........", "..........."),
+        ("0x45 = ip[0]",                                                     "xxxxx..x.x.", "xxxxx..x.x."),
+        ("64 < len",                                                         "...xxxxx...", "....xx.x..."),
+        ("icmp-echo = icmp[0]",                                              "........x..", "........x.."),
+        ("ip[2:2] = len - 14",                                               "xxxxxxxxxx.", "..........."),
+        ("ip[2:2] = len",                                                    "...........", "xxxxxxxxxx."),
+        ("len - 14 > 100",                                                   ".......x...", ".......x..."),
+        ("len & 4 = 0",                                                      "....xx.x...", "xxx.xx..xxx"),
+        ("ether[len - 1] = 0",                                               "xxx....x.xx", "xxx....x.xx"),
+        ("ether[len] = 0",                                                   "...........", "..........."),
+        ("ip[len] = 0",                                                      "...........", "..........."),
+        ("not ip[len] = 0",                                                  "..........x", "..........x"),
+        ("ip[(ip[0]&0xf)*4] = 4",                                             "xxxxxxx..x.", "xxxxxxx..x."),
+        ("ip[ip[0]&0xf*4] = 0",                                               "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[ip[0] - 70] = 0",                                                ".....xx....", ".....xx...."),
+        ("tcp[tcp[12]] = 0",                                                 "...........", "..........."),
+        ("tcp[tcp[12]>>4] = 0",                                              "xxxxxxx....", "xxxxxxx...."),
+        ("tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x47455420",                    "...xxx.....", "...xxx....."),
+        ("not tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x47455420",                "......xxx.x", "......xxx.x"),
+        ("ip[2:2] - ((ip[0] & 0xf) << 2) - ((tcp[12] & 0xf0) >> 2) != 0",    "...xxxxx...", "...xxxxx..."),
+        ("icmp6[ip6[6] - 58] = 128",                                         "..........x", "..........x"),
+        ("ip[2:2] / ip[1] = 0",                                              "...........", "..........."),
+        ("1 << ip[8] = 0",                                                   "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("100 - ip[8] = 36",                                                 "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ether[0] = 0x45",                                                  "...........", "xxxxx..x.x."),
+        ("ether[0] & 0xf0 = 0x40",                                           "...........", "xxxxxxxxxx."),
+        ("not ether[0] = 0x45",                                              "xxxxxxxxxxx", ".....xx.x.x"),
+        ("ether[12:2] = 0x0800",                                             "xxxxxxxxxx.", "..........."),
+        ("ether[0] > 0x40",                                                  "...........", "xxxxxxxxxxx"),
+    ];
+    for (filter, eth, raw) in table {
+        for (link, want) in [(LinkType::Ethernet, eth), (LinkType::RawIp, raw)] {
+            let prog = compile(filter, link, Target::Classic)
+                .unwrap_or_else(|e| panic!("compile({filter:?}): {e}"));
+            let run = |p: &Vec<u8>| {
+                let mut frame = Vec::new();
+                if link == LinkType::Ethernet {
+                    frame.resize(12, 0);
+                    frame.extend(if p[0] == 0x60 { [0x86, 0xdd] } else { [8, 0] });
+                }
+                frame.extend(p);
+                match pktbaffle::vm::run(prog.instructions(), &frame) {
+                    true => 'x',
+                    false => '.',
+                }
+            };
+            let got: String = packets.iter().map(run).collect();
+            assert_eq!(got, want, "{filter} on {link:?}");
+        }
+    }
+}
+
 // ── Named flag constants ──────────────────────────────────────────────────────
 
 #[test]

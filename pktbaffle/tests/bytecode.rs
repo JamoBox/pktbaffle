@@ -700,12 +700,11 @@ fn tcp_byte_access_uses_ldb_ind() {
         vec![
             // IPv4, TCP, not a later fragment, as in libpcap (#131).
             insn(LDH_ABS, 0, 0, 12),
-            insn(JEQ_K, 0, 9, 0x0800),
+            insn(JEQ_K, 0, 8, 0x0800),
             insn(LDB_ABS, 0, 0, 23),
-            insn(JEQ_K, 0, 7, 6),
+            insn(JEQ_K, 0, 6, 6),
             insn(LDH_ABS, 0, 0, 20),
-            insn(AND_K, 0, 0, 0x1fff),
-            insn(JEQ_K, 0, 4, 0),
+            insn(JSET_K, 4, 0, 0x1fff),
             insn(LDX_MSH, 0, 0, 14),
             insn(LDB_IND, 0, 0, 14), // must NOT be LDB_ABS
             insn(JEQ_K, 0, 1, 8),
@@ -782,8 +781,7 @@ fn display_program_ja_is_absolute() {
 
 /// `tcp[13] & 2 != 0` and friends on RawIp and LinuxSll (#131): the version or
 /// EtherType, the protocol and the fragment offset are all checked before the
-/// load. libpcap 1.10.3 emits the same checks and loads (`tcpdump -d`); it uses
-/// `jset` for some `and` + `jeq` pairs.
+/// load. libpcap 1.10.3 emits the same checks and loads (`tcpdump -d`).
 #[test]
 fn byte_access_guards_on_raw_ip_and_linux_sll() {
     let prog = |f, link| {
@@ -821,16 +819,14 @@ fn byte_access_guards_on_raw_ip_and_linux_sll() {
         vec![
             insn(LDB_ABS, 0, 0, 0),
             insn(AND_K, 0, 0, 0xf0),
-            insn(JEQ_K, 0, 10, 0x40),
+            insn(JEQ_K, 0, 8, 0x40),
             insn(LDB_ABS, 0, 0, 9),
-            insn(JEQ_K, 0, 8, 6),
+            insn(JEQ_K, 0, 6, 6),
             insn(LDH_ABS, 0, 0, 6),
-            insn(AND_K, 0, 0, 0x1fff),
-            insn(JEQ_K, 0, 5, 0),
+            insn(JSET_K, 4, 0, 0x1fff),
             insn(LDX_MSH, 0, 0, 0),
             insn(LDB_IND, 0, 0, 13),
-            insn(AND_K, 0, 0, 2),
-            insn(JEQ_K, 1, 0, 0),
+            insn(JSET_K, 0, 1, 2),
             insn(RET_K, 0, 0, ACCEPT),
             insn(RET_K, 0, 0, DROP),
         ]
@@ -840,12 +836,11 @@ fn byte_access_guards_on_raw_ip_and_linux_sll() {
         vec![
             insn(LDB_ABS, 0, 0, 0),
             insn(AND_K, 0, 0, 0xf0),
-            insn(JEQ_K, 0, 9, 0x40),
+            insn(JEQ_K, 0, 8, 0x40),
             insn(LDB_ABS, 0, 0, 9),
-            insn(JEQ_K, 0, 7, 17),
+            insn(JEQ_K, 0, 6, 17),
             insn(LDH_ABS, 0, 0, 6),
-            insn(AND_K, 0, 0, 0x1fff),
-            insn(JEQ_K, 0, 4, 0),
+            insn(JSET_K, 4, 0, 0x1fff),
             insn(LDX_MSH, 0, 0, 0),
             insn(LDH_IND, 0, 0, 0),
             insn(JEQ_K, 0, 1, 53),
@@ -858,12 +853,11 @@ fn byte_access_guards_on_raw_ip_and_linux_sll() {
         vec![
             insn(LDB_ABS, 0, 0, 0),
             insn(AND_K, 0, 0, 0xf0),
-            insn(JEQ_K, 0, 9, 0x40),
+            insn(JEQ_K, 0, 8, 0x40),
             insn(LDB_ABS, 0, 0, 9),
-            insn(JEQ_K, 0, 7, 1),
+            insn(JEQ_K, 0, 6, 1),
             insn(LDH_ABS, 0, 0, 6),
-            insn(AND_K, 0, 0, 0x1fff),
-            insn(JEQ_K, 0, 4, 0),
+            insn(JSET_K, 4, 0, 0x1fff),
             insn(LDX_MSH, 0, 0, 0),
             insn(LDB_IND, 0, 0, 0),
             insn(JEQ_K, 0, 1, 8),
@@ -897,16 +891,14 @@ fn byte_access_guards_on_raw_ip_and_linux_sll() {
         prog("tcp[13] & 2 != 0", LinkType::LinuxSll),
         vec![
             insn(LDH_ABS, 0, 0, 14),
-            insn(JEQ_K, 0, 10, 0x0800),
+            insn(JEQ_K, 0, 8, 0x0800),
             insn(LDB_ABS, 0, 0, 25),
-            insn(JEQ_K, 0, 8, 6),
+            insn(JEQ_K, 0, 6, 6),
             insn(LDH_ABS, 0, 0, 22),
-            insn(AND_K, 0, 0, 0x1fff),
-            insn(JEQ_K, 0, 5, 0),
+            insn(JSET_K, 4, 0, 0x1fff),
             insn(LDX_MSH, 0, 0, 16),
             insn(LDB_IND, 0, 0, 29),
-            insn(AND_K, 0, 0, 2),
-            insn(JEQ_K, 1, 0, 0),
+            insn(JSET_K, 0, 1, 2),
             insn(RET_K, 0, 0, ACCEPT),
             insn(RET_K, 0, 0, DROP),
         ]
@@ -915,12 +907,11 @@ fn byte_access_guards_on_raw_ip_and_linux_sll() {
         prog("udp[0:2] = 53", LinkType::LinuxSll),
         vec![
             insn(LDH_ABS, 0, 0, 14),
-            insn(JEQ_K, 0, 9, 0x0800),
+            insn(JEQ_K, 0, 8, 0x0800),
             insn(LDB_ABS, 0, 0, 25),
-            insn(JEQ_K, 0, 7, 17),
+            insn(JEQ_K, 0, 6, 17),
             insn(LDH_ABS, 0, 0, 22),
-            insn(AND_K, 0, 0, 0x1fff),
-            insn(JEQ_K, 0, 4, 0),
+            insn(JSET_K, 4, 0, 0x1fff),
             insn(LDX_MSH, 0, 0, 16),
             insn(LDH_IND, 0, 0, 16),
             insn(JEQ_K, 0, 1, 53),
@@ -932,12 +923,11 @@ fn byte_access_guards_on_raw_ip_and_linux_sll() {
         prog("icmp[0] = 8", LinkType::LinuxSll),
         vec![
             insn(LDH_ABS, 0, 0, 14),
-            insn(JEQ_K, 0, 9, 0x0800),
+            insn(JEQ_K, 0, 8, 0x0800),
             insn(LDB_ABS, 0, 0, 25),
-            insn(JEQ_K, 0, 7, 1),
+            insn(JEQ_K, 0, 6, 1),
             insn(LDH_ABS, 0, 0, 22),
-            insn(AND_K, 0, 0, 0x1fff),
-            insn(JEQ_K, 0, 4, 0),
+            insn(JSET_K, 4, 0, 0x1fff),
             insn(LDX_MSH, 0, 0, 16),
             insn(LDB_IND, 0, 0, 16),
             insn(JEQ_K, 0, 1, 8),

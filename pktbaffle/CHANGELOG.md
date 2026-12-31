@@ -12,6 +12,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   length of a packet that a snaplen cut short. `len`, `less` and `greater` use
   it, as in libpcap's `pcap_offline_filter`. `matches` and `vm::run` still use
   the length of the slice, which gave the opposite result for such packets.
+- **Arithmetic on both sides of a comparison** (#169), as in libpcap: fields,
+  `len`, constants, parentheses and unary `-` in any combination, such as
+  `len - 14 > 100`, `0x45 = ip[0]` and `ip[8] = ip[9] + 1`. `%` still needs
+  constants.
+- **Offsets that depend on the packet** (#152), for both targets:
+  `ip[ip[0] & 0xf * 4]`, `tcp[((tcp[12] & 0xf0) >> 2):4] = 0x47455420`,
+  `ether[len - 1]`. The entry for 0.2.0 claimed these, but only constant
+  arithmetic worked.
 - **Protocol names, and `\` before one that is a keyword** (#170), as in libpcap:
   `ip proto \tcp`, `proto \udp`, `ip protochain \tcp`, `ip proto gre`,
   `ether proto \arp`. `ip proto tcp` and `ether proto ip` without the `\` are
@@ -25,6 +33,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking: `ast::Primitive::ByteAccess` is now `Primitive::Relation`** (#169),
+  which compares two `ast::Arith` expressions, held in postfix order.
+  `ast::ByteAccess` and `ast::CmpRhs` are gone, and `ByteLoad` is one term of an
+  `Arith`. `Primitive::Len` is still what `len > 100`, `less` and `greater`
+  parse to.
+- `x & mask != 0` and `x & mask = 0` compile to one `jset`, as in libpcap,
+  instead of `and` and `jeq`.
+- The VM gives 0 for a shift by an X over 31, as libpcap's `bpf_filter` does,
+  instead of using its low 5 bits.
 - **`src` and `dst` after `ether` need a MAC address** (#180). The direction was
   dropped before anything else, so `ether src broadcast` tested the destination
   address. This is a **breaking change**: `ether src broadcast`,
@@ -41,6 +58,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Breaking: `len & 1` is a parse error** (#169, #206), as in libpcap. It was
+  read as `len & 1 != 0`.
+- **`ether[...]` compiles on `LinkType::RawIp` for classic BPF** (#177), counting
+  from the start of the IP header, as in libpcap and the eBPF target.
 - **A named offset can be followed directly by a size** (#166).
   `tcp[tcpflags:1]` and `icmp[icmptype:1]` were rejected because the lexer
   took the `:` as part of the name.
