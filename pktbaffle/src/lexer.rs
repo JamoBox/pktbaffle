@@ -111,6 +111,7 @@ pub enum Token {
     Ipv4([u8; 4], u8),
     Ipv6(std::net::Ipv6Addr),
     Mac([u8; 6]),
+    /// A word that is no keyword, or any word written with a `\` before it.
     Ident(String),
 }
 
@@ -468,6 +469,18 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
             continue;
         }
 
+        // ── `\name`: a name, even if it is a keyword ─────────────────────────
+        if bytes[pos] == b'\\' {
+            // libpcap's scanner ends it only here, so `\tcp&&udp` is one name.
+            let rest = &src[pos + 1..];
+            let word = rest.split([' ', '!', '(', ')', '\n', '\t']).next();
+            if let Some(word) = word.filter(|w| !w.is_empty()) {
+                push!(Token::Ident(word.to_string()));
+                pos += 1 + word.len();
+                continue;
+            }
+        }
+
         return Err(Error::LexError {
             offset: pos,
             ch: src[pos..].chars().next().unwrap_or('?'),
@@ -714,6 +727,41 @@ mod tests {
         assert_eq!(toks("!=="), [Token::Ne, Token::Eq]);
         assert_eq!(toks("<=="), [Token::Le, Token::Eq]);
         assert_eq!(toks(">=="), [Token::Ge, Token::Eq]);
+    }
+
+    #[test]
+    fn backslash_makes_any_word_a_name() {
+        // Where the word ends is from libpcap 1.10.3's scanner.
+        for (src, name, tokens) in [
+            (r"\tcp", "tcp", 1),
+            (r"\tcp and", "tcp", 2),
+            ("\\tcp\tand", "tcp", 2),
+            ("\\tcp\nand", "tcp", 2),
+            (r"\tcp)", "tcp", 2),
+            (r"\tcp!", "tcp", 2),
+            (r"\tcp&&udp", "tcp&&udp", 1),
+            (r"\\tcp", r"\tcp", 1),
+            ("\\tcp\r", "tcp\r", 1),
+            (r"\6", "6", 1),
+            (r"\é", "é", 1),
+        ] {
+            let toks = lex(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
+            assert_eq!(toks[0].token, Token::Ident(name.into()), "{src:?}");
+            assert_eq!(toks.len(), tokens, "{src:?}");
+        }
+        assert_eq!(lex(r"proto \tcp").unwrap()[1].offset, 6);
+        for src in ["\\", r"\ tcp", r"\(tcp)"] {
+            assert!(
+                matches!(
+                    lex(src),
+                    Err(Error::LexError {
+                        offset: 0,
+                        ch: '\\'
+                    })
+                ),
+                "{src:?}"
+            );
+        }
     }
 
     #[test]

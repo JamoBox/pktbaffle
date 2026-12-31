@@ -2399,6 +2399,75 @@ fn bare_proto_rejects_protocol_names() {
     }
 }
 
+/// `\name` and names that are no keywords, as libpcap 1.10.3 resolves them
+/// (#170). A name builds what its number does.
+#[test]
+fn protocol_names_are_their_numbers() {
+    for (named, numeric) in [
+        (r"ip proto \tcp", "ip proto 6"),
+        (r"ip proto \icmp", "ip proto 1"),
+        (r"ip proto \vrrp", "ip proto 112"),
+        (r"ip6 proto \udp", "ip6 proto 17"),
+        (r"ip protochain \tcp", "ip protochain 6"),
+        (r"ip6 protochain \tcp", "ip6 protochain 6"),
+        (r"proto \udp", "proto 17"),
+        ("proto gre", "proto 47"),
+        ("ip proto gre", "ip proto 47"),
+        (r"ip proto \gre", "ip proto 47"),
+        ("ip proto ospf", "ip proto 89"),
+        ("ip proto TCP", "ip proto 6"),
+        ("ip proto IPSEC-AH", "ip proto 51"),
+        ("ip6 proto ipv6-icmp", "ip6 proto 58"),
+        (r"ip proto\tcp", "ip proto 6"),
+        (r"ip proto \tcp or \udp", "ip proto 6 or ip proto 17"),
+        (r"ip proto (\tcp or 17)", "ip proto 6 or ip proto 17"),
+        (r"ip proto not \tcp", "not ip proto 6"),
+        // Without the `\`, `udp` is a primitive and does not inherit.
+        (r"ip proto \tcp or udp", "ip proto 6 or udp"),
+        (r"ether proto \ip", "ether proto 0x800"),
+        (r"ether proto \ip6", "ether proto 0x86dd"),
+        (r"ether proto \arp", "ether proto 0x806"),
+        (r"ether proto \rarp", "ether proto 0x8035"),
+        (r"ether proto \decnet", "ether proto 0x6003"),
+        (r"ether proto \lat", "ether proto 0x6004"),
+        (r"ether proto \mopdl", "ether proto 0x6001"),
+        (r"ether proto \moprc", "ether proto 0x6002"),
+        (r"ether proto \sca", "ether proto 0x6007"),
+        ("ether proto loopback", "ether proto 0x9000"),
+        (
+            r"ether proto \ip or \arp",
+            "ether proto 0x800 or ether proto 0x806",
+        ),
+    ] {
+        assert_eq!(ast(named), ast(numeric), "{named:?} vs {numeric:?}");
+    }
+}
+
+#[test]
+fn unknown_protocol_names_are_rejected() {
+    // libpcap 1.10.3 has no `icmp6` or `igrp` either: they are only keywords.
+    for (filter, name) in [
+        (r"ip proto \icmp6", "icmp6"),
+        (r"ip proto \igrp", "igrp"),
+        (r"proto \icmp6", "icmp6"),
+        ("ip proto foo", "foo"),
+        (r"ip proto \6", "6"),
+        (r"ip proto \tcp&&udp", "tcp&&udp"),
+    ] {
+        let err = pktbaffle::parse(filter).expect_err(filter).to_string();
+        let want = format!("unknown ip proto '{name}'");
+        assert!(err.contains(&want), "{filter:?}: {err}");
+    }
+    let err = pktbaffle::parse(r"ether proto \foo")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ether proto 'foo'"), "{err}");
+    // A name is an id: it needs a qualifier, and one that takes names.
+    for f in [r"\tcp", r"ip \tcp", r"tcp or \udp", r"host \foo"] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
+    }
+}
+
 /// Every numeric field accepts its maximum and names the field, the value and
 /// the maximum when rejecting more. (The lexer rejects numbers over 32 bits.)
 #[test]
