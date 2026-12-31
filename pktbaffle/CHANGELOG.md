@@ -12,6 +12,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   length of a packet that a snaplen cut short. `len`, `less` and `greater` use
   it, as in libpcap's `pcap_offline_filter`. `matches` and `vm::run` still use
   the length of the slice, which gave the opposite result for such packets.
+- **Protocol names, and `\` before one that is a keyword** (#170), as in libpcap:
+  `ip proto \tcp`, `proto \udp`, `ip protochain \tcp`, `ip proto gre`,
+  `ether proto \arp`. `ip proto tcp` and `ether proto ip` without the `\` are
+  still accepted, which is an extension to libpcap's syntax.
 - **Service names in `port` and `portrange`** (#171): `port http`,
   `tcp port ssh`, `portrange 80-https`. They come from a built-in table and not
   the system's services file, so filters compile the same everywhere. As in
@@ -21,6 +25,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`src` and `dst` after `ether` need a MAC address** (#180). The direction was
+  dropped before anything else, so `ether src broadcast` tested the destination
+  address. This is a **breaking change**: `ether src broadcast`,
+  `ether dst multicast`, `ether src proto 0x800` and the like now return a parse
+  error, as in libpcap. So do `ether ip`, `ether ip6`, `ether arp` and
+  `ether rarp` (write `ether proto \ip`, or `ip`), and a MAC address right after
+  `ether` (write `ether host 00:11:22:33:44:55`).
 - **Breaking: primitives of the Ethernet header are rejected on
   `LinkType::LinuxSll`** (#181), for both targets and for `compile_linux_live`,
   as in libpcap: `ether host` / `src` / `dst`, `broadcast`, `multicast` (with or

@@ -10,7 +10,7 @@
 //! not_expr  ::= ('not' | '!')* atom
 //! atom      ::= '(' expr ')' | qualifier id | id | relation | primitive
 //! qualifier ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') | ...
-//! id        ::= ('not' | '!')* (address | number | service | '(' id (('and' | 'or') id)* ')')
+//! id        ::= ('not' | '!')* (address | number | name | '(' id (('and' | 'or') id)* ')')
 //! relation  ::= arith ('=' | '!=' | '<' | '<=' | '>' | '>=') arith
 //! arith     ::= number | proto '[' arith (':' size)? ']' | '(' arith ')' | '-' arith
 //!             | arith ('*' | '/' | '%' | '+' | '-' | '<<' | '>>' | '&' | '^' | '|') arith
@@ -19,6 +19,11 @@
 //! An `id` with no qualifier takes the one of the operand before it, so
 //! `src host A or B` is `src host A or src host B`. It is an error if there is
 //! no operand before it, or if that is not a qualified one (`tcp or 80`).
+//!
+//! A `name` is a word that is no keyword, or any word after a `\`. `port` and
+//! `portrange` take service names, `proto` and `protochain` protocol names.
+//! `ether proto`, `ip proto`, `ip6 proto` and the `protochain`s also take a
+//! keyword without the `\`, which libpcap does not.
 //!
 //! Only part of `arith` is supported: it has to fold to a constant or to one
 //! packet field with constants applied to it. A relation starts with a field,
@@ -515,17 +520,21 @@ impl Parser<'_> {
         let has_dir = self.pos > before_dir;
         let kind = match self.cur_tok() {
             Some(Token::Host) if ether => IdKind::EtherHost,
-            Some(Token::Proto) if ether => IdKind::EtherProto,
+            Some(Token::Proto) if ether && !has_dir => IdKind::EtherProto,
             Some(Token::Host) => IdKind::Host,
             Some(Token::Net) if !ether => IdKind::Net,
             Some(Token::Port) if !ether => IdKind::Port,
             Some(Token::PortRange) if !ether => IdKind::PortRange,
             // `host` is the default after a direction.
             Some(Token::Not | Token::Bang | Token::LParen) if has_dir => {
-                let kind = if ether { IdKind::EtherHost } else { IdKind::Host };
+                let kind = if ether {
+                    IdKind::EtherHost
+                } else {
+                    IdKind::Host
+                };
                 return Ok(Some(Qualifier { proto, dir, kind }));
             }
-            Some(Token::Mac(_)) if ether => {
+            Some(Token::Mac(_)) if ether && has_dir => {
                 let kind = IdKind::EtherHost;
                 return Ok(Some(Qualifier { proto, dir, kind }));
             }
@@ -533,10 +542,14 @@ impl Parser<'_> {
                 let kind = IdKind::Host;
                 return Ok(Some(Qualifier { proto, dir, kind }));
             }
-            tok if has_dir && !ether => {
+            tok if has_dir => {
+                let expected = match ether {
+                    true => "'host' or a MAC address",
+                    false => "'host', 'net', 'port', 'portrange', or an IP address",
+                };
                 return Err(self.err(format!(
-                    "expected 'host', 'net', 'port', 'portrange', or an IP address after direction qualifier, got {tok:?}"
-                )))
+                    "expected {expected} after direction qualifier, got {tok:?}"
+                )));
             }
             _ => {
                 self.pos = start;
@@ -569,10 +582,8 @@ impl Parser<'_> {
                 dir,
             },
             IdKind::EtherProto => Primitive::EtherProto(self.parse_ethertype()?),
-            // Numbers only: libpcap rejects `proto tcp`.
-            IdKind::AnyIpProto => {
-                Primitive::AnyIpProto(self.parse_num("IP protocol number", u8::MAX)?)
-            }
+            // No keywords: libpcap rejects `proto tcp`.
+            IdKind::AnyIpProto => Primitive::AnyIpProto(self.parse_proto_id()?),
             IdKind::IpProto(primitive) => primitive(self.parse_proto_num()?),
         };
         let v6 = match prim {
@@ -759,7 +770,6 @@ impl Parser<'_> {
 
     fn parse_ether_prim(&mut self) -> Result<Primitive> {
         self.advance(); // consume `ether`
-        self.parse_dir();
         match self.cur_tok() {
             Some(Token::Broadcast) => {
                 self.advance();
@@ -769,12 +779,8 @@ impl Parser<'_> {
                 self.advance();
                 Ok(Primitive::EtherMulticast)
             }
-            Some(Token::Ip)   => { self.advance(); Ok(Primitive::EtherProto(0x0800)) }
-            Some(Token::Ip6)  => { self.advance(); Ok(Primitive::EtherProto(0x86dd)) }
-            Some(Token::Arp)  => { self.advance(); Ok(Primitive::EtherProto(0x0806)) }
-            Some(Token::Rarp) => { self.advance(); Ok(Primitive::EtherProto(0x8035)) }
             tok => Err(self.err(format!(
-                "expected 'host', 'broadcast', 'multicast', 'proto', 'ip', 'ip6', 'arp', 'rarp', or a MAC address after 'ether', got {:?}",
+                "expected 'host', 'src', 'dst', 'broadcast', 'multicast', or 'proto' after 'ether', got {:?}",
                 tok
             ))),
         }
@@ -1227,66 +1233,51 @@ impl Parser<'_> {
         }
     }
 
+    /// The operand of `ether proto`: a number, a name or, unlike in libpcap, a
+    /// keyword without a `\`.
     fn parse_ethertype(&mut self) -> Result<u16> {
         let ethertype = match self.cur_tok() {
             Some(Token::Ip) => 0x0800,
             Some(Token::Ip6) => 0x86dd,
             Some(Token::Arp) => 0x0806,
             Some(Token::Rarp) => 0x8035,
+            Some(Token::Ident(name)) => ethertype_by_name(name)
+                .ok_or_else(|| self.err(format!("unknown or unsupported ether proto '{name}'")))?,
             _ => return self.parse_num("EtherType", u16::MAX),
         };
         self.advance();
         Ok(ethertype)
     }
 
+    /// The operand of `ip proto` and the like: as for `proto` or, unlike in
+    /// libpcap, a keyword without a `\`.
     fn parse_proto_num(&mut self) -> Result<u8> {
         let n = match self.cur_tok() {
-            Some(Token::Tcp) => {
-                self.advance();
-                6
-            }
-            Some(Token::Udp) => {
-                self.advance();
-                17
-            }
-            Some(Token::Icmp) => {
-                self.advance();
-                1
-            }
-            Some(Token::Icmp6) => {
-                self.advance();
-                58
-            }
-            Some(Token::Igmp) => {
-                self.advance();
-                2
-            }
-            Some(Token::Sctp) => {
-                self.advance();
-                132
-            }
-            Some(Token::Ah) => {
-                self.advance();
-                51
-            }
-            Some(Token::Esp) => {
-                self.advance();
-                50
-            }
-            Some(Token::Pim) => {
-                self.advance();
-                103
-            }
-            Some(Token::Igrp) => {
-                self.advance();
-                9
-            }
-            Some(Token::Vrrp) => {
-                self.advance();
-                112
-            }
-            _ => self.parse_num("IP protocol number", u8::MAX)?,
+            Some(Token::Tcp) => 6,
+            Some(Token::Udp) => 17,
+            Some(Token::Icmp) => 1,
+            Some(Token::Icmp6) => 58,
+            Some(Token::Igmp) => 2,
+            Some(Token::Sctp) => 132,
+            Some(Token::Ah) => 51,
+            Some(Token::Esp) => 50,
+            Some(Token::Pim) => 103,
+            Some(Token::Igrp) => 9,
+            Some(Token::Vrrp) => 112,
+            _ => return self.parse_proto_id(),
         };
+        self.advance();
+        Ok(n)
+    }
+
+    /// The operand of `proto`: a number or a name.
+    fn parse_proto_id(&mut self) -> Result<u8> {
+        let Some(Token::Ident(name)) = self.cur_tok() else {
+            return self.parse_num("IP protocol number", u8::MAX);
+        };
+        let n =
+            ip_proto_by_name(name).ok_or_else(|| self.err(format!("unknown ip proto '{name}'")))?;
+        self.advance();
         Ok(n)
     }
 
@@ -1353,4 +1344,87 @@ impl Parser<'_> {
             _ => Ok(written.or(service)),
         }
     }
+}
+
+/// The EtherTypes libpcap 1.10.3 has names for. It also has `aarp`, `atalk`,
+/// `ipx`, `iso`, `netbeui` and `stp`, which are not a single EtherType (#176).
+fn ethertype_by_name(name: &str) -> Option<u16> {
+    Some(match name {
+        "ip" => 0x0800,
+        "ip6" => 0x86dd,
+        "arp" => 0x0806,
+        "rarp" => 0x8035,
+        "decnet" => 0x6003,
+        "lat" => 0x6004,
+        "loopback" => 0x9000,
+        "mopdl" => 0x6001,
+        "moprc" => 0x6002,
+        "sca" => 0x6007,
+        _ => return None,
+    })
+}
+
+/// The IP protocols in Debian's `/etc/protocols`, which libpcap looks names up
+/// in, and their aliases. Most aliases are the name in another case, so case is
+/// ignored. Built in, so that a filter means the same on every host.
+fn ip_proto_by_name(name: &str) -> Option<u8> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "ip" => 0,
+        "hopopt" => 0,
+        "icmp" => 1,
+        "igmp" => 2,
+        "ggp" => 3,
+        "ipencap" | "ip-encap" => 4,
+        "st" => 5,
+        "tcp" => 6,
+        "egp" => 8,
+        "igp" => 9,
+        "pup" => 12,
+        "udp" => 17,
+        "hmp" => 20,
+        "xns-idp" => 22,
+        "rdp" => 27,
+        "iso-tp4" => 29,
+        "dccp" => 33,
+        "xtp" => 36,
+        "ddp" => 37,
+        "idpr-cmtp" => 38,
+        "ipv6" => 41,
+        "ipv6-route" => 43,
+        "ipv6-frag" => 44,
+        "idrp" => 45,
+        "rsvp" => 46,
+        "gre" => 47,
+        "esp" | "ipsec-esp" => 50,
+        "ah" | "ipsec-ah" => 51,
+        "skip" => 57,
+        "ipv6-icmp" => 58,
+        "ipv6-nonxt" => 59,
+        "ipv6-opts" => 60,
+        "rspf" | "cphb" => 73,
+        "vmtp" => 81,
+        "eigrp" => 88,
+        "ospf" | "ospfigp" => 89,
+        "ax.25" => 93,
+        "ipip" => 94,
+        "etherip" => 97,
+        "encap" => 98,
+        "pim" => 103,
+        "ipcomp" => 108,
+        "vrrp" => 112,
+        "l2tp" => 115,
+        "isis" => 124,
+        "sctp" => 132,
+        "fc" => 133,
+        "mobility-header" => 135,
+        "udplite" => 136,
+        "mpls-in-ip" => 137,
+        "manet" => 138,
+        "hip" => 139,
+        "shim6" => 140,
+        "wesp" => 141,
+        "rohc" => 142,
+        "ethernet" => 143,
+        _ => return None,
+    })
 }

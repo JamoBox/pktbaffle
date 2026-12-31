@@ -183,7 +183,14 @@ ip6                       # Any IPv6 packet
 proto 47                  # IP protocol number (47 = GRE), IPv4 or IPv6
 ip proto 47               # The same, IPv4 only
 ip6 proto 47              # The same, IPv6 only
+
+ip proto gre              # A protocol by name
+ip proto \tcp             # A name that is also a keyword takes a backslash
 ```
+
+`proto`, `ip proto`, `ip6 proto`, `ip protochain` and `ip6 protochain` take a number or a name. The names are those in Debian's `/etc/protocols`, such as `gre`, `ospf`, `eigrp`, `l2tp` and `ipv6-icmp`, in upper or lower case. They are built in, whereas libpcap reads the file on the host. Any other name is a `ParseError`; as in libpcap, that includes `\icmp6` and `\igrp`.
+
+As in libpcap, a name that is also a keyword (`tcp`, `udp`, `icmp`, `ip`, ...) needs a backslash. pktbaffle also accepts these without one after `ip proto`, `ip6 proto` and the `protochain`s (`ip proto tcp`), and `ip`, `ip6`, `arp` and `rarp` after `ether proto`. That is an extension: libpcap and tcpdump report a syntax error, so write the backslash in filters you share with them. A backslash also needs quoting in most shells and in Rust strings: `r"ip proto \tcp"`.
 
 `tcp`, `udp`, `sctp`, `ah`, `esp`, `pim` and `proto N` match IPv4 and IPv6, as in libpcap; `icmp`, `igmp` and `vrrp` are IPv4-only. On IPv6 the protocol is the header's next-header field or, if that is a fragment header, the next header inside it.
 
@@ -274,8 +281,13 @@ ether broadcast                  # ff:ff:ff:ff:ff:ff
 ether proto 0x0800               # EtherType = IPv4
 ether proto 0x0806               # EtherType = ARP
 ether proto 0x86dd               # EtherType = IPv6
+ether proto \arp                 # EtherType by name
 ether proto 0x42                 # 802.2 LLC frame with DSAP 0x42 (spanning tree)
 ```
+
+The EtherType names are `ip`, `ip6`, `arp`, `rarp`, `decnet`, `lat`, `loopback`, `mopdl`, `moprc` and `sca`; see [Protocols](#protocols) for the backslash. libpcap's other names are not supported; write the number: `aarp` is 0x80f3, `atalk` 0x809b, `ipx` 0xe0, `iso` 0xfe, `netbeui` 0xf0 and `stp` 0x42.
+
+`src` and `dst` apply to a MAC address only: `ether src broadcast` and `ether src proto 0x0800` are a `ParseError`, as in libpcap.
 
 An EtherType is above 1500: a lower value in that field is the length of an 802.3 frame with an 802.2 LLC header. As in libpcap, `ether proto` looks there for some numbers:
 

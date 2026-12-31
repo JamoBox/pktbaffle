@@ -41,6 +41,9 @@
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
 //! | `tcp host X`, `ip port N`, ... | Accepted as `tcp and host X` | libpcap: "'tcp' modifier applied to host" |
+//! | `ip proto tcp`, `ether proto ip`, ... | Accepted as `ip proto \tcp` | libpcap: "syntax error" for a keyword without the `\` (#170) |
+//! | `ip proto gre`, ... | Built-in names, in any case | libpcap reads the host's `/etc/protocols`, which has one or two spellings of each |
+//! | `ether proto \ipx`, `\stp`, `\iso`, `\netbeui`, `\atalk`, `\aarp` | `Err(ParseError)` | Not a single EtherType (#176) |
 //! | `vlan (5)`, `mpls (5)`, `pppoes (5)` | `Err(ParseError)` | Write the number without parentheses |
 //! | filters that never match | `Err(CodegenError)` | "expression rejects all packets", as in libpcap, but each finds a few that the other compiles |
 //! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
@@ -209,6 +212,15 @@ fn ip_proto_and_protochain() {
         "ip6 proto 58",
         "ip protochain 6",
         "ip6 protochain 58",
+        r"ip proto \tcp",
+        r"ip6 proto \udp",
+        r"ip protochain \tcp",
+        r"proto \udp",
+        "ip proto gre",
+        "ip proto ospf",
+        // Accepted as an extension: libpcap wants the `\`.
+        "ip proto tcp",
+        "ip6 proto icmp6",
     ]);
 }
 
@@ -224,11 +236,51 @@ fn ethernet_primitives() {
         "ether dst aa:bb:cc:dd:ee:ff",
         "ether broadcast",
         "ether multicast",
+        "ether src host 11:22:33:44:55:66",
+        "ether src or dst 11:22:33:44:55:66",
+        "ether src (11:22:33:44:55:66)",
         "ether proto 0x0800",
+        r"ether proto \ip",
+        r"ether proto \arp",
+        r"ether proto \ip6",
+        // Accepted as an extension: libpcap wants the `\`.
         "ether proto ip",
         "ether proto arp",
         "ether proto ip6",
     ]);
+}
+
+/// All a syntax error in libpcap 1.10.3 (#180). The direction used to be
+/// dropped, so `ether src broadcast` tested the destination.
+#[test]
+fn ether_direction_needs_a_mac_address() {
+    for f in [
+        "ether src broadcast",
+        "ether dst broadcast",
+        "ether src or dst broadcast",
+        "ether src multicast",
+        "ether dst multicast",
+        "ether src and dst multicast",
+        "ether src proto 0x800",
+        "ether dst proto 0x800",
+        r"ether src proto \ip",
+        "ether src ip",
+        "ether dst arp",
+        "ether src and ip",
+        "ether ip",
+        "ether ip6",
+        "ether arp",
+        "ether rarp",
+        "ether 00:11:22:33:44:55",
+        "ether not 00:11:22:33:44:55",
+        "ether (00:11:22:33:44:55)",
+    ] {
+        for link in [LinkType::Ethernet, LinkType::LinuxSll] {
+            for target in [Target::Classic, Target::Extended] {
+                assert!(compile(f, link, target).is_err(), "{f:?} on {link:?}");
+            }
+        }
+    }
 }
 
 // ── Syntax parity: broadcast / multicast ─────────────────────────────────────
@@ -1329,6 +1381,10 @@ fn names_compile_like_the_numbers_they_stand_for() {
         ("port domain", "port 53"),
         ("udp port domain", "udp port 53"),
         ("sctp port domain", "sctp port 53"),
+        // The `\` that protocol names take (#170) works here too.
+        (r"port \http", "tcp port 80"),
+        (r"portrange \ssh-telnet", "tcp portrange 22-23"),
+        (r"ip proto \tcp or port http", "ip proto 6 or tcp port 80"),
         ("port http or https", "tcp port 80 or port 443"),
         ("port (http or 22)", "tcp port 80 or port 22"),
         ("port not http", "not tcp port 80"),
@@ -1394,6 +1450,9 @@ fn unknown_names_are_rejected() {
         ("udp portrange ssh-telnet", "the port is a tcp service"),
         ("port nosuchservice", "unknown port 'nosuchservice'"),
         ("port HTTP", "unknown port 'HTTP'"),
+        // Services and protocols are looked up separately.
+        (r"port \tcp", "unknown port 'tcp'"),
+        ("ip proto http", "unknown ip proto 'http'"),
         ("portrange ssh-nosuch", "unknown port 'nosuch'"),
         ("portrange ftp-data", "unknown port 'data'"),
         ("portrange ftp-data-22", "unknown port 'data'"),
