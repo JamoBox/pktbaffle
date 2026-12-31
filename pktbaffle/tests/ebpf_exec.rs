@@ -488,6 +488,9 @@ mod parity {
         "ip proto 17",
         "ip6 proto 6",
         "ip6 proto 17",
+        "ip protochain 6",
+        "ip6 protochain 6",
+        "protochain 6 and not tcp",
         "ether proto 0x0800",
         "ether proto 0x86dd",
         // ── IPv4 hosts and networks
@@ -715,6 +718,8 @@ mod parity {
             ("ipv6_sctp", ipv6(None, 132)),
             ("ipv6_frag_tcp", ipv6(Some((44, 1)), 6)),
             ("ipv6_later_frag_udp", ipv6(Some((44, 0x28)), 17)),
+            ("ipv6_hop_by_hop_tcp", ipv6(Some((0, 0)), 6)),
+            ("ipv6_ah_tcp", ipv6(Some((51, 0)), 6)),
             (
                 "ipv4_bcast_tcp",
                 eth_ipv4_tcp(MAC_BCAST, MAC_A, IP_A, [255; 4], 1234, 80, 0x02, 0),

@@ -3596,3 +3596,154 @@ fn names_have_libpcap_verdicts() {
     ];
     check_verdicts(ALL_LINKS, NAME_VERDICTS, &frames);
 }
+
+// ── Header chains: `protochain` (#163, #189) ─────────────────────────────────
+
+/// Ethernet / IP / a header of each type in `chain`, the last without a chain
+/// of its own. AH is 24 bytes long, a fragment header 8, any other 16.
+fn chained(v6: bool, chain: &[u8]) -> Vec<u8> {
+    let mut p = ip_packet(v6, None, chain[0]);
+    p.truncate(if v6 { 40 } else { 20 });
+    for next in chain.windows(2) {
+        let (len, size) = match next[0] {
+            51 => (4, 24),
+            44 => (0, 8),
+            _ => (1, 16),
+        };
+        // Not a protocol any test looks for, should the walk go astray.
+        let mut header = vec![0xfd; size];
+        header[..2].copy_from_slice(&[next[1], len]);
+        p.extend(header);
+    }
+    p.extend([0xfd; 20]);
+    frame(if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 }, p)
+}
+
+/// libpcap 1.10.3's verdicts (`pcap_compile` + `bpf_filter`, the same on
+/// DLT_EN10MB, DLT_RAW and DLT_LINUX_SLL) for the frames in
+/// [`protochain_walks_headers_like_libpcap`], in that order: 5 IPv4, 10 IPv6.
+const PROTOCHAIN_VERDICTS: &[(&str, [u8; 15])] = &[
+    (
+        "ip protochain 6",
+        [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ip protochain 50",
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ip protochain 51",
+        [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ip6 protochain 6",
+        [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+    ),
+    (
+        "ip6 protochain 0",
+        [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0],
+    ),
+    (
+        "ip6 protochain 60",
+        [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0],
+    ),
+    (
+        "ip6 protochain 59",
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    ),
+    (
+        "ip6 protochain 44 and ip6 protochain 6",
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    ),
+    (
+        "ip6 protochain 6 and not ip6 proto 6",
+        [0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0],
+    ),
+    (
+        "ip6 proto 0 and ip6 protochain 6",
+        [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0],
+    ),
+    (
+        "ip6 and not ip6 protochain 6",
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
+    ),
+    (
+        "protochain 6",
+        [1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+    ),
+    (
+        "ip protochain 6 or ip6 protochain 6",
+        [1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+    ),
+    (
+        "not protochain 6",
+        [0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
+    ),
+    (
+        "protochain 6 and not tcp",
+        [0, 1, 0, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0],
+    ),
+    (
+        "tcp or protochain 17",
+        [1, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0],
+    ),
+    (
+        "protochain (6 or 17)",
+        [1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0],
+    ),
+    (
+        r"protochain \udp",
+        [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0],
+    ),
+];
+
+#[test]
+fn protochain_walks_headers_like_libpcap() {
+    let frames = [
+        chained(false, &[6]),
+        chained(false, &[51, 6]),
+        chained(false, &[17]),
+        chained(false, &[51, 50]),
+        // Only IPv6 has the other headers.
+        chained(false, &[60, 6]),
+        chained(true, &[6]),
+        chained(true, &[0, 6]),
+        chained(true, &[43, 6]),
+        chained(true, &[60, 6]),
+        chained(true, &[44, 6]),
+        chained(true, &[0, 60, 6]),
+        chained(true, &[51, 6]),
+        chained(true, &[17]),
+        chained(true, &[0, 17]),
+        // "No next header" ends the chain.
+        chained(true, &[59, 6]),
+    ];
+    check_verdicts(ALL_LINKS, PROTOCHAIN_VERDICTS, &frames);
+}
+
+/// Where this differs from libpcap 1.10.3 (`pcap_compile` + `bpf_filter`):
+/// that misses the first two, as it loses the offset after an AH, and matches
+/// the last, as it has no limit on the number of headers.
+#[test]
+fn protochain_continues_after_ah_and_stops_after_8_headers() {
+    let up_to_8 = [[60; 8].as_slice(), &[6]].concat();
+    let past_8 = [[60; 9].as_slice(), &[6]].concat();
+    let frames = [
+        chained(false, &[51, 51, 6]),
+        chained(true, &[0, 51, 60, 6]),
+        chained(true, &up_to_8),
+        chained(true, &past_8),
+    ];
+    check_verdicts(ALL_LINKS, &[("protochain 6", [1, 1, 1, 0])], &frames);
+}
+
+/// A header that is cut off drops the packet, whatever `not` is around it.
+/// Verdicts of libpcap 1.10.3.
+#[test]
+fn protochain_drops_truncated_chains() {
+    let mut whole = chained(true, &[0, 17]);
+    whole.truncate(14 + 40 + 2);
+    let cut = whole[..14 + 40 + 1].to_vec();
+    let table = [("not protochain 6", [1, 0]), ("protochain 0", [1, 1])];
+    check_verdicts(ALL_LINKS, &table, &[whole, cut]);
+}
