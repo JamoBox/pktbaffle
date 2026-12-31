@@ -172,7 +172,7 @@ let mut cap = Capture::live("eth0")
 
 Filters are compiled with [pktbaffle](../) and applied in the kernel (or Npcap driver on Windows), so only matching packets ever reach your process. This is far more efficient than filtering in userspace.
 
-`filter()` accepts a `&str`, an `Option<&str>`, or `None`. Passing `None` (or an `Option` containing `None`) is a no-op — equivalent to not calling `.filter()` at all. This lets you pass an optional filter from a variable without a conditional branch:
+`filter()` accepts a `&str`, an `Option<&str>`, or `None`. Passing `None` (or an `Option` containing `None`) is a no-op — equivalent to not calling `.filter()` at all. An empty or blank string also captures every packet, as in libpcap. This lets you pass an optional filter from a variable without a conditional branch:
 
 ```rust
 // Always filter — pass a &str directly

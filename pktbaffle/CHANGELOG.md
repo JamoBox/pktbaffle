@@ -58,6 +58,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **An empty or whitespace-only filter matches every packet** (#168), as in
+  libpcap. It was a parse error.
 - **Breaking: `len & 1` is a parse error** (#169, #206), as in libpcap. It was
   read as `len & 1 != 0`.
 - **`ether[...]` compiles on `LinkType::RawIp` for classic BPF** (#177), counting

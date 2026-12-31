@@ -84,7 +84,7 @@ $ cargo run --example dump_filter -- --ebpf "tcp port 80"
 
 ## Filter expression language
 
-The filter language is identical to the one accepted by `tcpdump` and `pcap_compile(3)`. A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped.
+The filter language is identical to the one accepted by `tcpdump` and `pcap_compile(3)`. A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
 
 Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
 
@@ -746,7 +746,7 @@ cbpf.matches_with_len(&raw_frame[..60], 1500);
 
 ## Parsing only
 
-Call `pktbaffle::parse` to turn a filter string into an AST (`ast::Expr`) without generating any bytecode. Useful for validating expressions, linting, or building your own code generator:
+Call `pktbaffle::parse` to turn a filter string into an AST (`ast::Expr`) without generating any bytecode. Useful for validating expressions, linting, or building your own code generator. An empty filter gives the same AST as `0 = 0`, which is always true.
 
 ```rust
 let expr = pktbaffle::parse("host 10.0.0.1 and tcp port 22")?;

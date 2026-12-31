@@ -417,6 +417,7 @@ fn byte_access() {
             "icmp-echo = icmp[0]",
             "2 = len",
             "1 = 1",
+            "",
             "ip[ip[0]&0xf*4] = 0",
             "tcp[tcp[12]>>4] = 0",
             "tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x47455420",

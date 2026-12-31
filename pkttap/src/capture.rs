@@ -62,7 +62,8 @@ impl CaptureBuilder {
     ///
     /// Accepts a `&str`, an `Option<&str>`, or `None`. Passing `None` (or an
     /// `Option` that is `None`) is a no-op — all packets are captured, the
-    /// same as not calling `.filter()` at all. This lets callers pass an
+    /// same as not calling `.filter()` at all. An empty or blank string also
+    /// matches every packet, as in libpcap. This lets callers pass an
     /// optional filter from a variable without a separate `if let`:
     ///
     /// ```no_run

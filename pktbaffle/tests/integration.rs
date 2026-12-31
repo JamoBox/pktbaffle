@@ -560,10 +560,18 @@ fn dangling_logical_operators_are_errors() {
 // ── Error cases ───────────────────────────────────────────────────────────────
 
 #[test]
-fn empty_filter_is_error() {
-    // An empty string produces no tokens; parse should return an error.
-    let result = compile("", LinkType::Ethernet, Target::Classic);
-    assert!(result.is_err());
+fn only_a_wholly_empty_filter_may_lack_a_primitive() {
+    // As libpcap 1.10.3: blank filters match everything (#168), but an empty
+    // operand or group is a syntax error.
+    for f in ["", "   ", "\t\r\n "] {
+        assert_eq!(
+            pktbaffle::parse(f).unwrap(),
+            pktbaffle::parse("0 = 0").unwrap()
+        );
+    }
+    for f in ["()", "( )", "not", "!", "tcp and ()"] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be a parse error");
+    }
 }
 
 #[test]

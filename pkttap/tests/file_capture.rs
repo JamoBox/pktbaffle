@@ -190,14 +190,17 @@ fn filter_none_captures_all_packets() {
     let udp = common::udp_frame(53);
     let tmp = common::temp_file(&common::pcap_bytes(1, &[&tcp, &udp]));
 
-    // None is equivalent to no filter — both packets should arrive
-    let mut cap = Capture::from_file(tmp.path())
-        .filter(None::<&str>)
-        .open()
-        .unwrap();
-    assert!(cap.next().unwrap().is_some());
-    assert!(cap.next().unwrap().is_some());
-    assert!(cap.next().unwrap().is_none());
+    // None is equivalent to no filter, and an empty one matches everything
+    // (#168) — both packets should arrive
+    for filter in [None, Some(""), Some("  ")] {
+        let mut cap = Capture::from_file(tmp.path())
+            .filter(filter)
+            .open()
+            .unwrap();
+        assert!(cap.next().unwrap().is_some());
+        assert!(cap.next().unwrap().is_some());
+        assert!(cap.next().unwrap().is_none());
+    }
 }
 
 #[test]

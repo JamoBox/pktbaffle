@@ -1801,14 +1801,28 @@ fn ether_port_returns_error() {
     );
 }
 
-/// A completely empty filter string is invalid.
+/// libpcap 1.10.3 compiles an empty or blank filter to a single accepting `ret`
+/// (#168).
 #[test]
-fn empty_filter_returns_error() {
-    let result = compile("", LinkType::Ethernet, Target::Classic);
-    assert!(
-        result.is_err(),
-        "empty filter string should return an error"
-    );
+fn empty_filter_is_a_single_ret() {
+    use pktbaffle::{
+        bpf::{Insn, BPF_ACCEPT},
+        ebpf,
+    };
+    for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+        for filter in ["", "   ", "\t\n "] {
+            let prog = compile(filter, link, Target::Classic).unwrap();
+            assert_eq!(prog.instructions(), [Insn::ret_k(BPF_ACCEPT)], "{filter:?}");
+
+            let prog = compile(filter, link, Target::Extended).unwrap();
+            let insns = prog.as_extended().unwrap().instructions();
+            // After the prologue's two loads: `return XDP_PASS`.
+            assert_eq!(
+                insns[2..],
+                [ebpf::Insn::mov64_imm(0, 2), ebpf::Insn::exit()]
+            );
+        }
+    }
 }
 
 /// `pppoes 65536` has a session ID that exceeds u16::MAX — must return Err.

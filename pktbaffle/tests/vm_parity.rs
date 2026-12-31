@@ -19,6 +19,18 @@ fn run_filter(filter: &str, pkt: &[u8]) -> bool {
     pktbaffle::vm::run(prog.instructions(), pkt)
 }
 
+// ── Empty filter ─────────────────────────────────────────────────────────────
+
+/// As libpcap 1.10.3 (#168).
+#[test]
+fn empty_filter_matches_everything() {
+    for filter in ["", " \t\n"] {
+        for pkt in [&[][..], &[0], &tcp(IP_A, IP_B, 1234, 80)] {
+            assert!(run_filter(filter, pkt), "{filter:?} on {} bytes", pkt.len());
+        }
+    }
+}
+
 // ── Host filters ─────────────────────────────────────────────────────────────
 
 #[test]

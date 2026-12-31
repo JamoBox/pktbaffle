@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **An empty or blank filter string captures every packet** (#168), as in
+  libpcap. `open` returned a parse error.
 - **Filters on pcapng files use the link type of each packet's interface**
   (#276). They were always compiled for Ethernet, so they gave wrong results for
   raw IP and cooked captures, and `inbound` and `outbound` were rejected. Files

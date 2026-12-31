@@ -6,6 +6,7 @@
 //! right: `a or b and c` is `(a or b) and c`.
 //!
 //! ```text
+//! filter    ::= expr?                                  // empty = match all
 //! expr      ::= not_expr (('and' | 'or')? not_expr)*   // juxtaposition = AND
 //! not_expr  ::= ('not' | '!')* atom
 //! atom      ::= '(' expr ')' | qualifier id | id | relation | primitive
@@ -32,7 +33,8 @@ use crate::error::{Error, Result};
 use crate::lexer::{Spanned, Token};
 use crate::services;
 
-/// Parse a slice of [`Spanned`] tokens into a filter expression tree.
+/// Parse a slice of [`Spanned`] tokens into a filter expression tree. No tokens
+/// give one that is always true.
 ///
 /// This is the low-level entry point. Most callers should use
 /// [`pktbaffle::parse`][crate::parse], which handles lexing automatically.
@@ -51,6 +53,16 @@ use crate::services;
 /// println!("{expr:#?}");
 /// ```
 pub fn parse(tokens: &[Spanned]) -> Result<Expr> {
+    if tokens.is_empty() {
+        // libpcap's `prog: null` accepts every packet (#168). So does `0 = 0`,
+        // which codegen folds away.
+        let zero = Arith(vec![ArithTerm::Const(0)]);
+        return Ok(Expr::Primitive(Primitive::Relation(Relation {
+            left: zero.clone(),
+            op: CmpOp::Eq,
+            right: zero,
+        })));
+    }
     let mut p = Parser {
         tokens,
         pos: 0,
