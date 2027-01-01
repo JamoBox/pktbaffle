@@ -31,7 +31,7 @@ use std::net::IpAddr;
 use crate::ast::*;
 use crate::codegen::{DECNET, ISIS};
 use crate::error::{Error, Result};
-use crate::lexer::{Spanned, Token};
+use crate::lexer::{parse_int, Spanned, Token};
 use crate::services;
 
 /// Parse the [`Spanned`] tokens of `src` into a filter expression tree. No tokens
@@ -1185,25 +1185,35 @@ impl Parser<'_> {
     fn parse_portrange(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
         let start = self.pos;
         let ((lo, lo_service), (hi, hi_service)) = match self.cur_tok() {
-            // `http-https` is one token. libpcap splits at the first `-`, so
+            // `http-https` is one word. libpcap splits it at the first `-`, so
             // `ftp-data` is no service here but a range from `ftp` to `data`.
             Some(Token::Ident(range)) if range.contains('-') => {
                 let (lo, hi) = range.split_once('-').expect("a `-`");
-                let bounds = (self.service(lo)?, self.service(hi)?);
+                let bounds = (self.range_bound(lo)?, self.range_bound(hi)?);
                 self.advance();
                 bounds
             }
-            tok => {
-                let is_name = matches!(tok, Some(Token::Ident(_)));
-                let lo = self.parse_port_num()?;
-                match self.eat(&Token::Minus) {
-                    true => (lo, self.parse_port_num()?),
-                    false if is_name => {
-                        return Err(self.unexpected("'-' after a service name in 'portrange'"))
-                    }
-                    // A single port is a range of one, as in libpcap.
-                    false => (lo, lo),
-                }
+            // `80-90`, `80 - 90` or `http - https`.
+            _ if self.peek_tok(1) == Some(&Token::Minus) => {
+                let bound = |p: &Self| match p.cur_tok() {
+                    Some(Token::Ident(name)) => p.range_bound(name),
+                    Some(Token::Num(_)) => p.range_bound(p.cur_text()),
+                    _ => Err(p.unexpected("a port number or service name")),
+                };
+                let lo = bound(self)?;
+                self.pos += 2;
+                let hi = bound(self)?;
+                self.advance();
+                (lo, hi)
+            }
+            Some(Token::Ident(_)) => {
+                self.parse_port_num()?;
+                return Err(self.unexpected("'-' after a service name in 'portrange'"));
+            }
+            // A single port is a range of one, as in libpcap.
+            _ => {
+                let port = self.parse_port_num()?;
+                (port, port)
             }
         };
         // Services on different protocols leave the range on any.
@@ -1516,6 +1526,14 @@ impl Parser<'_> {
             _ => return Err(self.unexpected(what)),
         };
         self.advance();
+        self.bounded(what, n, max)
+    }
+
+    /// `n` as a `T`, or an error if it is over `max`.
+    fn bounded<T>(&self, what: &str, n: u64, max: T) -> Result<T>
+    where
+        T: TryFrom<u64> + PartialOrd + std::fmt::Display,
+    {
         match T::try_from(n) {
             Ok(v) if v <= max => Ok(v),
             // libpcap's wording for `vlan`, `mpls` and `pppoes`.
@@ -1549,6 +1567,17 @@ impl Parser<'_> {
             return Ok(service);
         }
         Ok((self.parse_num("port number", u16::MAX)?, None))
+    }
+
+    /// One end of a `portrange`. As in libpcap, a leading `0` does not make it
+    /// octal. Hex is an extension.
+    fn range_bound(&self, word: &str) -> Result<(u16, Option<Proto>)> {
+        if !word.starts_with(|c: char| c.is_ascii_digit()) {
+            return self.service(word);
+        }
+        let n = parse_int(word, 10, 0)
+            .map_err(|_| self.err(format!("invalid port number '{word}'")))?;
+        Ok((self.bounded("port number", n, u16::MAX)?, None))
     }
 
     /// The port of a service, and its protocol if it has only one.

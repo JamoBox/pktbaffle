@@ -225,6 +225,22 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
             }
         }
 
+        // ── IPv6 and MAC addresses with `:` ──────────────────────────────────
+        if bytes[pos].is_ascii_hexdigit() || bytes[pos] == b':' {
+            let literal = take_while(&src[pos..], |c| {
+                c.is_ascii_hexdigit() || matches!(c, ':' | '.')
+            });
+            // Otherwise a `:` is a separator, as in `tcp[0:2]`.
+            if literal.contains(':') {
+                let v6 = literal.parse().ok().map(Token::Ipv6);
+                if let Some(token) = v6.or_else(|| parse_mac(literal).map(Token::Mac)) {
+                    push!(token);
+                    pos += literal.len();
+                    continue;
+                }
+            }
+        }
+
         // ── single-character tokens ──────────────────────────────────────────
         match bytes[pos] {
             b'(' => {
@@ -248,27 +264,6 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
                 continue;
             }
             b':' => {
-                // A leading `::` may begin an IPv6 address (e.g. `::1`, `::ffff:192.0.2.1`).
-                if pos + 1 < len && bytes[pos + 1] == b':' {
-                    let start = pos;
-                    let mut tmp = pos;
-                    while tmp < len
-                        && (bytes[tmp].is_ascii_hexdigit()
-                            || bytes[tmp] == b':'
-                            || bytes[tmp] == b'.')
-                    {
-                        tmp += 1;
-                    }
-                    let candidate = &src[start..tmp];
-                    if let Ok(addr) = candidate.parse::<std::net::Ipv6Addr>() {
-                        tokens.push(Spanned {
-                            token: Token::Ipv6(addr),
-                            offset: start,
-                        });
-                        pos = tmp;
-                        continue;
-                    }
-                }
                 push!(Token::Colon);
                 pos += 1;
                 continue;
@@ -336,146 +331,32 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
             _ => {}
         }
 
-        // ── hex literals 0x… ─────────────────────────────────────────────────
-        if bytes[pos] == b'0' && pos + 1 < len && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X')
-        {
-            let start = pos;
-            pos += 2;
-            while pos < len && bytes[pos].is_ascii_hexdigit() {
-                pos += 1;
-            }
-            let n = parse_int(&src[start..pos], start)?;
-            tokens.push(Spanned {
-                token: Token::Num(n),
-                offset: start,
-            });
-            continue;
-        }
-
-        // ── numeric / IPv4 / MAC starts with a digit ─────────────────────────
-        if bytes[pos].is_ascii_digit() {
-            let start = pos;
-            // Consume alphanumeric and dots, but NOT colons.  A colon after a
-            // number is usually the range separator in byte-access syntax
-            // (e.g. tcp[0:2]) and must not be greedily consumed here.
-            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'.') {
-                pos += 1;
-            }
-            // Digit-starting MACs (e.g. 00:11:22:33:44:55) still need colon
-            // support.  Speculatively extend when followed by exactly five
-            // ":XX" segments and the whole thing parses as a MAC.
-            if pos < len && bytes[pos] == b':' {
-                let mut tmp = pos;
-                let mut ok = true;
-                for _ in 0..5 {
-                    if tmp >= len || bytes[tmp] != b':' {
-                        ok = false;
-                        break;
-                    }
-                    tmp += 1;
-                    let seg_start = tmp;
-                    while tmp < len && bytes[tmp].is_ascii_hexdigit() {
-                        tmp += 1;
-                    }
-                    if tmp == seg_start || tmp - seg_start > 2 {
-                        ok = false;
-                        break;
-                    }
-                }
-                // If another ':' follows the 6th group, there are more segments —
-                // this is a full-form IPv6 address, not a MAC.
-                if ok && tmp < len && bytes[tmp] == b':' {
-                    ok = false;
-                }
-                if ok {
-                    if let Some(mac) = parse_mac(&src[start..tmp]) {
-                        tokens.push(Spanned {
-                            token: Token::Mac(mac),
-                            offset: start,
-                        });
-                        pos = tmp;
-                        continue;
-                    }
-                }
-            }
-            // Digit-first IPv6 (e.g. 2001:db8::1): MAC detection above didn't
-            // match, but a trailing ':' may still begin an IPv6 address.
-            // Speculatively extend through hex digits, colons and dots (an
-            // embedded IPv4 tail, as in `64:ff9b::192.0.2.1`); commit only when
-            // the candidate contains '::' or two or more colons.
-            if pos < len && bytes[pos] == b':' {
-                let mut tmp = pos;
-                while tmp < len
-                    && (bytes[tmp].is_ascii_hexdigit() || bytes[tmp] == b':' || bytes[tmp] == b'.')
+        // ── words: numbers, IPv4 and other MAC addresses, keywords, names ────
+        if bytes[pos].is_ascii_alphanumeric() {
+            // As in libpcap's scanner, a `-` inside a word is part of it.
+            let word = take_while(&src[pos..], |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+            })
+            .trim_end_matches(['-', '_']);
+            let token = if let Some(mac) = parse_mac(word) {
+                Token::Mac(mac)
+            } else if bytes[pos].is_ascii_digit() && !word.contains(['-', '_']) {
+                parse_numlike(word, pos)?
+            } else {
+                keyword_or_ident(word)
+            };
+            // Unlike in libpcap, `10-2` is a subtraction, or a range of ports.
+            if matches!(token, Token::Ident(_)) {
+                if let Some(operands) =
+                    split_operands(word, pos, bytes.get(pos + word.len()) == Some(&b'['))
                 {
-                    tmp += 1;
-                }
-                let candidate = &src[start..tmp];
-                if looks_like_ipv6(candidate) {
-                    if let Ok(addr) = candidate.parse::<std::net::Ipv6Addr>() {
-                        tokens.push(Spanned {
-                            token: Token::Ipv6(addr),
-                            offset: start,
-                        });
-                        pos = tmp;
-                        continue;
-                    }
-                }
-            }
-            let raw = &src[start..pos];
-            let tok = parse_numlike(raw, start)?;
-            tokens.push(Spanned {
-                token: tok,
-                offset: start,
-            });
-            continue;
-        }
-
-        // ── identifiers / keywords / IPv6 ────────────────────────────────────
-        if bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_' {
-            let start = pos;
-            while pos < len
-                && (bytes[pos].is_ascii_alphanumeric()
-                    || bytes[pos] == b'_'
-                    || bytes[pos] == b':'   // IPv6 and MACs
-                    || bytes[pos] == b'.'   // IPv4-mapped
-                    // Hyphen followed by alpha: allows tcp-syn, icmp-echo, etc.
-                    || (bytes[pos] == b'-'
-                        && pos + 1 < len
-                        && bytes[pos + 1].is_ascii_alphabetic()))
-            {
-                pos += 1;
-            }
-            let word = &src[start..pos];
-
-            // IPv6 contains "::" or 2+ colons.
-            if looks_like_ipv6(word) {
-                if let Ok(addr) = word.parse::<std::net::Ipv6Addr>() {
-                    tokens.push(Spanned {
-                        token: Token::Ipv6(addr),
-                        offset: start,
-                    });
+                    tokens.extend(operands);
+                    pos += word.len();
                     continue;
                 }
             }
-            // MAC: exactly five colons, all hex digits between them.
-            if looks_like_mac(word) {
-                if let Some(mac) = parse_mac(word) {
-                    tokens.push(Spanned {
-                        token: Token::Mac(mac),
-                        offset: start,
-                    });
-                    continue;
-                }
-            }
-
-            // Neither, so a `:` is a separator, as in `tcp[tcpflags:1]` (#166).
-            let word = word.split(':').next().unwrap_or(word);
-            pos = start + word.len();
-            tokens.push(Spanned {
-                token: keyword_or_ident(word),
-                offset: start,
-            });
+            push!(token);
+            pos += word.len();
             continue;
         }
 
@@ -500,12 +381,43 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
     Ok(tokens)
 }
 
-fn looks_like_ipv6(s: &str) -> bool {
-    s.contains("::") || s.bytes().filter(|&b| b == b':').take(2).count() >= 2
+/// The start of `s`, up to the first character that is not `wanted`.
+fn take_while(s: &str, wanted: impl Fn(char) -> bool) -> &str {
+    &s[..s.find(|c| !wanted(c)).unwrap_or(s.len())]
 }
 
-fn looks_like_mac(s: &str) -> bool {
-    s.bytes().filter(|&b| b == b':').take(6).count() == 5
+/// The tokens of a word like `10-2`, `len-14` or `tcp-syn-1`, or `None` if
+/// anything in it is not a number, a named constant or `len`. If the word is
+/// `indexed`, as in `64-ip[8]`, its last operand is the protocol of a field.
+fn split_operands(word: &str, offset: usize, indexed: bool) -> Option<Vec<Spanned>> {
+    let operand = |s: &str| match parse_int(s, 8, 0) {
+        Ok(n) => Some(Token::Num(n)),
+        Err(_) => Some(keyword_or_ident(s)).filter(|t| matches!(t, Token::Num(_) | Token::Len)),
+    };
+    let mut tokens = Vec::new();
+    let mut rest = word;
+    while !rest.is_empty() {
+        let (token, len) = if rest.starts_with('-') {
+            (Token::Minus, 1)
+        } else {
+            // Up to the second `-` if that is a name, as in `tcp-syn-1`.
+            let mut hyphens = rest.match_indices('-').map(|(i, _)| i);
+            let first = hyphens.next().unwrap_or(rest.len());
+            let second = hyphens.next().unwrap_or(rest.len());
+            [second, first]
+                .into_iter()
+                .find_map(|end| Some((operand(&rest[..end])?, end)))
+                .or_else(|| {
+                    (indexed && !rest.contains('-')).then(|| (keyword_or_ident(rest), rest.len()))
+                })?
+        };
+        tokens.push(Spanned {
+            token,
+            offset: offset + word.len() - rest.len(),
+        });
+        rest = &rest[len..];
+    }
+    Some(tokens)
 }
 
 fn parse_numlike(raw: &str, offset: usize) -> Result<Token> {
@@ -535,28 +447,17 @@ fn parse_numlike(raw: &str, offset: usize) -> Result<Token> {
         }
         return Ok(Token::Ipv4(octets, parts));
     }
-    // IPv6 (contains "::" or two or more colons)
-    if looks_like_ipv6(raw) {
-        if let Ok(addr) = raw.parse::<std::net::Ipv6Addr>() {
-            return Ok(Token::Ipv6(addr));
-        }
-    }
-    // MAC (five colons)
-    if looks_like_mac(raw) {
-        if let Some(mac) = parse_mac(raw) {
-            return Ok(Token::Mac(mac));
-        }
-    }
-    parse_int(raw, offset).map(Token::Num)
+    parse_int(raw, 8, offset).map(Token::Num)
 }
 
-/// Parse an integer literal the way libpcap's scanner does: `0x`/`0X` hex, a
-/// leading `0` octal (so `08` is an error), otherwise decimal, at most 32 bits.
-fn parse_int(raw: &str, offset: usize) -> Result<u64> {
+/// Parse an integer literal of at most 32 bits: `0x`/`0X` hex, otherwise decimal
+/// unless it has a leading `0`. That makes it `zero_radix`, which is 8 in
+/// libpcap's scanner (so `08` is an error) and 10 in a `portrange`.
+pub(crate) fn parse_int(raw: &str, zero_radix: u32, offset: usize) -> Result<u64> {
     let (digits, radix) = if let Some(hex) = raw.strip_prefix("0x").or(raw.strip_prefix("0X")) {
         (hex, 16)
     } else if let Some(oct) = raw.strip_prefix('0').filter(|o| !o.is_empty()) {
-        (oct, 8)
+        (oct, zero_radix)
     } else {
         (raw, 10)
     };
@@ -583,16 +484,27 @@ fn parse_int(raw: &str, offset: usize) -> Result<u64> {
     Ok(n)
 }
 
+/// Parse a MAC address in any of libpcap's forms: six groups of one or two hex
+/// digits with `:`, `-` or `.` between them, `aabb.ccdd.eeff` or `aabbccddeeff`.
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 6 {
-        return None;
+    let separator = s.chars().find(|c| !c.is_ascii_hexdigit());
+    let (groups, digits) = match separator {
+        None => (1, 12..=12),
+        Some('.') if s.find('.') == Some(4) => (3, 4..=4),
+        Some(':' | '-' | '.') => (6, 1..=2),
+        Some(_) => return None,
+    };
+    let mut mac = 0u64;
+    let mut found = 0;
+    for group in s.split(|c| Some(c) == separator) {
+        if !digits.contains(&group.len()) || !group.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        mac = mac << (48 / groups) | u64::from_str_radix(group, 16).ok()?;
+        found += 1;
     }
-    let mut mac = [0u8; 6];
-    for (i, p) in parts.iter().enumerate() {
-        mac[i] = u8::from_str_radix(p, 16).ok()?;
-    }
-    Some(mac)
+    let [_, _, mac @ ..] = mac.to_be_bytes();
+    (found == groups).then_some(mac)
 }
 
 fn keyword_or_ident(s: &str) -> Token {
@@ -904,27 +816,85 @@ mod tests {
         assert!(tokens.iter().any(|s| s.token == Token::Pipe));
     }
 
-    // ── looks_like_ipv6 / looks_like_mac helpers (#97) ───────────────────────
+    // ── MAC addresses and words with a `-` (#193, #207) ──────────────────────
+    // Which ones libpcap takes as one word was checked with libpcap 1.10.4.
 
     #[test]
-    fn looks_like_ipv6_basic() {
-        assert!(looks_like_ipv6("2001:db8::1"));
-        assert!(looks_like_ipv6("::1"));
-        assert!(looks_like_ipv6("::"));
-        assert!(looks_like_ipv6("a:b:c"));
-        assert!(!looks_like_ipv6("a:b"));
-        assert!(!looks_like_ipv6("abc"));
-        assert!(!looks_like_ipv6(""));
+    fn every_form_of_a_mac_address_is_one_token() {
+        for (src, want) in [
+            ("aa:bb:cc:dd:ee:ff", [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            ("aa-bb-cc-dd-ee-ff", [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            ("aa.bb.cc.dd.ee.ff", [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            ("aabb.ccdd.eeff", [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            ("AAbbCCddEEff", [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            ("a:b:c:d:e:f", [10, 11, 12, 13, 14, 15]),
+            ("a-b-c-d-e-f", [10, 11, 12, 13, 14, 15]),
+            ("1-2-3-4-5-6", [1, 2, 3, 4, 5, 6]),
+            ("1.2.3.4.5.6", [1, 2, 3, 4, 5, 6]),
+            ("00-11-22-33-44-5f", [0, 0x11, 0x22, 0x33, 0x44, 0x5f]),
+            ("0011.2233.4455", [0, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            ("001122334455", [0, 0x11, 0x22, 0x33, 0x44, 0x55]),
+        ] {
+            let tokens = lex(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
+            assert_eq!(tokens.len(), 1, "{src}");
+            assert_eq!(tokens[0].token, Token::Mac(want), "{src}");
+        }
     }
 
     #[test]
-    fn looks_like_mac_basic() {
-        assert!(looks_like_mac("aa:bb:cc:dd:ee:ff"));
-        assert!(looks_like_mac("00:00:00:00:00:00"));
-        assert!(!looks_like_mac("aa:bb:cc:dd:ee")); // only 4 colons
-        assert!(!looks_like_mac("aa:bb:cc:dd:ee:ff:00")); // 6 colons
-        assert!(!looks_like_mac(""));
-        assert!(!looks_like_mac("no colons here"));
+    fn malformed_mac_addresses_are_not_mac_tokens() {
+        for src in [
+            "000:11:22:33:44:55",
+            "0aa:bb:cc:dd:ee:ff",
+            "aa:bb:cc:dd:ee:0ff",
+            "aa:bb:cc:dd:ee",
+            "aa:bb-cc:dd-ee:ff",
+            "aa-bb.cc-dd.ee-ff",
+            "aa-bb-cc-dd-ee",
+            "aa-bb-cc-dd-ee-ff-11",
+            "aa-bb-cc-dd-ee-fff",
+            "aabb-ccdd-eeff",
+            "aabb:ccdd:eeff",
+            "aab.ccdd.eeff",
+            "aabb.ccdd.eeff.0011",
+            "aabb.ccdd",
+            "aabbccddeef",
+            "aabbccddeeff0",
+            "aabbccddeefg",
+        ] {
+            if let Ok(tokens) = lex(src) {
+                let mac = tokens.iter().find(|t| matches!(t.token, Token::Mac(_)));
+                assert!(mac.is_none(), "{src}: {mac:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hyphen_between_operands_is_a_minus_sign() {
+        let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
+        for word in ["pop-3", "x11-0", "80-http", "08-09", "len-x", "1.2-3"] {
+            assert_eq!(toks(word), [Token::Ident(word.into())]);
+        }
+        use Token::{Len, Minus, Num, RBracket};
+        assert_eq!(toks("8--2"), [Num(8), Minus, Minus, Num(2)]);
+        assert_eq!(toks("0x10-1-1"), [Num(16), Minus, Num(1), Minus, Num(1)]);
+        assert_eq!(toks("tcpflags-1"), [Num(13), Minus, Num(1)]);
+        assert_eq!(toks("tcp-syn-1"), [Num(2), Minus, Num(1)]);
+        assert_eq!(toks("1-tcp-syn"), [Num(1), Minus, Num(2)]);
+        assert_eq!(toks("len-14"), [Len, Minus, Num(14)]);
+        assert_eq!(toks("64-ip[")[..3], [Num(64), Minus, Token::Ip]);
+        assert_eq!(toks("64-ip"), [Token::Ident("64-ip".into())]);
+        let offsets: Vec<_> = lex("ip tcp-syn-1")
+            .unwrap()
+            .iter()
+            .map(|t| t.offset)
+            .collect();
+        assert_eq!(offsets, [0, 3, 10, 11]);
+        for src in ["10-2", "10 - 2", "10 -2", "10- 2"] {
+            assert_eq!(toks(src), [Num(10), Minus, Num(2)], "{src}");
+        }
+        assert_eq!(toks("]-1"), [RBracket, Minus, Num(1)]);
+        assert_eq!(toks("tcp-syn"), [Num(2)]);
     }
 
     // ── Integer literals follow C syntax, like libpcap's scanner (#157) ──────

@@ -35,6 +35,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `tcp port ssh`, `portrange 80-https`. They come from a built-in table and not
   the system's services file, so filters compile the same everywhere. As in
   libpcap 1.10.3, `port http` is TCP only and `udp port http` is an error.
+- **Every form of a MAC address that libpcap takes** (#193): besides
+  `aa:bb:cc:dd:ee:ff`, now `aa-bb-cc-dd-ee-ff`, `aa.bb.cc.dd.ee.ff`,
+  `aabb.ccdd.eeff` and `aabbccddeeff`.
+- **The service names `pop-3` and `x11-0` to `x11-7`** (#207).
 - **`protochain N` without `ip` or `ip6`** (#189), which is
   `ip protochain N or ip6 protochain N`, as in libpcap.
 - **The 29 `icmp6-*` type constants** (#175), such as `icmp6-echo` and
@@ -81,6 +85,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ast::ByteAccess` and `ast::CmpRhs` are gone, and `ByteLoad` is one term of an
   `Arith`. `Primitive::Len` is still what `len > 100`, `less` and `greater`
   parse to.
+- **Breaking: the numbers in `portrange 010-020` are decimal** (#207), as in
+  libpcap: ports 10 to 20, not 8 to 16. `port 010` and `portrange 010` are still
+  port 8.
 - `x & mask != 0` and `x & mask = 0` compile to one `jset`, as in libpcap,
   instead of `and` and `jeq`.
 - The VM gives 0 for a shift by an X over 31, as libpcap's `bpf_filter` does,
@@ -101,6 +108,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **MAC addresses with too many digits are rejected** (#193), as in libpcap.
+  `ether host aa:bb:cc:dd:ee:0ff` was read as `aa:bb:cc:dd:ee:ff`.
 - **An empty or whitespace-only filter matches every packet** (#168), as in
   libpcap. It was a parse error.
 - **Breaking: `len & 1` is a parse error** (#169, #206), as in libpcap. It was
