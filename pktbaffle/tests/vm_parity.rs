@@ -223,6 +223,25 @@ fn dst_port_rejects_when_only_src_matches() {
     assert!(!run_filter("tcp dst port 443", &tcp(IP_A, IP_B, 443, 1234)));
 }
 
+// ── MAC addresses ────────────────────────────────────────────────────────────
+
+#[test]
+fn every_form_of_a_mac_address_matches_the_same_frames() {
+    let [to_b, to_a] = [(MAC_B, MAC_A), (MAC_A, MAC_B)]
+        .map(|(dst, src)| eth_ipv4_tcp(dst, src, IP_A, IP_B, 1234, 80, 0x02, 0));
+    for mac in [
+        "aa:bb:cc:dd:ee:ff",
+        "aa-bb-cc-dd-ee-ff",
+        "aa.bb.cc.dd.ee.ff",
+        "aabb.ccdd.eeff",
+        "aabbccddeeff",
+    ] {
+        let filter = format!("ether src {mac}");
+        assert!(run_filter(&filter, &to_b), "{filter}");
+        assert!(!run_filter(&filter, &to_a), "{filter}");
+    }
+}
+
 // ── Port range ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -237,6 +256,17 @@ fn portrange_rejects_when_both_ports_below_range() {
     // src=80, dst=443 — both below 1024
     let pkt = eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 80, 443, 0x02, 0);
     assert!(!run_filter("portrange 1024-65535", &pkt));
+}
+
+#[test]
+fn portrange_numbers_are_decimal_like_libpcap() {
+    // libpcap 1.10.4 compiles `portrange 010-020` to 10-20, not 8-16 (#207).
+    let to_port = |port| eth_ipv4_tcp(MAC_B, MAC_A, IP_A, IP_B, 1234, port, 0x02, 0);
+    for (port, matches) in [(8, false), (10, true), (20, true), (21, false)] {
+        assert_eq!(run_filter("portrange 010-020", &to_port(port)), matches);
+    }
+    assert!(run_filter("port pop-3", &to_port(110)));
+    assert!(!run_filter("port pop-3", &to_port(3)));
 }
 
 #[test]
@@ -788,7 +818,13 @@ fn ip_ttl_via_folded_offset_expressions() {
     // Each of these is ip[8], the TTL (64), in libpcap's unsigned 32-bit
     // arithmetic (#186).
     let pkt = tcp(IP_A, IP_B, 1234, 80);
-    for offset in ["1<<3", "16/2", "-4/-2+8", "(1<<30)/(1<<27)", "0-4294967288"] {
+    for offset in [
+        "1<<3",
+        "16/2",
+        "-4/-2+8",
+        "(1<<30)/(1<<27)",
+        "0 - 4294967288",
+    ] {
         assert!(run_filter(&format!("ip[{offset}] = 64"), &pkt), "{offset}");
         assert!(
             !run_filter(&format!("ip[{offset}] = 128"), &pkt),

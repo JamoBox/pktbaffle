@@ -700,7 +700,7 @@ fn positive_offset_byte_access_unaffected() {
 fn offset_arithmetic() {
     end_in_rets(&[
         "tcp[0+2] = 0",
-        "tcp[4-2] = 0",
+        "tcp[4 - 2] = 0",
         "tcp[1*4] = 0",
         "tcp[8/2] = 0",
         "tcp[1<<2] = 0",
@@ -1652,7 +1652,7 @@ fn hundred_thousand_term_chains_compile_on_small_stack() {
 fn leading_zero_integers_are_octal_in_every_position() {
     for (octal, decimal) in [
         ("tcp port 010", "tcp port 8"),
-        ("portrange 010-020", "portrange 8-16"),
+        ("portrange 010", "portrange 8"),
         ("ip proto 017", "ip proto 15"),
         ("ether proto 0100", "ether proto 64"),
         ("vlan 010", "vlan 8"),
@@ -2549,7 +2549,6 @@ fn every_numeric_field_is_bounded() {
         ("ether proto", "EtherType", 0xffff),
         ("port", "port number", 0xffff),
         ("tcp dst port", "port number", 0xffff),
-        ("portrange 1-", "port number", 0xffff),
         ("net 0.0.0.0/", "IPv4 prefix length", 32),
         ("net ::/", "IPv6 prefix length", 128),
     ] {
@@ -2561,6 +2560,12 @@ fn every_numeric_field_is_bounded() {
             let want = format!("{what} {n} greater than maximum {max}");
             assert!(err.contains(&want), "{f:?}: {err}");
         }
+    }
+    assert!(pktbaffle::parse("portrange 1-65535").is_ok());
+    for (f, n) in [("portrange 1-65536", 65536), ("portrange 70000-1", 70000)] {
+        let err = pktbaffle::parse(f).expect_err(f).to_string();
+        let want = format!("port number {n} greater than maximum 65535");
+        assert!(err.contains(&want), "{f:?}: {err}");
     }
 }
 

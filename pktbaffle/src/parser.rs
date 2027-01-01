@@ -366,7 +366,7 @@ impl Parser<'_> {
                 let start = self.pos;
                 let is_num = matches!(self.cur_tok(), Some(Token::Num(_)));
                 let expr = self.parse_id()?;
-                // One token, so not `80-90`.
+                // One token, so not `10/8`.
                 let kind = match is_num && self.pos == start + 1 {
                     _ if qualified => Operand::Term,
                     true => Operand::Num,
@@ -538,12 +538,9 @@ impl Parser<'_> {
             _ if self.peek_tok(1) == Some(&Token::LBracket) => true,
             Some(Token::Len | Token::Minus) => true,
             Some(Token::Num(_)) => {
-                // `3-4` in `portrange 1-2 or 3-4` is an id.
-                let is_range = self.peek_tok(1) == Some(&Token::Minus)
-                    && (self.qual.as_ref()).is_some_and(|q| matches!(q.kind, IdKind::PortRange));
                 let mut after = self.tokens[self.pos + 1..].iter().map(|s| &s.token);
                 let next = after.find(|&t| *t != Token::RParen);
-                !is_range && (arith_op(next).is_some() || cmp_op(next).is_some())
+                arith_op(next).is_some() || cmp_op(next).is_some()
             }
             _ => false,
         }
@@ -655,8 +652,9 @@ impl Parser<'_> {
         let Some(Qualifier { proto, dir, kind }) = self.qual.clone() else {
             return Err(self.err(format!(
                 "{:?} is not a supported keyword, or needs a qualifier such as 'host', 'net' or \
-                 'port' before it",
-                self.cur_tok()
+                 'port' before it{}",
+                self.cur_tok(),
+                self.subtraction_hint()
             )));
         };
         let l4 = match proto {
@@ -1074,25 +1072,24 @@ impl Parser<'_> {
 
     fn parse_portrange(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
         let ((lo, lo_service), (hi, hi_service)) = match self.cur_tok() {
-            // `http-https` is one token. libpcap splits at the first `-`, so
+            // `80-90` is one word. libpcap splits it at the first `-`, so
             // `ftp-data` is no service here but a range from `ftp` to `data`.
             Some(Token::Ident(range)) if range.contains('-') => {
                 let (lo, hi) = range.split_once('-').expect("a `-`");
-                let bounds = (self.service(lo)?, self.service(hi)?);
+                let bounds = (self.range_bound(lo)?, self.range_bound(hi)?);
                 self.advance();
                 bounds
             }
             tok => {
                 let is_name = matches!(tok, Some(Token::Ident(_)));
-                let lo = self.parse_port_num()?;
-                match self.eat(&Token::Minus) {
-                    true => (lo, self.parse_port_num()?),
-                    false if is_name => {
-                        return Err(self.err("expected '-' after a service name in 'portrange'"))
-                    }
-                    // A single port is a range of one, as in libpcap.
-                    false => (lo, lo),
+                let port = self.parse_port_num()?;
+                if is_name || self.cur_tok() == Some(&Token::Minus) {
+                    return Err(self.err(
+                        "expected a second port after the first, as in '80-90' (without spaces)",
+                    ));
                 }
+                // A single port is a range of one, as in libpcap.
+                (port, port)
             }
         };
         // Services on different protocols leave the range on any.
@@ -1428,13 +1425,35 @@ impl Parser<'_> {
     {
         let n = match self.cur_tok() {
             Some(&Token::Num(n)) => n,
-            tok => return Err(self.err(format!("expected integer literal, got {tok:?}"))),
+            tok => {
+                let hint = self.subtraction_hint();
+                return Err(self.err(format!("expected integer literal, got {tok:?}{hint}")));
+            }
         };
         self.advance();
+        self.bounded(what, n, max)
+    }
+
+    /// `n` as a `T`, or an error if it is over `max`.
+    fn bounded<T>(&self, what: &str, n: u64, max: T) -> Result<T>
+    where
+        T: TryFrom<u64> + PartialOrd + std::fmt::Display,
+    {
         match T::try_from(n) {
             Ok(v) if v <= max => Ok(v),
             // libpcap's wording for `vlan`, `mpls` and `pppoes`.
             _ => Err(self.err(format!("{what} {n} greater than maximum {max}"))),
+        }
+    }
+
+    /// What to add to the error for a word like `10-2` where it cannot be.
+    fn subtraction_hint(&self) -> &'static str {
+        let is_digit = |c: char| c.is_ascii_digit();
+        match self.cur_tok() {
+            Some(Token::Ident(w)) if w.split('-').skip(1).any(|s| s.starts_with(is_digit)) => {
+                " (to subtract, write spaces around the '-')"
+            }
+            _ => "",
         }
     }
 
@@ -1461,6 +1480,20 @@ impl Parser<'_> {
             return Ok(service);
         }
         Ok((self.parse_num("port number", u16::MAX)?, None))
+    }
+
+    /// One end of a `portrange`. As in libpcap, a leading `0` does not make it
+    /// octal. Hex is an extension.
+    fn range_bound(&self, word: &str) -> Result<(u16, Option<Proto>)> {
+        if !word.starts_with(|c: char| c.is_ascii_digit()) {
+            return self.service(word);
+        }
+        let n = match word.strip_prefix("0x").or(word.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => word.parse(),
+        };
+        let n = n.map_err(|_| self.err(format!("invalid port number '{word}'")))?;
+        Ok((self.bounded("port number", n, u16::MAX)?, None))
     }
 
     /// The port of a service, and its protocol if it has only one.
