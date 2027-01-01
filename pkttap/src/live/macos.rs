@@ -26,7 +26,8 @@ const BIOCSETF: libc::c_ulong = 0x80104267;
 const BIOCIMMEDIATE: libc::c_ulong = 0x80044270;
 const BIOCSRTIMEOUT: libc::c_ulong = 0x8010426d;
 const BIOCPROMISC: libc::c_ulong = 0x20004269;
-const BIOCGBLEN: libc::c_ulong = 0x40044266;
+// _IOWR('B', 102, u_int)
+const BIOCSBLEN: libc::c_ulong = 0xc004_4266;
 const BIOCGDLT: libc::c_ulong = 0x4004426a;
 // _IOR('B', 111, struct bpf_stat) — 8-byte struct, group 'B'=0x42, num=0x6f
 const BIOCGSTATS: libc::c_ulong = 0x4008_426f;
@@ -50,15 +51,9 @@ struct BpfProgram {
     bf_insns: *const pktbaffle::bpf::Insn,
 }
 
-/// bpf_hdr as laid out on macOS (timeval is 2×i64 on 64-bit)
-#[repr(C)]
-struct BpfHdr {
-    bh_tstamp_sec: i64,
-    bh_tstamp_usec: i64,
-    bh_caplen: u32,
-    bh_datalen: u32,
-    bh_hdrlen: u16,
-}
+/// Kernel buffer size to ask for, the same as libpcap. The default of 4096
+/// bytes would truncate larger packets.
+const BUFFER_SIZE: libc::c_uint = 512 * 1024;
 
 pub struct MacosLive {
     fd: OwnedFd,
@@ -97,6 +92,11 @@ impl MacosLive {
             }
         }
 
+        // The size can only be set before binding. The kernel writes back the
+        // size it chose, and fails any read() of a different length with EINVAL.
+        let mut buf_size = BUFFER_SIZE;
+        super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCSBLEN, &mut buf_size) })?;
+
         bind_interface(&fd, iface)?;
         let datalink = device_datalink(&fd)?;
 
@@ -110,14 +110,9 @@ impl MacosLive {
             set_filter(&fd, prog.instructions())?;
         }
 
-        // Query kernel buffer size
-        let mut kbuf_len: libc::c_uint = 0;
-        unsafe { libc::ioctl(fd.as_raw_fd(), BIOCGBLEN, &mut kbuf_len) };
-        let buf_size = (kbuf_len as usize).max(snaplen as usize).max(65535);
-
         Ok(Self {
             fd,
-            buf: vec![0u8; buf_size],
+            buf: vec![0u8; buf_size as usize],
             buf_filled: 0,
             buf_pos: 0,
             snaplen: snaplen as usize,
@@ -225,11 +220,11 @@ fn parse_bpf_frame(
     filled: usize,
     snaplen: usize,
 ) -> Option<(FrameMeta, usize)> {
-    let hdr_size = std::mem::size_of::<BpfHdr>();
+    let hdr_size = std::mem::size_of::<libc::bpf_hdr>();
     if pos + hdr_size > filled {
         return None;
     }
-    let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(pos) as *const BpfHdr) };
+    let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(pos) as *const libc::bpf_hdr) };
     let data_start = pos + hdr.bh_hdrlen as usize;
     let cap = (hdr.bh_caplen as usize).min(snaplen);
     let data_end = data_start + cap;
@@ -245,8 +240,8 @@ fn parse_bpf_frame(
         FrameMeta {
             start: data_start,
             end: data_end,
-            ts_sec: hdr.bh_tstamp_sec as u64,
-            ts_nsec: hdr.bh_tstamp_usec as u32 * 1000,
+            ts_sec: hdr.bh_tstamp.tv_sec as u64,
+            ts_nsec: hdr.bh_tstamp.tv_usec as u32 * 1000,
             orig_len: hdr.bh_datalen,
         },
         next_pos,
@@ -399,28 +394,22 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "{names:?}");
     }
 
-    /// Serialize one BPF frame (header + payload, word-aligned) the way the
-    /// kernel lays it out in the read buffer. `bh_hdrlen` is set to the struct
-    /// size so the payload begins immediately after the header.
-    fn frame_bytes(sec: i64, usec: i64, datalen: u32, payload: &[u8]) -> Vec<u8> {
-        let hdr_size = std::mem::size_of::<BpfHdr>();
-        let hdr = BpfHdr {
-            bh_tstamp_sec: sec,
-            bh_tstamp_usec: usec,
-            bh_caplen: payload.len() as u32,
-            bh_datalen: datalen,
-            bh_hdrlen: hdr_size as u16,
-        };
-        let mut out = vec![0u8; hdr_size];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &hdr as *const BpfHdr as *const u8,
-                out.as_mut_ptr(),
-                hdr_size,
-            );
-        }
+    /// `bh_hdrlen` on Ethernet: the kernel leaves out the padding at the end of
+    /// `bpf_hdr`, so this is less than the size of the struct.
+    const HDR_LEN: usize = 18;
+
+    /// Serialize one BPF frame (header + payload, word-aligned) the way a 64-bit
+    /// kernel lays it out in the read buffer. Written field by field so that it
+    /// also checks the layout of the struct.
+    fn frame_bytes(sec: i32, usec: i32, datalen: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(sec.to_ne_bytes());
+        out.extend(usec.to_ne_bytes());
+        out.extend((payload.len() as u32).to_ne_bytes());
+        out.extend(datalen.to_ne_bytes());
+        out.extend((HDR_LEN as u16).to_ne_bytes());
         out.extend_from_slice(payload);
-        out.resize(word_align(hdr_size + payload.len()), 0); // trailing alignment padding
+        out.resize(word_align(HDR_LEN + payload.len()), 0); // trailing alignment padding
         out
     }
 
@@ -437,6 +426,11 @@ mod tests {
     #[test]
     fn write_ioctl_codes_match_iow_encoding() {
         assert_eq!(BIOCSETIF, iow_b(108, std::mem::size_of::<libc::ifreq>()));
+        // _IOWR also sets the "copy out" bit.
+        assert_eq!(
+            BIOCSBLEN,
+            0x4000_0000 | iow_b(102, std::mem::size_of::<libc::c_uint>())
+        );
         assert_eq!(BIOCSETF, iow_b(103, std::mem::size_of::<BpfProgram>()));
         assert_eq!(
             BIOCSRTIMEOUT,
@@ -458,18 +452,17 @@ mod tests {
 
     #[test]
     fn parses_single_frame() {
-        let hdr_size = std::mem::size_of::<BpfHdr>();
         let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0xee];
         let buf = frame_bytes(1234, 567_000, 5, &payload);
 
         let (meta, next_pos) = parse_bpf_frame(&buf, 0, buf.len(), 65535).expect("frame");
         assert_eq!(&buf[meta.start..meta.end], &payload);
-        assert_eq!(meta.start, hdr_size);
-        assert_eq!(meta.end, hdr_size + 5);
+        assert_eq!(meta.start, HDR_LEN);
+        assert_eq!(meta.end, HDR_LEN + 5);
         assert_eq!(meta.ts_sec, 1234);
         assert_eq!(meta.ts_nsec, 567_000 * 1000);
         assert_eq!(meta.orig_len, 5);
-        assert_eq!(next_pos, word_align(hdr_size + 5));
+        assert_eq!(next_pos, word_align(HDR_LEN + 5));
     }
 
     #[test]
@@ -508,9 +501,8 @@ mod tests {
 
     #[test]
     fn payload_past_filled_returns_none() {
-        let hdr_size = std::mem::size_of::<BpfHdr>();
         let buf = frame_bytes(0, 0, 10, &[0u8; 10]);
         // Header is complete but the claimed caplen runs past `filled`.
-        assert!(parse_bpf_frame(&buf, 0, hdr_size + 4, 65535).is_none());
+        assert!(parse_bpf_frame(&buf, 0, HDR_LEN + 4, 65535).is_none());
     }
 }

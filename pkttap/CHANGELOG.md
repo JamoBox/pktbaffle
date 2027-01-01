@@ -43,6 +43,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Live capture works on macOS** (#315). Reading the first packet failed with
+  "Invalid argument", because the read buffer was not the size that the kernel
+  requires, and packet headers were decoded with the wrong layout. The kernel
+  buffer is now 512 KiB, as in libpcap, and not 4 KiB, which would have cut large
+  packets short.
 - **Filters work on loopback on macOS (`lo0`) and Windows** (#315). They were
   compiled for Ethernet, so they looked at the wrong bytes. `link_type()` is now
   `BsdLoopback` there and not `Ethernet`, and `Dump` labels files accordingly. On

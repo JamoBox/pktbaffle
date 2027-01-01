@@ -55,6 +55,8 @@ let mut cap = Capture::live("lo").filter("icmp").open()?;
 
 pkttap uses `/dev/bpf*` character devices with `BIOCSETF` for kernel-level cBPF filtering. No C libraries are required.
 
+**Receive path:** each `read()` returns a batch of packets from a 512 KiB kernel buffer, the size libpcap uses.
+
 **Privileges:** `/dev/bpf*` is typically root-only. Either run as root or use Wireshark's `ChmodBPF` helper to grant access to a group.
 
 **Interface names:** Use names shown by `ifconfig` (e.g., `en0`, `en1`).
