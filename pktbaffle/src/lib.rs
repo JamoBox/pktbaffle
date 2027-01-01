@@ -28,10 +28,8 @@
 //! # Filter syntax
 //!
 //! The filter language is a subset of the libpcap expression syntax.
-//! Primitives can be combined with `and`, `or`, `not` (or `!`). Two primitives
-//! side by side (`tcp !udp`) mean `and`, unless that is ambiguous, as in
-//! `port 80 port 443`. libpcap rejects both. As in libpcap,
-//! `and` and `or` have equal precedence and associate left to right (so
+//! Primitives are combined with `and`, `or`, `not` (or `!`). As in libpcap, two
+//! primitives side by side (`tcp !udp`) are an error, and `and` and `or` have equal precedence and associate left to right (so
 //! `a or b and c` is `(a or b) and c`); only `not` binds tighter.
 //! Parentheses may nest up to 9995 deep, as in libpcap 1.10.3; deeper nesting
 //! is an [`Error::ParseError`].

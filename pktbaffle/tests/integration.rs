@@ -325,106 +325,54 @@ fn not_negates_a_whole_qualified_primitive() {
     );
 }
 
-/// Operands side by side mean `and` if nothing else makes sense (#179). libpcap
-/// 1.10.3 rejects them all with "syntax error".
+/// Two operands need an operator between them (#179). libpcap 1.10.3 rejects
+/// these too, all but `tcp broadcast`, `tcp multicast` and `tcp proto 6` with
+/// "syntax error".
 #[test]
-fn operands_side_by_side_mean_and() {
-    for (f, and) in [
-        ("tcp !udp", "tcp and !udp"),
-        ("tcp not udp", "tcp and not udp"),
-        ("!(tcp) udp", "!tcp and udp"),
-        ("port 80 !port 81", "port 80 and !port 81"),
-        ("port 80 (not port 81)", "port 80 and (not port 81)"),
-        ("ip tcp", "ip and tcp"),
-        ("tcp (port 80)", "tcp and port 80"),
-        ("(tcp or udp) host 1.2.3.4", "(tcp or udp) and host 1.2.3.4"),
-        ("host 1.2.3.4 port 80", "host 1.2.3.4 and port 80"),
-        (
-            "host (1.1.1.1 or ::1) port 80",
-            "host (1.1.1.1 or ::1) and port 80",
-        ),
-        ("tcp port 80 host 1.2.3.4", "tcp port 80 and host 1.2.3.4"),
-        (
-            "src host 1.1.1.1 dst host 2.2.2.2",
-            "src host 1.1.1.1 and dst host 2.2.2.2",
-        ),
-        ("src port 80 dst port 81", "src port 80 and dst port 81"),
-        ("ip[0] = 4 tcp", "ip[0] = 4 and tcp"),
-        (
-            "net 10.0.0.0 mask 255.0.0.0 tcp",
-            "net 10.0.0.0 mask 255.0.0.0 and tcp",
-        ),
-        ("(tcp (port 80)) or udp", "(tcp and port 80) or udp"),
-        ("iso clnp", "iso and clnp"),
-        ("ip ip proto 6", "ip and ip proto 6"),
-        (
-            "ip src host 1.1.1.1 ip dst host 2.2.2.2",
-            "ip src host 1.1.1.1 and ip dst host 2.2.2.2",
-        ),
-        ("(src port 80) (dst port 81)", "src port 80 and dst port 81"),
-        // The `or` is in other parentheses.
-        (
-            "arp or (tcp (port 80 or 81))",
-            "arp or (tcp and (port 80 or 81))",
-        ),
-        (
-            "!(tcp !(port 80) len > 5)",
-            "!(tcp and !(port 80) and len > 5)",
-        ),
-    ] {
-        assert_eq!(ast(f), ast(and), "{f:?}");
-    }
-}
-
-/// Side by side is an error if it could mean something else, or if what follows
-/// is a stray address, number or word (#179). libpcap 1.10.3 rejects them all.
-#[test]
-fn ambiguous_operands_need_an_operator() {
-    for (f, why, offset) in [
-        ("port 80 port 81", "or either?", 8),
-        ("port 80 tcp port 81", "or either?", 8),
-        ("port 80 portrange 90-99", "or either?", 8),
-        ("host 1.1.1.1 host 2.2.2.2", "or either?", 13),
-        ("host 1.1.1.1 net 10.0.0.0/8", "or either?", 13),
-        ("src host 1.1.1.1 src host ::1", "or either?", 17),
-        ("port 80 host 1.1.1.1 port 81", "or either?", 21),
-        ("host (1.1.1.1 or ::1) host 2.2.2.2", "or either?", 22),
-        // Parentheses do not say which.
-        ("(port 80) port 81", "or either?", 10),
-        ("port 80 (tcp and (port 81))", "or either?", 8),
-        ("(host 1.1.1.1) (host 2.2.2.2)", "or either?", 15),
-        // Nor do protocols, which no packet has two of.
-        ("tcp udp", "or either?", 4),
-        ("ip ip6", "or either?", 3),
-        ("(tcp) icmp or arp", "or either?", 6),
-        ("ip proto 6 ip proto 17", "or either?", 11),
-        ("ether proto 0x800 arp", "or either?", 18),
-        ("port 22 or port 80 host 1.2.3.4", "follows the 'or'", 19),
-        ("host 1.1.1.1 port 80 or port 443", "only to this?", 13),
-        ("host 1.1.1.1 port 80 or 443", "only to this?", 13),
-        (
-            "host 1.1.1.1 port 80 and len > 5 or arp",
-            "only to this?",
-            13,
-        ),
-        ("tcp (port 80) or udp", "only to this?", 4),
-        ("host 1.1.1.1 or ::1 port 80", "follows the 'or'", 20),
-        ("arp or tcp (port 80)", "follows the 'or'", 11),
-        ("not host 1.2.3.4 port 80", "does the 'not'", 17),
-        ("not host (1.1.1.1 or ::1) port 80", "does the 'not'", 26),
-        ("tcp !udp ip", "does the 'not'", 9),
+fn operands_side_by_side_are_rejected() {
+    for (f, offset) in [
+        ("tcp !udp", 4),
+        ("tcp not udp", 4),
+        ("!(tcp) udp", 7),
+        ("port 80 !port 81", 8),
+        ("port 80 (not port 81)", 8),
+        ("ip tcp", 3),
+        ("tcp (port 80)", 4),
+        ("(tcp or udp) host 1.2.3.4", 13),
+        ("host 1.2.3.4 port 80", 13),
+        ("host (1.1.1.1 or ::1) port 80", 22),
+        ("tcp port 80 host 1.2.3.4", 12),
+        ("src host 1.1.1.1 dst host 2.2.2.2", 17),
+        ("ip[0] = 4 tcp", 10),
+        ("net 10.0.0.0 mask 255.0.0.0 tcp", 28),
+        ("(tcp (port 80)) or udp", 5),
+        ("tcp broadcast", 4),
+        ("tcp multicast", 4),
+        ("tcp proto 6", 4),
+        ("tcp udp", 4),
+        ("port 80 port 81", 8),
+        ("host 1.1.1.1 host 2.2.2.2", 13),
+        ("port 22 or port 80 host 1.2.3.4", 19),
+        ("not host 1.2.3.4 port 80", 17),
         // `mask` is missing.
-        ("net 10.0.0.0 255.0.0.0", "expected 'and' or 'or'", 13),
-        ("host 1.2.3.4 5.6.7.8", "expected 'and' or 'or'", 13),
-        ("port 80 81", "expected 'and' or 'or'", 8),
-        ("tcp 80", "expected 'and' or 'or'", 4),
+        ("net 10.0.0.0 255.0.0.0", 13),
+        ("host 1.2.3.4 5.6.7.8", 13),
+        ("port 80 81", 8),
+        ("tcp 80", 4),
     ] {
         let err = pktbaffle::parse(f).expect_err(f).to_string();
         assert!(
-            err.contains(why) && err.ends_with(&format!("at offset {offset}")),
+            err.contains("expected ")
+                && err.contains("'and' or 'or', got")
+                && err.ends_with(&format!("at offset {offset}")),
             "{f:?}: {err}"
         );
     }
+}
+
+/// libpcap 1.10.3: "'ip6' modifier applied to ip host" and the like.
+#[test]
+fn protocol_of_the_other_ip_version_is_rejected() {
     for f in ["ip6 host 10.1.1.1", "ip host ::1", "arp host ::1"] {
         let err = pktbaffle::parse(f).expect_err(f).to_string();
         assert!(err.contains("other IP version"), "{f:?}: {err}");
@@ -526,9 +474,9 @@ fn parse_errors_quote_the_filter_and_give_the_offset() {
                  'host', 'net' or 'port' before it, at offset 0",
         ),
         (
-            "host (10.0.0.1 port 80)",
+            "host (10.0.0.1 and port 80)",
             "a qualifier applies to one address, port or number, or to a list of them in one pair \
-             of parentheses, at offset 15",
+             of parentheses, at offset 19",
         ),
         (
             "stp host 10.0.0.1",

@@ -261,16 +261,7 @@ Both word and symbol forms are accepted:
 | `or`  | `\|\|` | Either side must match |
 | `not` | `!`    | Negation |
 
-Two primitives side by side mean `and`, which libpcap does not allow: `host 10.0.0.1 port 80` is `host 10.0.0.1 and port 80`, and `tcp !udp` is `tcp and !udp`. Where that could mean something else, it is a `ParseError` that asks for the operator:
-
-| Error | Why |
-|-------|-----|
-| `port 80 port 443`, `(host 10.0.0.1) host 10.0.0.2` | Both, or either? Addresses, ports or MAC addresses with the same direction, in parentheses or not; `src port 80 dst port 443` and `port 80 !port 443` are fine |
-| `tcp udp`, `ip ip6` | Both, or either? Protocols of the same header; `ip tcp` is fine |
-| `port 22 or port 80 host 10.0.0.1` | The host may go with both ports or only with the second |
-| `host 10.0.0.1 port 22 or port 80` | The same, with the host in front |
-| `not host 10.0.0.1 port 80` | The `not` may apply to both |
-| `net 10.0.0.0 255.0.0.0`, `tcp 80` | An address, number or word without a qualifier; here `mask` and `port` are missing |
+Two primitives need an operator between them, as in libpcap: `host 10.0.0.1 port 80` and `tcp !udp` are errors, for which you can write `host 10.0.0.1 and port 80` and `tcp and !udp`.
 
 Inside one primitive, only `ip`, `ip6`, `arp` and `rarp` go before an IP address, and only `tcp`, `udp` and `sctp` before a port, as in libpcap: `tcp host 10.0.0.1` and `ip port 80` are errors, for which you can write `tcp and host 10.0.0.1` and `ip and port 80`.
 

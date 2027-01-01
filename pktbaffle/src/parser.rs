@@ -3,12 +3,11 @@
 //!
 //! Grammar (lowest to highest precedence). As in libpcap, `and` and `or` have
 //! *equal* precedence and associate left to right: `a or b and c` is
-//! `(a or b) and c`. Two operands side by side mean `and`, unlike in libpcap,
-//! unless that is ambiguous: see `Parser::check_side_by_side`.
+//! `(a or b) and c`.
 //!
 //! ```text
 //! filter    ::= expr?                                  // empty = match all
-//! expr      ::= not_expr (('and' | 'or')? not_expr)*   // neither = AND
+//! expr      ::= not_expr (('and' | 'or') not_expr)*
 //! not_expr  ::= ('not' | '!')* atom
 //! atom      ::= '(' expr ')' | qualifier id | id | relation | primitive
 //! qualifier ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') | ...
@@ -104,35 +103,12 @@ enum Pending {
     Binary(ArithOp, usize),
 }
 
-/// What an id or a protocol name is looked for in. Two of one type are
-/// alternatives when side by side: `src host A src net B`, `tcp udp`.
-#[derive(Clone, Copy, PartialEq)]
-enum IdType {
-    Ip,
-    Port,
-    Mac,
-    /// What the link-layer header names, such as `ip`.
-    EtherProto,
-    /// What the header after that names, such as `tcp` or `clnp`.
-    IpProto,
-}
-
 /// The protocol of `primitive` if it has ports.
 fn l4_proto(primitive: &Primitive) -> Option<Proto> {
     match primitive {
         Primitive::Proto(p @ (Proto::Tcp | Proto::Udp | Proto::Sctp)) => Some(*p),
         _ => None,
     }
-}
-
-/// The type of a protocol name that stands alone.
-fn proto_type(primitive: &Primitive) -> Option<IdType> {
-    Some(match primitive {
-        Primitive::Proto(Proto::Ip | Proto::Ip6 | Proto::Arp | Proto::Rarp)
-        | Primitive::EtherProto(_) => IdType::EtherProto,
-        Primitive::Proto(_) | Primitive::AnyIpProto(_) | Primitive::IsoProto(_) => IdType::IpProto,
-        _ => return None,
-    })
 }
 
 fn arith_op(tok: Option<&Token>) -> Option<ArithOp> {
@@ -274,21 +250,6 @@ enum IdKind {
     IpProto(fn(u8) -> Primitive),
 }
 
-impl IdKind {
-    fn id_type(self) -> IdType {
-        match self {
-            IdKind::Host | IdKind::Net => IdType::Ip,
-            IdKind::Port | IdKind::PortRange => IdType::Port,
-            IdKind::EtherHost => IdType::Mac,
-            IdKind::EtherProto => IdType::EtherProto,
-            IdKind::IsoProto
-            | IdKind::AnyIpProto
-            | IdKind::AnyIpProtoChain
-            | IdKind::IpProto(_) => IdType::IpProto,
-        }
-    }
-}
-
 /// What an operand is to the grammar. libpcap tells lists of ids, which need a
 /// qualifier in front, from expressions by what comes first after the `(`.
 #[derive(Clone, Copy, PartialEq)]
@@ -303,14 +264,6 @@ enum Operand {
     Ids,
 }
 
-/// An operand with no operator in front, which means `and`.
-struct SideBySide {
-    /// Where it starts.
-    pos: usize,
-    /// The operand before it starts with `not`.
-    after_not: bool,
-}
-
 /// One level of parentheses: what is parsed of it so far.
 #[derive(Default)]
 struct Level {
@@ -319,15 +272,6 @@ struct Level {
     left: Option<(Expr, bool)>,
     /// What the first operand was: `Ids` after a second id.
     first: Option<Operand>,
-    /// Set if there is no operator before the next operand.
-    side_by_side: Option<SideBySide>,
-    /// Where the last operand without an operator before it starts.
-    last_side_by_side: Option<usize>,
-    /// It has an `or`.
-    has_or: bool,
-    /// The type and direction of the ids and protocol names in it and in the
-    /// parentheses in it, without repeats or those after a `not`.
-    ids: Vec<(IdType, Dir)>,
 }
 
 struct Parser<'a> {
@@ -467,11 +411,9 @@ impl Parser<'_> {
                 continue;
             }
             let is_relation = !qualified && self.at_relation();
-            let mut ids = Vec::new();
             let (mut operand, mut kind) = if !is_relation && (qualified || self.at_id()) {
                 let is_num = matches!(self.cur_tok(), Some(Token::Num(_)));
                 let expr = self.parse_id()?;
-                ids.extend(self.qual.as_ref().map(|q| (q.kind.id_type(), q.dir)));
                 // One token, so not `80-90`.
                 let kind = match is_num && self.pos == start + 1 {
                     _ if qualified => Operand::Term,
@@ -498,12 +440,8 @@ impl Parser<'_> {
                 (relation, Operand::Term)
             } else {
                 self.qual = None;
-                let primitive = self.parse_primitive()?;
-                ids.extend(proto_type(&primitive).map(|t| (t, Dir::SrcOrDst)));
-                (Expr::Primitive(primitive), Operand::Term)
+                (Expr::Primitive(self.parse_primitive()?), Operand::Term)
             };
-            // `!(tcp) udp` shows what the `!` applies to.
-            let mut in_parens = false;
             // Fold the operand into its level. If no operator follows, the
             // level is complete: close its `(` and fold it, as an operand,
             // into the enclosing level.
@@ -511,12 +449,8 @@ impl Parser<'_> {
                 for _ in 0..nots {
                     operand = Expr::Not(Box::new(operand));
                 }
-                if nots > 0 {
-                    // `port 80 !port 81` can only mean both.
-                    ids.clear();
-                    if kind != Operand::Term {
-                        kind = Operand::Id;
-                    }
+                if nots > 0 && kind != Operand::Term {
+                    kind = Operand::Id;
                 }
                 let ids_only = open.last().is_some_and(|o| o.qualified);
                 level.first = Some(match (level.first, kind) {
@@ -532,40 +466,13 @@ impl Parser<'_> {
                         ))
                     }
                 });
-                if let Some(next) = level.side_by_side.take() {
-                    self.check_side_by_side(&next, &level, &ids)?;
-                    level.last_side_by_side = Some(next.pos);
-                }
-                for id in ids {
-                    if !level.ids.contains(&id) {
-                        level.ids.push(id);
-                    }
-                }
                 let expr = match level.left.take() {
                     None => operand,
                     Some((l, true)) => Expr::Or(Box::new(l), Box::new(operand)),
                     Some((l, false)) => Expr::And(Box::new(l), Box::new(operand)),
                 };
                 if let Some(is_or) = self.parse_logical_op() {
-                    if let Some(pos) = level.last_side_by_side.filter(|_| is_or) {
-                        // `host A port 80 or port 443`: is the host for both?
-                        return Err(self.ambiguous(
-                            pos,
-                            "is what follows the 'or' an alternative to all before it, or only to this?",
-                        ));
-                    }
-                    level.has_or |= is_or;
                     level.left = Some((expr, is_or));
-                    break;
-                }
-                if self.looks_like_primitive_start() {
-                    level.side_by_side = Some(SideBySide {
-                        pos: self.pos,
-                        after_not: nots > 0 && !in_parens,
-                    });
-                    // An id only inherits a qualifier over a written operator.
-                    self.qual = None;
-                    level.left = Some((expr, false));
                     break;
                 }
                 let Some(outer) = open.pop() else {
@@ -579,14 +486,12 @@ impl Parser<'_> {
                 start = outer.start;
                 operand = expr;
                 let inner = std::mem::replace(&mut level, outer.level);
-                ids = inner.ids;
                 kind = match inner.first {
                     _ if outer.qualified => Operand::Term,
                     Some(Operand::Id) => Operand::Ids,
                     other => other.expect("the level has an operand"),
                 };
                 nots = outer.nots;
-                in_parens = !outer.qualified;
                 self.qual = outer.qual;
             }
         }
@@ -607,89 +512,6 @@ impl Parser<'_> {
         } else {
             self.eat(&Token::And).then_some(false)
         }
-    }
-
-    /// Fail if an operand without an operator before it could mean something
-    /// else than `and`, the way this parser reads it. `ids` are the types of the
-    /// ids and protocol names in it. libpcap rejects any such operand, but most have one meaning.
-    fn check_side_by_side(
-        &self,
-        next: &SideBySide,
-        level: &Level,
-        ids: &[(IdType, Dir)],
-    ) -> Result<()> {
-        let why = if level.has_or {
-            // `port 22 or port 80 host A`: which ports does the host go with?
-            "does it go with all before it, or only with what follows the 'or'?"
-        } else if next.after_not {
-            // `not tcp port 80` negates both words, `not host A port 80` one.
-            "does the 'not' before it apply to it?"
-        } else if ids.iter().any(|id| level.ids.contains(id)) {
-            // `port 80 port 443`, `host A host B`: both, or either?
-            "should both match, or either?"
-        } else {
-            return Ok(());
-        };
-        Err(self.ambiguous(next.pos, why))
-    }
-
-    /// The error for an operand at `pos` that needs an operator before it.
-    fn ambiguous(&self, pos: usize, why: &str) -> Error {
-        let next = self.text(pos);
-        self.err_at(
-            pos,
-            format_args!("ambiguous without 'and' or 'or' before '{next}' ({why})"),
-        )
-    }
-
-    fn looks_like_primitive_start(&self) -> bool {
-        matches!(
-            self.cur_tok(),
-            Some(
-                Token::Not
-                    | Token::Bang
-                    | Token::LParen
-                    | Token::Src
-                    | Token::Dst
-                    | Token::Host
-                    | Token::Net
-                    | Token::Port
-                    | Token::PortRange
-                    | Token::Ether
-                    | Token::Broadcast
-                    | Token::Multicast
-                    | Token::Ip
-                    | Token::Ip6
-                    | Token::Arp
-                    | Token::Rarp
-                    | Token::Tcp
-                    | Token::Udp
-                    | Token::Icmp
-                    | Token::Icmp6
-                    | Token::Igmp
-                    | Token::Sctp
-                    | Token::Proto
-                    | Token::Protochain
-                    | Token::Ah
-                    | Token::Esp
-                    | Token::Pim
-                    | Token::Igrp
-                    | Token::Vrrp
-                    | Token::LinkProto(_)
-                    | Token::Llc
-                    | Token::Geneve
-                    | Token::Vlan
-                    | Token::Mpls
-                    | Token::Pppoed
-                    | Token::Pppoes
-                    | Token::Inbound
-                    | Token::Outbound
-                    | Token::Len
-                    | Token::Less
-                    | Token::Greater
-                    | Token::Gateway
-            )
-        )
     }
 
     // ── qualifiers and ids ───────────────────────────────────────────────────
@@ -767,12 +589,13 @@ impl Parser<'_> {
         if !ether && !is_qualifier(self.cur_tok()) && is_qualifier(self.peek_tok(1)) {
             proto = match self.parse_primitive() {
                 // One token, so not `ip broadcast`, say.
-                Ok(p)
-                    if self.pos == start + 1
-                        && (proto_type(&p).is_some() || p == Primitive::Llc) =>
-                {
-                    Some(p)
-                }
+                Ok(
+                    p @ (Primitive::Proto(_)
+                    | Primitive::AnyIpProto(_)
+                    | Primitive::EtherProto(_)
+                    | Primitive::IsoProto(_)
+                    | Primitive::Llc),
+                ) if self.pos == start + 1 => Some(p),
                 _ => {
                     self.pos = start;
                     return Ok(None);
@@ -830,8 +653,8 @@ impl Parser<'_> {
         let Some(proto) = &qual.proto else {
             return Ok(());
         };
-        let (fits, what) = match qual.kind.id_type() {
-            IdType::Port => (l4_proto(proto).is_some(), "a port"),
+        let (fits, what) = match qual.kind {
+            IdKind::Port | IdKind::PortRange => (l4_proto(proto).is_some(), "a port"),
             _ => (
                 matches!(
                     proto,
