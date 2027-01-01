@@ -261,8 +261,11 @@ Both word and symbol forms are accepted:
 | `or`  | `\|\|` | Either side must match |
 | `not` | `!`    | Negation |
 
-**Precedence:** `not` binds tightest. `and`, `or` and juxtaposition (implicit
-AND, as in `tcp (port 80)`) have *equal* precedence and associate left to right, exactly
+Two primitives need an operator between them, as in libpcap: `host 10.0.0.1 port 80` and `tcp !udp` are errors, for which you can write `host 10.0.0.1 and port 80` and `tcp and !udp`.
+
+Inside one primitive, only `ip`, `ip6`, `arp` and `rarp` go before an IP address, and only `tcp`, `udp` and `sctp` before a port, as in libpcap: `tcp host 10.0.0.1` and `ip port 80` are errors, for which you can write `tcp and host 10.0.0.1` and `ip and port 80`.
+
+**Precedence:** `not` binds tightest. `and` and `or` have *equal* precedence and associate left to right, exactly
 as in libpcap/tcpdump (see pcap-filter(7)). So `a or b and c` is `(a or b) and c`,
 not `a or (b and c)`.
 
@@ -429,7 +432,7 @@ Compare arbitrary bytes within the packet, read with the `proto[offset:size]` sy
 
 **Syntax:** `value op value`
 
-- `value` is a number, a [named constant](#named-constants), `len`, `proto[offset:size]`, or arithmetic on those with `+` `-` `*` `/` `%` `&` `|` `^` `<<` `>>`, unary `-` and parentheses. `%` works between constants only.
+- `value` is a number, a [named constant](#named-constants), `len`, `proto[offset:size]`, or arithmetic on those with `+` `-` `*` `/` `%` `&` `|` `^` `<<` `>>`, unary `-` and parentheses.
 - `op` is one of `==` (or `=`), `!=`, `<`, `<=`, `>`, `>=`. It is required: `len & 1` is an error, `len & 1 != 0` is not.
 - `proto` selects where to start counting:
 
@@ -449,6 +452,7 @@ ip[8] < 5                 # IP TTL < 5 (nearly-expired)
 ip[6:2] & 0x1fff != 0    # IP fragment offset non-zero (fragmented)
 tcp[13] == 0x02           # TCP flags byte == SYN only
 tcp[13] & 0x12 != 0       # TCP SYN or ACK flag set
+ip[19] % 4 == 1           # one in four IPv4 destinations, by last address byte
 tcp[0:2] == 80            # TCP source port == 80 (16-bit halfword)
 udp[4:2] > 20             # UDP payload length > 20 bytes
 icmp[0] == 8              # ICMP type == Echo Request (ping)
@@ -461,7 +465,7 @@ tcp[((tcp[12] & 0xf0) >> 2):4] == 0x47455420  # TCP payload starts with "GET "
 tcp and ip[2:2] - ((ip[0] & 0xf) << 2) - ((tcp[12] & 0xf0) >> 2) != 0  # has payload
 ```
 
-Arithmetic is unsigned and 32-bit, with libpcap's operators and precedence, from the tightest: unary `-`, then `*` `/`, `+` `-`, `<<` `>>`, `&`, `|`. So `ip[0] & 0xf << 2` is `ip[0] & (0xf << 2)`; use parentheses to group. `^` and `%` have no precedence in libpcap: everything after them is their right operand, so `1 ^ 2 | 4` is `1 ^ (2 | 4)`. Dividing by zero and shifting a field by more than 31 bits are errors. As in libpcap, so is a divisor written starting with `0` or a shift count starting with a number over 31, whatever it adds up to: `ip[0] >> (32 - 4)`. The number a field starts with is the one in its offset, so `ip[8] / ip[0]` is an error too; write `ip[8] / (1 * ip[0])`. When a filter runs, dividing by a zero from the packet is no match, and shifting by more than 31 gives 0 (the Linux kernel instead uses the low 5 bits of the count in classic programs).
+Arithmetic is unsigned and 32-bit, with libpcap's operators and precedence, from the tightest: unary `-`, then `*` `/`, `+` `-`, `<<` `>>`, `&`, `|`. So `ip[0] & 0xf << 2` is `ip[0] & (0xf << 2)`; use parentheses to group. `^` and `%` have no precedence in libpcap: everything after them is their right operand, so `1 ^ 2 | 4` is `1 ^ (2 | 4)`. Dividing by zero (with `/` or `%`) and shifting a field by more than 31 bits are errors. Only the value of a divisor or shift count matters. libpcap goes by the first number in it, even the offset of a field, so it rejects `ip[8] / ip[0]` and `ip[0] >> (32 - 4)`; for a filter that works in both, write `ip[8] / (1 * ip[0])`. When a filter runs, dividing by a zero from the packet is no match, and shifting by more than 31 gives 0 (the Linux kernel instead uses the low 5 bits of the count in classic programs).
 
 The "matches only" checks are libpcap's, which has a gap: they are left out for a field to the right of an arithmetic operator. `len - tcp[12] > 40` reads any packet as if it were TCP, so write `tcp and len - tcp[12] > 40`. Both sides of a comparison, and fields in an offset, are checked.
 
@@ -857,7 +861,13 @@ match pktbaffle::compile("tcp port ???", LinkType::Ethernet, Target::Classic) {
 }
 ```
 
-`LexError` means a character the tokeniser does not recognise, at its byte `offset`. A malformed number (`08`, `0x`, a literal over 32 bits, `10.0.0.256`) is a `ParseError` whose message names the literal and its offset.
+`LexError` means a character the tokeniser does not recognise, at its byte `offset`. The message of a `ParseError` quotes the part of the filter that is wrong and gives its byte offset:
+
+```
+tcp foo      expected 'and' or 'or', got 'foo' at offset 4
+(tcp         expected ')', 'and' or 'or', got end of filter
+vlan 5000    VLAN tag 5000 greater than maximum 4095, at offset 5
+```
 
 The `Error` type implements `std::error::Error` and `Display`, so it works with `?`, `anyhow`, `thiserror`, and any other error-handling library.
 
@@ -906,7 +916,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression; classic BPF has 16 slots. Program length is not checked against the kernel's limits; see [Extended BPF](#extended-bpf-targetextended).
 - **`CAP_PERFMON` (eBPF)** — filters on ports, transport-header fields or `len` need it to load; see [Extended BPF](#extended-bpf-targetextended).
-- **Byte-access arithmetic** — `%` with a packet field or `len` is a `CodegenError`, unlike in libpcap.
+- **`%` and `^` on macOS** — the macOS kernel's BPF (checked in xnu-6153, macOS 10.15) has neither instruction, so a live capture with a classic program that computes them from packet fields or `len` fails to open. Capture files, the software VM and Linux are not affected.
 - **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
 - **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets), LLC types (`llc rr`), DECnet addresses (`decnet host 10.1`), IS-IS PDU types (`isis proto N`, `l1`, `iih`, ...) and `gateway` are a `ParseError`. So is any other libpcap keyword not in this document, such as `length`, `wlan`, `fddi`, `ppp` and those for ATM, SS7 and 802.11 fields.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does. `protochain N` looks past up to 8 headers.

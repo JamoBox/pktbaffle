@@ -35,11 +35,9 @@
 //! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
 //! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
 //! | `port pop-3`, `port x11-0` to `x11-7` | `Err(ParseError)` | `-` before a digit is a minus sign; other service names come from a built-in table |
-//! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | `protochain N` | Looks past up to 8 headers | libpcap has no limit, but the Linux kernel refuses its loop. After an AH, or a fragment header whose reserved byte is not 0, libpcap reads the next header from the wrong place (#163) |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
-//! | `tcp host X`, `ip port N`, ... | Accepted as `tcp and host X` | libpcap: "'tcp' modifier applied to host" |
 //! | `ip proto tcp`, `ether proto ip`, ... | Accepted as `ip proto \tcp` | libpcap: "syntax error" for a keyword without the `\` (#170) |
 //! | `ip proto gre`, ... | Built-in names, in any case | libpcap reads the host's `/etc/protocols`, which has one or two spellings of each |
 //! | `geneve` | `Err(ParseError)` | The headers after it are at an offset read from the packet (#176) |
@@ -211,13 +209,13 @@ fn protocol_keywords() {
 #[test]
 fn link_protocol_keywords_rejected() {
     for (filter, why) in [
-        ("stp host 1.2.3.4", "'stp' cannot be used as a qualifier"),
-        ("stp proto 6", "'stp' cannot be used as a qualifier"),
-        ("llc host 1.2.3.4", "'llc' cannot be used as a qualifier"),
-        ("llc proto 6", "'llc' cannot be used as a qualifier"),
+        ("stp host 1.2.3.4", "'stp' cannot qualify an address"),
+        ("stp proto 6", "'stp' cannot qualify a protocol"),
+        ("llc host 1.2.3.4", "'llc' cannot qualify an address"),
+        ("llc proto 6", "'llc' cannot qualify a protocol"),
         ("proto isis", r"write '\isis'"),
-        ("decnet host 10.1", "'decnet' cannot be used as a qualifier"),
-        ("isis proto 1", "'isis' cannot be used as a qualifier"),
+        ("decnet host 10.1", "'decnet' cannot qualify an address"),
+        ("isis proto 1", "'isis' cannot qualify a protocol"),
         ("port lat", ""),
         ("isis and esis", "rejects all packets"),
         ("mpls and stp", "over mpls"),
@@ -1579,7 +1577,7 @@ fn unknown_names_are_rejected() {
         ("portrange http", "expected '-'"),
         ("http", "needs a qualifier"),
         ("tcp or http", "needs a qualifier"),
-        ("host http", "expected IP address"),
+        ("host http", "expected an IP address"),
         ("tcp[tcpflags::1] = 2", ""),
         ("tcp[tcpflags:1:1] = 2", ""),
         ("len = icmp6-unreach", ""),

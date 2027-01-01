@@ -14,8 +14,9 @@ pub enum Error {
     /// unexpected character was found.
     LexError { offset: usize, ch: char },
     /// The token stream did not conform to the filter grammar, or a number in
-    /// it was malformed (`08`, `0x`, over 32 bits, `10.0.0.256`); the message
-    /// names the literal and where it starts.
+    /// it was malformed (`08`, `0x`, over 32 bits, `10.0.0.256`). The message
+    /// quotes the filter and gives the byte offset of the problem, or says that
+    /// it is at the end of the filter.
     ParseError { message: String },
     /// The filter is grammatically valid but there is no program for it with
     /// this link type and target: for example `mpls` on
