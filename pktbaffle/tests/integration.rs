@@ -333,6 +333,8 @@ fn operands_side_by_side_mean_and() {
         ("tcp !udp", "tcp and !udp"),
         ("tcp not udp", "tcp and not udp"),
         ("!(tcp) udp", "!tcp and udp"),
+        ("port 80 !port 81", "port 80 and !port 81"),
+        ("port 80 (not port 81)", "port 80 and (not port 81)"),
         ("ip tcp", "ip and tcp"),
         ("tcp (port 80)", "tcp and port 80"),
         ("(tcp or udp) host 1.2.3.4", "(tcp or udp) and host 1.2.3.4"),
@@ -352,8 +354,14 @@ fn operands_side_by_side_mean_and() {
             "net 10.0.0.0 mask 255.0.0.0 tcp",
             "net 10.0.0.0 mask 255.0.0.0 and tcp",
         ),
-        // Everything before the `or` is one operand either way.
-        ("tcp (port 80) or udp", "tcp and port 80 or udp"),
+        ("(tcp (port 80)) or udp", "(tcp and port 80) or udp"),
+        ("iso clnp", "iso and clnp"),
+        ("ip ip proto 6", "ip and ip proto 6"),
+        (
+            "ip src host 1.1.1.1 ip dst host 2.2.2.2",
+            "ip src host 1.1.1.1 and ip dst host 2.2.2.2",
+        ),
+        ("(src port 80) (dst port 81)", "src port 80 and dst port 81"),
         // The `or` is in other parentheses.
         (
             "arp or (tcp (port 80 or 81))",
@@ -381,7 +389,25 @@ fn ambiguous_operands_need_an_operator() {
         ("src host 1.1.1.1 src host ::1", "or either?", 17),
         ("port 80 host 1.1.1.1 port 81", "or either?", 21),
         ("host (1.1.1.1 or ::1) host 2.2.2.2", "or either?", 22),
+        // Parentheses do not say which.
+        ("(port 80) port 81", "or either?", 10),
+        ("port 80 (tcp and (port 81))", "or either?", 8),
+        ("(host 1.1.1.1) (host 2.2.2.2)", "or either?", 15),
+        // Nor do protocols, which no packet has two of.
+        ("tcp udp", "or either?", 4),
+        ("ip ip6", "or either?", 3),
+        ("(tcp) icmp or arp", "or either?", 6),
+        ("ip proto 6 ip proto 17", "or either?", 11),
+        ("ether proto 0x800 arp", "or either?", 18),
         ("port 22 or port 80 host 1.2.3.4", "follows the 'or'", 19),
+        ("host 1.1.1.1 port 80 or port 443", "only to this?", 13),
+        ("host 1.1.1.1 port 80 or 443", "only to this?", 13),
+        (
+            "host 1.1.1.1 port 80 and len > 5 or arp",
+            "only to this?",
+            13,
+        ),
+        ("tcp (port 80) or udp", "only to this?", 4),
         ("host 1.1.1.1 or ::1 port 80", "follows the 'or'", 20),
         ("arp or tcp (port 80)", "follows the 'or'", 11),
         ("not host 1.2.3.4 port 80", "does the 'not'", 17),
@@ -492,15 +518,21 @@ fn parse_errors_quote_the_filter_and_give_the_offset() {
             "expected a size of 1, 2 or 4 bytes after ':', got '3' at offset 5",
         ),
         ("tcp[0 = 1", "expected ']', got '=' at offset 6"),
-        ("port", "expected a port number, got end of filter"),
-        (
-            "ip proto",
-            "expected an IP protocol number, got end of filter",
-        ),
+        ("port", "expected port number, got end of filter"),
+        ("ip proto", "expected IP protocol number, got end of filter"),
         (
             "foo",
             "'foo' is not a supported keyword, or needs a qualifier such as \
                  'host', 'net' or 'port' before it, at offset 0",
+        ),
+        (
+            "host (10.0.0.1 port 80)",
+            "a qualifier applies to one address, port or number, or to a list of them in one pair \
+             of parentheses, at offset 15",
+        ),
+        (
+            "stp host 10.0.0.1",
+            "'stp' cannot qualify an address; write 'stp and ...', at offset 0",
         ),
         // What is wrong is not always the last token read.
         (

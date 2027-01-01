@@ -265,8 +265,10 @@ Two primitives side by side mean `and`, which libpcap does not allow: `host 10.0
 
 | Error | Why |
 |-------|-----|
-| `port 80 port 443`, `host 10.0.0.1 host 10.0.0.2` | Both, or either? Addresses, ports or MAC addresses with the same direction; `src port 80 dst port 443` is fine |
+| `port 80 port 443`, `(host 10.0.0.1) host 10.0.0.2` | Both, or either? Addresses, ports or MAC addresses with the same direction, in parentheses or not; `src port 80 dst port 443` and `port 80 !port 443` are fine |
+| `tcp udp`, `ip ip6` | Both, or either? Protocols of the same header; `ip tcp` is fine |
 | `port 22 or port 80 host 10.0.0.1` | The host may go with both ports or only with the second |
+| `host 10.0.0.1 port 22 or port 80` | The same, with the host in front |
 | `not host 10.0.0.1 port 80` | The `not` may apply to both |
 | `net 10.0.0.0 255.0.0.0`, `tcp 80` | An address, number or word without a qualifier; here `mask` and `port` are missing |
 

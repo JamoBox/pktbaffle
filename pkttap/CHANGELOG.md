@@ -14,6 +14,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking: some filter strings that libpcap rejects are now errors**
+  ([#179](https://github.com/JamoBox/pktbaffle/issues/179)) when opening the
+  capture: primitives side by side where that is ambiguous, such as
+  `port 80 port 443` (write `and` or `or`), and a protocol that does not go with
+  the address or port after it, such as `tcp host 10.0.0.1` or `ip port 80`
+  (write `tcp and host 10.0.0.1`).
+- **Errors in a filter string quote it and give a byte offset**
+  ([#211](https://github.com/JamoBox/pktbaffle/issues/211)).
 - **Breaking: `ip broadcast` in a filter string needs a netmask**
   ([#159](https://github.com/JamoBox/pktbaffle/issues/159)), and matches
   destinations whose host bits are all ones or all zeros. Without a netmask,

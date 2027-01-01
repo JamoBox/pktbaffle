@@ -49,8 +49,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Breaking: primitives side by side are an error if that is ambiguous** (#179).
   They still mean `and` in `host 10.0.0.1 port 80` or `tcp !udp`, which libpcap
-  rejects. `port 80 port 443` (both, or either?), `port 22 or port 80 host A`
-  and `not host A port 80` now return a parse error that asks for the operator.
+  rejects. `port 80 port 443` and `tcp udp` (both, or either?),
+  `port 22 or port 80 host A`, `host A port 22 or port 80` and `not host A port 80`
+  now return a parse error that asks for the operator.
 - **Breaking: the protocol before an address or port has to go with it** (#179),
   as in libpcap. `tcp host 10.0.0.1`, `icmp net 10.0.0.0/8`, `ip port 80` and the
   like now return a parse error; write `tcp and host 10.0.0.1`.
