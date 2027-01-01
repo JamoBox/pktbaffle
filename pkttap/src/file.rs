@@ -16,12 +16,15 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use pcap_file::pcap::PcapReader;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption,
+};
 use pcap_file::pcapng::Block;
 use pcap_file::pcapng::PcapNgReader;
-use pcap_file::{DataLink, PcapError};
+use pcap_file::{DataLink, Endianness, PcapError};
 use pktbaffle::ast::Expr;
 use pktbaffle::bpf::Program;
 
@@ -209,6 +212,42 @@ fn no_interface(id: u32) -> Error {
     ))
 }
 
+/// pkttap 0.5.0 and earlier wrote nanoseconds to pcapng files without declaring
+/// it. A timestamp above this with no `if_tsresol` is taken for one of those: it
+/// is after the year 5000 in microseconds, but 1973 in nanoseconds.
+const MAX_DEFAULT_MICROS: u64 = 100_000_000_000_000_000;
+
+/// Convert `raw`, the timestamp field of a packet from interface `idb`, to the
+/// time since the Unix epoch. Its unit is set by `if_tsresol`, by default
+/// microseconds, and `if_tsoffset` is a signed number of seconds to add.
+///
+/// `None` if `SystemTime` can't hold the result, or it is before the epoch.
+fn pcapng_timestamp(raw: u64, idb: &InterfaceDescriptionBlock<'_>) -> Option<Duration> {
+    let mut resol = if raw > MAX_DEFAULT_MICROS { 9 } else { 6 };
+    let mut offset = 0;
+    for option in &idb.options {
+        match option {
+            InterfaceDescriptionOption::IfTsResol(r) => resol = *r,
+            InterfaceDescriptionOption::IfTsOffset(o) => offset = *o as i64,
+            _ => {}
+        }
+    }
+    // The top bit selects a power of 2 instead of 10.
+    let exponent = u32::from(resol & 0x7f);
+    let units_per_sec = if resol & 0x80 != 0 {
+        1u128 << exponent
+    } else {
+        // Powers that overflow are far above `raw`, and so is the maximum.
+        10u128.saturating_pow(exponent)
+    };
+    let raw = u128::from(raw);
+    // Neither cast can truncate: `raw` fits in 64 bits, and the rest is below 1 s.
+    let secs = (raw / units_per_sec) as u64;
+    let nanos = (raw % units_per_sec * 1_000_000_000 / units_per_sec) as u32;
+    let ts = Duration::new(secs.checked_add_signed(offset)?, nanos);
+    UNIX_EPOCH.checked_add(ts).map(|_| ts)
+}
+
 /// Copy `src` into `scratch` (reusing its capacity) and return the byte count.
 fn fill_scratch(scratch: &mut Vec<u8>, src: &[u8]) -> usize {
     scratch.clear();
@@ -243,28 +282,53 @@ fn fetch_pcapng(
     r: &mut PcapNgReader<BufReader<File>>,
     scratch: &mut Vec<u8>,
 ) -> Result<Option<PktMeta>> {
-    while let Some(block) = r.next_block().transpose()? {
-        let (data, interface, ts, orig_len) = match block {
-            Block::EnhancedPacket(b) => (b.data, b.interface_id, b.timestamp, b.original_len),
+    loop {
+        let endianness = r.section().endianness;
+        let Some(block) = r.next_block().transpose()? else {
+            return Ok(None);
+        };
+        let (data, interface, raw_ts, orig_len) = match block {
+            // `pcap-file` ignores the resolution and takes the field for nanoseconds.
+            Block::EnhancedPacket(b) => (
+                b.data,
+                b.interface_id,
+                Some(b.timestamp.as_nanos() as u64),
+                b.original_len,
+            ),
             // Carries no timestamp, and always belongs to the first interface.
-            Block::SimplePacket(b) => (b.data, 0, Duration::ZERO, b.original_len),
+            Block::SimplePacket(b) => (b.data, 0, None, b.original_len),
             Block::Packet(b) => (
                 b.data,
                 b.interface_id.into(),
-                Duration::from_micros(b.timestamp),
+                // The field is two 32-bit halves, high first in either byte
+                // order, but `pcap-file` reads it as one 64-bit number.
+                Some(match endianness {
+                    Endianness::Little => b.timestamp.rotate_left(32),
+                    Endianness::Big => b.timestamp,
+                }),
                 b.original_len,
             ),
             _ => continue,
         };
         let len = fill_scratch(scratch, &data);
         // The reader keeps the interfaces of the current section.
-        let idb = r.interfaces().get(interface as usize);
+        let idb = r
+            .interfaces()
+            .get(interface as usize)
+            .ok_or_else(|| no_interface(interface))?;
+        let ts = match raw_ts {
+            Some(raw) => pcapng_timestamp(raw, idb).ok_or_else(|| {
+                Error::Platform(format!(
+                    "pcapng packet from interface {interface} has a timestamp out of range"
+                ))
+            })?,
+            None => Duration::ZERO,
+        };
         return Ok(Some(PktMeta {
             len,
             ts,
             orig_len,
-            datalink: idb.ok_or_else(|| no_interface(interface))?.linktype,
+            datalink: idb.linktype,
         }));
     }
-    Ok(None)
 }

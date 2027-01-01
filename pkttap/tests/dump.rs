@@ -1,6 +1,6 @@
 mod common;
 
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use pkttap::{Dump, LinkType, Packet};
 
@@ -35,6 +35,24 @@ fn dump_open_errors_on_unknown_extension() {
             .open()
             .is_err(),
         "unknown extension should fail"
+    );
+}
+
+#[test]
+fn dump_open_unknown_extension_leaves_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["existing.xyz", "existing"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"precious").unwrap();
+        assert!(pkttap::dump_packets(&path, &[], LinkType::Ethernet).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+    }
+
+    let missing = dir.path().join("missing.xyz");
+    assert!(pkttap::dump_packets(&missing, &[], LinkType::Ethernet).is_err());
+    assert!(
+        !missing.exists(),
+        "a failed open should not create the file"
     );
 }
 
@@ -297,4 +315,45 @@ fn dump_writes_packetref_directly_from_capture() {
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].data(), frames[0].as_slice());
     assert_eq!(got[1].data(), frames[1].as_slice());
+}
+
+#[test]
+fn dump_pcapng_declares_nanosecond_timestamps() {
+    let ts = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    let data = common::tcp_frame(80);
+    let len = data.len() as u32;
+    let out = pcapng_tmp();
+    let mut dump = Dump::to_file(out.path())
+        .link_type(LinkType::Ethernet)
+        .open()
+        .unwrap();
+    dump.write_packet(Packet::new(data, ts, len, LinkType::Ethernet).as_ref())
+        .unwrap();
+    drop(dump);
+
+    // if_tsresol: option 9, length 1, 10^-9 s, padding.
+    let bytes = std::fs::read(out.path()).unwrap();
+    let (le, be) = ([9, 0, 1, 0, 9, 0, 0, 0], [0, 9, 0, 1, 9, 0, 0, 0]);
+    assert!(bytes.windows(8).any(|w| w == le || w == be));
+    assert_eq!(common::read_all(out.path())[0].timestamp(), ts);
+}
+
+#[test]
+fn dump_pcapng_timestamp_out_of_range_is_an_error() {
+    // 2554 is the last year that 64 bits of nanoseconds reach.
+    let last = u64::MAX / 1_000_000_000;
+    let out = pcapng_tmp();
+    let mut dump = Dump::to_file(out.path())
+        .link_type(LinkType::Ethernet)
+        .open()
+        .unwrap();
+    for (secs, ok) in [(last, true), (last + 1, false)] {
+        let ts = UNIX_EPOCH + Duration::from_secs(secs);
+        let pkt = Packet::new(vec![0; 60], ts, 60, LinkType::Ethernet);
+        assert_eq!(dump.write_packet(pkt.as_ref()).is_ok(), ok, "{secs}");
+    }
+    drop(dump);
+    let got = common::read_all(out.path());
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].timestamp(), UNIX_EPOCH + Duration::from_secs(last));
 }

@@ -36,6 +36,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`Dump` and `dump_packets` leave the file alone if its extension is not
+  supported** (#310). They returned an error, but had already emptied an existing
+  file or created an empty one.
 - **An empty or blank filter string captures every packet** (#168), as in
   libpcap, including from files with an unsupported link type. `open` returned a
   parse error.
@@ -57,6 +60,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from `tcpdump -s`. A packet longer than the snaplen on the wire was an error,
   and so was every read after it. After a packet with an invalid header, `next()`
   now goes on with the next packet.
+- **pcapng timestamps use the resolution and offset of their interface**
+  (#312). They were always taken for nanoseconds, so packets from files in
+  microseconds, the default of the format, were dated January 1970. A timestamp
+  that is before 1970, or that `SystemTime` can't hold, is an error.
+- **pcapng files from `Dump` say that their timestamps are in nanoseconds**
+  (#312). Other tools took them for microseconds and showed wrong times. pkttap
+  still reads files from earlier versions, except for packets dated before March
+  1973: a timestamp with no declared resolution that would be after the year 5000
+  is taken for nanoseconds.
+- **`Dump` returns an error for a timestamp that pcapng can't hold**, after the
+  year 2554. It wrote a wrong time.
 - **`CaptureBuilder::buffer_timeout` takes effect.** It was ignored. It now sets
   Npcap's read timeout on Windows, `BIOCSRTIMEOUT` on macOS and the ring's
   `retire_timeout` on Linux. Without a ring, Linux delivers each packet at once,
