@@ -30,6 +30,8 @@ let bytes = prog.to_le_bytes();
 
 The link type must match the packets: with the wrong one, a filter compiles but matches the wrong packets. See [Link types](docs/usage.md#link-types).
 
+Loading the eBPF program can need `CAP_PERFMON`, as port filters do. See [Extended BPF](docs/usage.md#extended-bpf-targetextended).
+
 ## Filters
 
 ```

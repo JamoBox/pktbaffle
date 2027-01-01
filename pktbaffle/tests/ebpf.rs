@@ -8,7 +8,7 @@
 
 use pktbaffle::ebpf::{
     Insn, BPF_ALU, BPF_ALU64, BPF_END, BPF_EXIT, BPF_H, BPF_JGT, BPF_JMP, BPF_JNE, BPF_K, BPF_LDX,
-    BPF_MEM, BPF_MOV, BPF_TO_BE, BPF_W, BPF_X, R1, R2, R3, R4, XDP_DROP, XDP_PASS,
+    BPF_MEM, BPF_MOV, BPF_TO_BE, BPF_W, BPF_X, R1, R2, R3, R4, R5, R6, XDP_DROP, XDP_PASS,
 };
 use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
@@ -173,6 +173,39 @@ fn rawip_ether_host_is_error() {
 fn to_le_bytes_length_matches_instruction_count() {
     let prog = compile("tcp port 80", LinkType::Ethernet, Target::Extended).unwrap();
     assert_eq!(prog.to_le_bytes().len(), prog.len() * 8);
+}
+
+// ── Capabilities ──────────────────────────────────────────────────────────────
+
+/// The table in `docs/usage.md` of filters that need CAP_PERFMON to load is right (#216).
+/// The verifier (checked on Linux 6.18) wants it for two instructions: adding a
+/// register to a packet pointer, and subtracting one packet pointer from another.
+#[test]
+fn cap_perfmon_table_is_right() {
+    let rows = include_str!("../docs/usage.md")
+        .lines()
+        .skip_while(|l| *l != "| Filters | `CAP_PERFMON` | Examples |")
+        .skip(2)
+        .take_while(|l| l.starts_with('|'));
+    let mut counts = [0; 2];
+    for row in rows {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let expected = match cells[2] {
+            "needed" => true,
+            "not needed" => false,
+            other => panic!("{other:?} in {row}"),
+        };
+        // The examples are the text between backticks.
+        for filter in cells[3].split('`').skip(1).step_by(2) {
+            let needs_perfmon = ebpf_eth(filter)
+                .iter()
+                .any(|i| [Insn::add64_reg(R5, R6), Insn::sub64_reg(R4, R2)].contains(i));
+            assert_eq!(needs_perfmon, expected, "{filter}");
+            counts[expected as usize] += 1;
+        }
+    }
+    // Guards against the extraction silently finding nothing.
+    assert!(counts.iter().all(|&n| n > 5), "{counts:?}");
 }
 
 // ── Target enum distinguishes programs ────────────────────────────────────────

@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 /// Direction qualifier: which address(es) to test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Dir {
     /// Match either source or destination (default).
     SrcOrDst,
@@ -18,6 +19,7 @@ pub enum Dir {
 
 /// Protocol/address-type qualifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AddrType {
     /// Default — inferred from the address literal.
     Unspecified,
@@ -90,6 +92,7 @@ pub struct MacAddr(pub [u8; 6]);
 
 /// Known L4 / L3 protocol identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Proto {
     Ip,
     Ip6,
@@ -243,6 +246,7 @@ pub enum CmpOp {
 
 /// Load size (bytes) for a raw byte-access test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AccessSize {
     Byte,
     Half,
@@ -251,6 +255,7 @@ pub enum AccessSize {
 
 /// Packet layer offset origin for a raw accessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Layer {
     /// Offset from the start of the packet (link-layer frame).
     Raw,
