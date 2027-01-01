@@ -42,7 +42,10 @@
 //! | `tcp host X`, `ip port N`, ... | Accepted as `tcp and host X` | libpcap: "'tcp' modifier applied to host" |
 //! | `ip proto tcp`, `ether proto ip`, ... | Accepted as `ip proto \tcp` | libpcap: "syntax error" for a keyword without the `\` (#170) |
 //! | `ip proto gre`, ... | Built-in names, in any case | libpcap reads the host's `/etc/protocols`, which has one or two spellings of each |
-//! | `ether proto \ipx`, `\stp`, `\iso`, `\netbeui`, `\atalk`, `\aarp` | `Err(ParseError)` | Not a single EtherType (#176) |
+//! | `geneve` | `Err(ParseError)` | The headers after it are at an offset read from the packet (#176) |
+//! | `llc i`, `llc rr`, ... | `Err(ParseError)` | Only `llc` alone (#176) |
+//! | `decnet host 10.1`, `isis proto N` | `Err(ParseError)` | DECnet addresses and IS-IS PDU types |
+//! | `isis`, `esis`, `clnp` on `LinuxSll` | Match | libpcap 1.10.3 reads the wrong byte, so they never match |
 //! | `vlan (5)`, `mpls (5)`, `pppoes (5)` | `Err(ParseError)` | Write the number without parentheses |
 //! | filters that never match | `Err(CodegenError)` | "expression rejects all packets", as in libpcap, but each finds a few that the other compiles |
 //! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
@@ -197,8 +200,43 @@ fn reversed_portrange_bounds() {
 fn protocol_keywords() {
     compiles(&[
         "ip", "ip6", "arp", "rarp", "tcp", "udp", "icmp", "icmp6", "ah", "esp", "pim", "igrp",
-        "vrrp", "sctp",
+        "vrrp", "sctp", "carp", "stp", "ipx", "iso", "netbeui", "atalk", "aarp", "decnet", "lat",
+        "sca", "moprc", "mopdl", "isis", "is-is", "esis", "es-is", "clnp", "llc",
     ]);
+}
+
+/// All but the DECnet, IS-IS, Geneve and LLC type ones, and `mpls and llc`, which
+/// compiles but never matches, are errors in libpcap
+/// 1.10.3 too; those are the known gaps above (#176).
+#[test]
+fn link_protocol_keywords_rejected() {
+    for (filter, why) in [
+        ("stp host 1.2.3.4", "'stp' cannot be used as a qualifier"),
+        ("stp proto 6", "'stp' cannot be used as a qualifier"),
+        ("llc host 1.2.3.4", "'llc' cannot be used as a qualifier"),
+        ("llc proto 6", "'llc' cannot be used as a qualifier"),
+        ("proto isis", r"write '\isis'"),
+        ("decnet host 10.1", "'decnet' cannot be used as a qualifier"),
+        ("isis proto 1", "'isis' cannot be used as a qualifier"),
+        ("port lat", ""),
+        ("isis and esis", "rejects all packets"),
+        ("mpls and stp", "over mpls"),
+        ("mpls and llc", "over mpls"),
+        ("pppoes and llc", "after pppoes"),
+        ("llc rr", "LLC types are not supported"),
+        ("geneve", "'geneve' is not supported"),
+        ("udp and geneve", "'geneve' is not supported"),
+        ("l1", "not a supported keyword"),
+    ] {
+        let err = try_eth(filter).expect_err(filter).to_string();
+        assert!(err.contains(why), "{filter:?}: {err}");
+    }
+    for link in [LinkType::LinuxSll, LinkType::RawIp] {
+        assert!(compile("llc", link, Target::Classic).is_err());
+    }
+    // There is no link-layer header to match.
+    assert!(compile("stp", LinkType::RawIp, Target::Classic).is_err());
+    assert!(compile("isis", LinkType::RawIp, Target::Classic).is_err());
 }
 
 // ── Syntax parity: ip proto / ip6 proto / ip6 protochain ─────────────────────
@@ -484,6 +522,8 @@ fn protocol_accessors_compile_to_the_libpcap_program() {
     for (filter, mut want) in [
         ("arp[7] = 2", arp(0x806)),
         ("rarp[7] = 2", arp(0x8035)),
+        ("decnet[7] = 2", arp(0x6003)),
+        ("mopdl[7] = 2", arp(0x6001)),
         ("icmp6[0] = 128", icmp6(128)),
         ("icmp6[icmp6type] = 135", icmp6(135)),
     ] {
@@ -496,7 +536,16 @@ fn protocol_accessors_compile_to_the_libpcap_program() {
 fn unsupported_index_operations_rejected() {
     // libpcap 1.10.3: "unsupported index operation", and "syntax error" for a
     // `[` with no protocol (#145).
-    for filter in ["ah[0] = 0", "esp[0] = 0", "[0] = 1", "tcp and [0] = 1"] {
+    for filter in [
+        "ah[0] = 0",
+        "esp[0] = 0",
+        "stp[0] = 0",
+        "aarp[0] = 0",
+        "isis[0] = 0",
+        "llc[0] = 0",
+        "[0] = 1",
+        "tcp and [0] = 1",
+    ] {
         assert!(try_eth(filter).is_err(), "{filter:?} must be rejected");
     }
 }

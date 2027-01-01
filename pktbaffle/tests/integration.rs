@@ -2446,12 +2446,62 @@ fn protocol_names_are_their_numbers() {
         (r"ether proto \moprc", "ether proto 0x6002"),
         (r"ether proto \sca", "ether proto 0x6007"),
         ("ether proto loopback", "ether proto 0x9000"),
+        (r"ether proto \aarp", "ether proto 0x80f3"),
+        (r"ether proto \atalk", "ether proto 0x809b"),
+        (r"ether proto \ipx", "ether proto 0xe0"),
+        (r"ether proto \iso", "ether proto 0xfe"),
+        (r"ether proto \netbeui", "ether proto 0xf0"),
+        (r"ether proto \stp", "ether proto 0x42"),
+        // Accepted without the `\`, as an extension.
+        ("ether proto stp or decnet", "ether proto 0x42 or decnet"),
+        ("iso proto isis", "iso proto 0x83"),
+        ("ip proto isis", "ip proto 124"),
         (
             r"ether proto \ip or \arp",
             "ether proto 0x800 or ether proto 0x806",
         ),
     ] {
         assert_eq!(ast(named), ast(numeric), "{named:?} vs {numeric:?}");
+    }
+}
+
+/// The keywords of #176 are short for these, as in libpcap's `gen_proto_abbrev`.
+#[test]
+fn link_protocol_keywords_are_their_numbers() {
+    for (keyword, long) in [
+        ("aarp", "ether proto 0x80f3"),
+        ("atalk", "ether proto 0x809b"),
+        ("decnet", "ether proto 0x6003"),
+        ("ipx", "ether proto 0xe0"),
+        ("iso", "ether proto 0xfe"),
+        ("lat", "ether proto 0x6004"),
+        ("mopdl", "ether proto 0x6001"),
+        ("moprc", "ether proto 0x6002"),
+        ("netbeui", "ether proto 0xf0"),
+        ("sca", "ether proto 0x6007"),
+        ("stp", "ether proto 0x42"),
+        ("clnp", "iso proto 0x81"),
+        ("esis", "iso proto 0x82"),
+        ("es-is", r"iso proto \esis"),
+        ("isis", "iso proto 0x83"),
+        ("is-is", r"iso proto \isis"),
+        ("carp", "ip proto 112"),
+        ("carp[0] = 1", "vrrp[0] = 1"),
+        (
+            "link host 00:11:22:33:44:55",
+            "ether host 00:11:22:33:44:55",
+        ),
+        ("link src 00:11:22:33:44:55", "ether src 00:11:22:33:44:55"),
+        ("link broadcast", "ether broadcast"),
+        ("link multicast", "ether multicast"),
+        ("link proto 0x800", "ether proto 0x800"),
+        ("link[0] & 1 != 0", "ether[0] & 1 != 0"),
+        // A keyword does not inherit a qualifier.
+        ("port 80 or stp", "port 80 or ether proto 0x42"),
+        ("not stp", "not ether proto 0x42"),
+        ("iso proto (0x82 or 0x83)", "esis or isis"),
+    ] {
+        assert_eq!(ast(keyword), ast(long), "{keyword:?} vs {long:?}");
     }
 }
 
@@ -2474,6 +2524,10 @@ fn unknown_protocol_names_are_rejected() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("ether proto 'foo'"), "{err}");
+    // `isis` is no EtherType, and `stp` no OSI protocol.
+    for f in [r"ether proto \isis", r"iso proto \stp", "iso proto 256"] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");
+    }
     // A name is an id: it needs a qualifier, and one that takes names.
     for f in [r"\tcp", r"ip \tcp", r"tcp or \udp", r"host \foo"] {
         assert!(pktbaffle::parse(f).is_err(), "{f:?} must be rejected");

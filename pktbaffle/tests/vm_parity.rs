@@ -3575,6 +3575,88 @@ fn ether_proto_llc_program_lengths() {
     }
 }
 
+// ── Keywords for protocols of the link-layer header (#176) ───────────────────
+
+/// Verdicts of libpcap 1.10.3 (`pcap_compile` + `bpf_filter`) on DLT_EN10MB for
+/// the frames of [`link_protocol_keywords_match_like_libpcap`].
+#[rustfmt::skip]
+const LINK_PROTO_VERDICTS: &[(&str, [u8; 15])] = &[
+    ("stp", [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("not stp", [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+    ("llc", [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    ("not llc", [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]),
+    ("iso", [0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    ("netbeui", [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("clnp", [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("esis", [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("isis", [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("not isis", [1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]),
+    ("isis or esis", [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    (r"iso proto \isis", [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    (r"iso proto (\clnp or 0x82)", [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("carp", [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("not carp", [1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1]),
+    ("mopdl", [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+    ("moprc", [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+    ("decnet", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("lat", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+    ("sca", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ("decnet[0] = 1", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("lat or sca", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0]),
+    ("not decnet and not llc", [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0]),
+    ("stp or carp or llc", [1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]),
+];
+
+#[test]
+fn link_protocol_keywords_match_like_libpcap() {
+    let frame = |field: u16, payload: &[u8]| {
+        [&[0; 12][..], &field.to_be_bytes(), payload, &[0; 12]].concat()
+    };
+    // IP protocol 112 is CARP and VRRP, over IPv4 only.
+    let mut ip4 = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 255, 112, 0, 0];
+    ip4.extend([IP_A, IP_B].concat());
+    let mut ip6 = vec![0x60, 0, 0, 0, 0, 0, 112, 64];
+    ip6.extend([0; 32]);
+    let frames = [
+        frame(5, &[0x42, 0x42, 3]),
+        frame(5, &[0xfe, 0xfe, 3, 0x81]),
+        frame(5, &[0xfe, 0xfe, 3, 0x82]),
+        frame(5, &[0xfe, 0xfe, 3, 0x83]),
+        frame(5, &[0xf0, 0xf0, 3]),
+        frame(1500, &[0xff, 0xff]), // IPX without LLC
+        frame(0x0800, &ip4),
+        frame(0x86dd, &ip6),
+        frame(0x6001, &[1]),
+        frame(0x6002, &[1]),
+        frame(0x6003, &[1]),
+        frame(0x6004, &[1]),
+        frame(0x6007, &[1]),
+        frame(0x0800, &[0xfe, 0xfe, 3, 0x83]),
+        [&[0; 12][..], &[0, 5, 0xfe, 0xfe, 3]].concat(), // cut before the NLPID
+    ];
+    check_verdicts(&[LinkType::Ethernet], LINK_PROTO_VERDICTS, &frames);
+}
+
+/// The OSI protocol number is after the LLC header on a cooked capture too.
+/// libpcap 1.10.3 looks for it at the start of that header, where it can never
+/// be. After `pppoes` there is no LLC header.
+#[test]
+fn osi_protocols_outside_ethernet() {
+    let sll = [&[0; 14][..], &[0, 4, 0xfe, 0xfe, 3, 0x83]].concat();
+    let session = [0x88, 0x64, 0x11, 0, 0, 1, 0, 3, 0, 0x23, 0x83];
+    let ppp = [&[0; 12][..], &session].concat();
+    for (link, filter, frame, want) in [
+        (LinkType::LinuxSll, "isis", &sll, true),
+        (LinkType::LinuxSll, "esis", &sll, false),
+        (LinkType::Ethernet, "pppoes and isis", &ppp, true),
+        (LinkType::Ethernet, "pppoes and clnp", &ppp, false),
+    ] {
+        let prog = compile(filter, link, Target::Classic).unwrap();
+        let got = prog.as_classic().unwrap().matches(frame);
+        assert_eq!(got, want, "{filter} {link:?}");
+    }
+}
+
 // ── Named constants and service names (#166, #171, #175) ─────────────────────
 
 /// libpcap 1.10.3's verdicts, as for [`QUALIFIED_VERDICTS`], with Debian 12's

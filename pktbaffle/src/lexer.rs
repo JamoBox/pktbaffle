@@ -47,7 +47,13 @@ pub enum Token {
     Esp,  // Encapsulating Security Payload (proto 50)
     Pim,  // Protocol Independent Multicast (proto 103)
     Igrp, // IGRP (proto 9)
-    Vrrp, // VRRP (proto 112)
+    Vrrp, // VRRP and CARP, which share proto 112
+
+    // ── protocols of the link-layer header ───────────────────────────────────
+    /// `stp`, `ipx`, `isis`, ...: one keyword for each protocol that is neither
+    /// IP nor ARP.
+    LinkProto(String),
+    Llc,
 
     // ── protocol chain traversal ─────────────────────────────────────────────
     Protochain,
@@ -57,6 +63,7 @@ pub enum Token {
     Mpls,
     Pppoed,
     Pppoes,
+    Geneve,
 
     // ── direction primitives ─────────────────────────────────────────────────
     Inbound,
@@ -591,7 +598,7 @@ fn keyword_or_ident(s: &str) -> Token {
         "net" => Token::Net,
         "port" => Token::Port,
         "portrange" => Token::PortRange,
-        "ether" => Token::Ether,
+        "ether" | "link" => Token::Ether,
         "broadcast" => Token::Broadcast,
         "multicast" => Token::Multicast,
         "ip" => Token::Ip,
@@ -612,12 +619,19 @@ fn keyword_or_ident(s: &str) -> Token {
         "esp" => Token::Esp,
         "pim" => Token::Pim,
         "igrp" => Token::Igrp,
-        "vrrp" => Token::Vrrp,
+        "vrrp" | "carp" => Token::Vrrp,
+        // Protocols of the link-layer header
+        "aarp" | "atalk" | "clnp" | "decnet" | "es-is" | "esis" | "ipx" | "is-is" | "isis"
+        | "iso" | "lat" | "mopdl" | "moprc" | "netbeui" | "sca" | "stp" => {
+            Token::LinkProto(s.to_string())
+        }
+        "llc" => Token::Llc,
         // Encapsulation
         "vlan" => Token::Vlan,
         "mpls" => Token::Mpls,
         "pppoed" => Token::Pppoed,
         "pppoes" => Token::Pppoes,
+        "geneve" => Token::Geneve,
         "protochain" => Token::Protochain,
         // Direction
         "inbound" => Token::Inbound,
@@ -762,6 +776,22 @@ mod tests {
                 "{src:?}"
             );
         }
+    }
+
+    #[test]
+    fn link_layer_protocol_keywords() {
+        let one = |src: &str| lex(src).unwrap().remove(0).token;
+        assert_eq!(one("link"), Token::Ether);
+        assert_eq!(one("carp"), Token::Vrrp);
+        assert_eq!(one("llc"), Token::Llc);
+        for word in ["stp", "is-is", "netbeui"] {
+            assert_eq!(one(word), Token::LinkProto(word.into()));
+            // Case matters, and a `\` makes it a name.
+            let upper = word.to_uppercase();
+            assert_eq!(one(&upper), Token::Ident(upper.clone()));
+            assert_eq!(one(&format!("\\{word}")), Token::Ident(word.into()));
+        }
+        assert_eq!(one("iso-tsap"), Token::Ident("iso-tsap".into()));
     }
 
     #[test]

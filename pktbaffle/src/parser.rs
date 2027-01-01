@@ -23,8 +23,8 @@
 //!
 //! A `name` is a word that is no keyword, or any word after a `\`. `port` and
 //! `portrange` take service names, `proto` and `protochain` protocol names.
-//! `ether proto`, `ip proto`, `ip6 proto`, `ip protochain` and `ip6 protochain`
-//! also take a keyword without the `\`, which libpcap does not.
+//! `ether proto`, `iso proto`, `ip proto`, `ip6 proto`, `ip protochain` and
+//! `ip6 protochain` also take a keyword without the `\`, which libpcap does not.
 
 use std::net::IpAddr;
 
@@ -238,6 +238,7 @@ enum IdKind {
     PortRange,
     EtherHost,
     EtherProto,
+    IsoProto,
     AnyIpProto,
     /// `protochain`, for IPv4 and IPv6.
     AnyIpProtoChain,
@@ -501,6 +502,9 @@ impl Parser<'_> {
                     | Token::Pim
                     | Token::Igrp
                     | Token::Vrrp
+                    | Token::LinkProto(_)
+                    | Token::Llc
+                    | Token::Geneve
                     | Token::Vlan
                     | Token::Mpls
                     | Token::Pppoed
@@ -557,6 +561,9 @@ impl Parser<'_> {
             _ if ether => None,
             (Some(Token::Proto), _) => Some((1, IdKind::AnyIpProto)),
             (Some(Token::Protochain), _) => Some((1, IdKind::AnyIpProtoChain)),
+            (Some(Token::LinkProto(name)), Some(Token::Proto)) if name == "iso" => {
+                Some((2, IdKind::IsoProto))
+            }
             (Some(Token::Ip), Some(Token::Proto)) => {
                 Some((2, IdKind::IpProto(|n| Primitive::Proto(Proto::Num(n)))))
             }
@@ -647,7 +654,8 @@ impl Parser<'_> {
     fn parse_id(&mut self) -> Result<Expr> {
         let Some(Qualifier { proto, dir, kind }) = self.qual.clone() else {
             return Err(self.err(format!(
-                "{:?} needs a qualifier such as 'host', 'net' or 'port' before it",
+                "{:?} is not a supported keyword, or needs a qualifier such as 'host', 'net' or \
+                 'port' before it",
                 self.cur_tok()
             )));
         };
@@ -665,6 +673,7 @@ impl Parser<'_> {
                 dir,
             },
             IdKind::EtherProto => Primitive::EtherProto(self.parse_ethertype()?),
+            IdKind::IsoProto => Primitive::IsoProto(self.parse_iso_proto()?),
             // No keywords: libpcap rejects `proto tcp`.
             IdKind::AnyIpProto => Primitive::AnyIpProto(self.parse_proto_id()?),
             IdKind::AnyIpProtoChain => {
@@ -803,7 +812,26 @@ impl Parser<'_> {
                 Ok(Primitive::Proto(Proto::Num(112)))
             }
 
+            // ── protocols of the link-layer header ───────────────────────────
+            Some(Token::LinkProto(name)) => {
+                self.reject_as_qualifier(name)?;
+                match iso_proto_by_name(name) {
+                    Some(_) => Ok(Primitive::IsoProto(self.parse_iso_proto()?)),
+                    None => Ok(Primitive::EtherProto(self.parse_ethertype()?)),
+                }
+            }
+            Some(Token::Llc) => {
+                self.reject_as_qualifier("llc")?;
+                self.advance();
+                if let Some(Token::Ident(kind)) = self.cur_tok() {
+                    return Err(self.err(format!("'llc {kind}': LLC types are not supported")));
+                }
+                Ok(Primitive::Llc)
+            }
+
             // ── encapsulation primitives ─────────────────────────────────────
+            Some(Token::Geneve) => Err(self
+                .err("'geneve' is not supported; 'udp dst port 6081' matches the outer packets")),
             Some(Token::Vlan) => {
                 self.advance();
                 let id = self.parse_optional_num("VLAN tag", 4095)?;
@@ -1228,6 +1256,16 @@ impl Parser<'_> {
             Some(Token::Ip6) => net(Proto::Ip6),
             Some(Token::Arp) => net(Proto::Arp),
             Some(Token::Rarp) => net(Proto::Rarp),
+            // Not the others, as in libpcap.
+            Some(Token::LinkProto(name))
+                if matches!(
+                    &**name,
+                    "atalk" | "decnet" | "lat" | "mopdl" | "moprc" | "sca"
+                ) =>
+            {
+                let ethertype = ethertype_by_name(name).expect("an EtherType");
+                (0, vec![Primitive::EtherProto(ethertype)])
+            }
             // Right after the IPv6 header. Unlike `icmp6` on its own, this does
             // not look through a fragment header.
             Some(Token::Icmp6) => {
@@ -1312,7 +1350,7 @@ impl Parser<'_> {
             Some(Token::Ip6) => 0x86dd,
             Some(Token::Arp) => 0x0806,
             Some(Token::Rarp) => 0x8035,
-            Some(Token::Ident(name)) => ethertype_by_name(name)
+            Some(Token::Ident(name) | Token::LinkProto(name)) => ethertype_by_name(name)
                 .ok_or_else(|| self.err(format!("unknown or unsupported ether proto '{name}'")))?,
             _ => return self.parse_num("EtherType", u16::MAX),
         };
@@ -1335,16 +1373,46 @@ impl Parser<'_> {
             Some(Token::Pim) => 103,
             Some(Token::Igrp) => 9,
             Some(Token::Vrrp) => 112,
+            Some(Token::LinkProto(name)) if name == "isis" => 124,
             _ => return self.parse_proto_id(),
         };
         self.advance();
         Ok(n)
     }
 
+    /// The operand of `iso proto`: as for `ether proto`.
+    fn parse_iso_proto(&mut self) -> Result<u8> {
+        let Some(Token::Ident(name) | Token::LinkProto(name)) = self.cur_tok() else {
+            return self.parse_num("OSI protocol number", u8::MAX);
+        };
+        let n = iso_proto_by_name(name)
+            .ok_or_else(|| self.err(format!("unknown iso proto '{name}'")))?;
+        self.advance();
+        Ok(n)
+    }
+
+    /// Fail if `name`, the current keyword, is followed by what only a qualifier
+    /// can be: `stp host X` is not `stp and host X`.
+    fn reject_as_qualifier(&self, name: &str) -> Result<()> {
+        use Token::*;
+        if let Some(Src | Dst | Host | Net | Port | PortRange | Proto | Protochain) =
+            self.peek_tok(1)
+        {
+            return Err(self.err(format!("'{name}' cannot be used as a qualifier")));
+        }
+        Ok(())
+    }
+
     /// The operand of `proto`: a number or a name.
     fn parse_proto_id(&mut self) -> Result<u8> {
-        let Some(Token::Ident(name)) = self.cur_tok() else {
-            return self.parse_num("IP protocol number", u8::MAX);
+        let name = match self.cur_tok() {
+            Some(Token::Ident(name)) => name,
+            Some(Token::LinkProto(name)) if ip_proto_by_name(name).is_some() => {
+                return Err(self.err(format!(
+                    "'{name}' is a keyword; write '\\{name}' for the IP protocol"
+                )));
+            }
+            _ => return self.parse_num("IP protocol number", u8::MAX),
         };
         let n =
             ip_proto_by_name(name).ok_or_else(|| self.err(format!("unknown ip proto '{name}'")))?;
@@ -1417,20 +1485,36 @@ impl Parser<'_> {
     }
 }
 
-/// The EtherTypes libpcap 1.10.3 has names for. It also has `aarp`, `atalk`,
-/// `ipx`, `iso`, `netbeui` and `stp`, which are not a single EtherType (#176).
+/// The `ether proto` numbers libpcap 1.10.3 has names for: EtherTypes and, up to
+/// 1500, LLC SAPs.
 fn ethertype_by_name(name: &str) -> Option<u16> {
     Some(match name {
         "ip" => 0x0800,
         "ip6" => 0x86dd,
         "arp" => 0x0806,
         "rarp" => 0x8035,
+        "aarp" => 0x80f3,
+        "atalk" => 0x809b,
         "decnet" => 0x6003,
+        "ipx" => 0xe0,
+        "iso" => 0xfe,
         "lat" => 0x6004,
         "loopback" => 0x9000,
         "mopdl" => 0x6001,
         "moprc" => 0x6002,
+        "netbeui" => 0xf0,
         "sca" => 0x6007,
+        "stp" => 0x42,
+        _ => return None,
+    })
+}
+
+/// The OSI network-layer protocols (NLPIDs) libpcap has names for.
+fn iso_proto_by_name(name: &str) -> Option<u8> {
+    Some(match name {
+        "clnp" => 0x81,
+        "esis" | "es-is" => 0x82,
+        "isis" | "is-is" => 0x83,
         _ => return None,
     })
 }

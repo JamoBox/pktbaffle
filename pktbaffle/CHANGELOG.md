@@ -32,6 +32,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ip protochain N or ip6 protochain N`, as in libpcap.
 - **The 29 `icmp6-*` type constants** (#175), such as `icmp6-echo` and
   `icmp6-neighborsolicit`, can be used wherever a number can.
+- **Keywords for link-layer protocols** (#176), as in libpcap: `stp`, `ipx`,
+  `netbeui`, `atalk`, `aarp`, `decnet`, `lat`, `sca`, `moprc`, `mopdl`, `iso`,
+  `clnp`, `esis`, `isis` and `llc`. Also `iso proto`, `carp` (IP protocol 112,
+  like `vrrp`), `link` as another word for `ether`, and the names
+  `ether proto` lacked, such as `\ipx` and `\stp`. Unlike in libpcap 1.10.3,
+  `isis`, `esis` and `clnp` also work on `LinkType::LinuxSll`. `geneve` and LLC
+  types (`llc rr`) are still errors, which now say so. As `isis` is now a
+  keyword, `proto isis` needs a backslash, as in libpcap: `proto \isis`.
 
 ### Changed
 
