@@ -25,6 +25,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
+      # No job here runs on macOS, and building the docs skips function bodies.
+      # Type-checking needs no macOS linker.
+      - name: Check (macOS)
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --workspace --all-targets --all-features --target aarch64-apple-darwin
+
       # Undocumented public items and broken links, on each platform: some code
       # exists only there. Building docs for another target needs no linker.
       - name: Docs
