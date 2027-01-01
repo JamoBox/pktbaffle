@@ -700,7 +700,7 @@ fn positive_offset_byte_access_unaffected() {
 fn offset_arithmetic() {
     end_in_rets(&[
         "tcp[0+2] = 0",
-        "tcp[4 - 2] = 0",
+        "tcp[4-2] = 0",
         "tcp[1*4] = 0",
         "tcp[8/2] = 0",
         "tcp[1<<2] = 0",
@@ -2549,6 +2549,7 @@ fn every_numeric_field_is_bounded() {
         ("ether proto", "EtherType", 0xffff),
         ("port", "port number", 0xffff),
         ("tcp dst port", "port number", 0xffff),
+        ("portrange 1-", "port number", 0xffff),
         ("net 0.0.0.0/", "IPv4 prefix length", 32),
         ("net ::/", "IPv6 prefix length", 128),
     ] {

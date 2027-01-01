@@ -35,7 +35,9 @@
 //! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
 //! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
 //! | `port http`, ... | Built-in names | libpcap reads the host's `/etc/services` |
-//! | `portrange 0x50-0x5a` | Accepted as `portrange 80-90` | libpcap takes only decimal numbers and names in a range |
+//! | `portrange 0x50-0x5a`, `portrange 80 - 90` | Accepted as `portrange 80-90` | libpcap takes only one word, with decimal numbers or names |
+//! | `ip[10-2]`, `len-14 > 100` | Accepted as `ip[10 - 2]`, `len - 14 > 100` | libpcap: "syntax error", as `10-2` is one word (#207) |
+//! | `portrange 80-90-100` | `Err(ParseError)` | libpcap ignores what follows the second number |
 //! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | `protochain N` | Looks past up to 8 headers | libpcap has no limit, but the Linux kernel refuses its loop. After an AH, or a fragment header whose reserved byte is not 0, libpcap reads the next header from the wrong place (#163) |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
@@ -1516,8 +1518,23 @@ fn names_compile_like_the_numbers_they_stand_for() {
         ("portrange 010-020", "portrange 10-20"),
         ("portrange 08-09", "portrange 8-9"),
         ("portrange 010", "portrange 8"),
-        // An extension to libpcap.
+        // Extensions to libpcap, which rejects these.
         ("portrange 0x50-0x5a", "portrange 80-90"),
+        ("portrange 80 - 90", "portrange 80-90"),
+        ("portrange 80 -90", "portrange 80-90"),
+        ("portrange 80- 90", "portrange 80-90"),
+        ("portrange 010 - 020", "portrange 10-20"),
+        ("portrange http - https", "portrange http-https"),
+        ("portrange 20 - ftp-data", "portrange 20"),
+        ("portrange 1-2 or 3 - 4", "portrange 1-2 or portrange 3-4"),
+        ("ip[10-2] = 64", "ip[10 - 2] = 64"),
+        ("ip[010-2] = 64", "ip[6] = 64"),
+        ("ip[8--2] = 0", "ip[10] = 0"),
+        ("ip[8]-1-1 < 64", "ip[8] - 1 - 1 < 64"),
+        ("tcp[tcpflags-1] = 0", "tcp[12] = 0"),
+        ("tcp[tcpflags] & tcp-syn-1 != 0", "tcp[13] & 1 != 0"),
+        ("len-14 > 100", "len - 14 > 100"),
+        ("0x10-2 = len", "14 = len"),
         // With arithmetic and computed offsets (#169, #152), in libpcap 1.10.4.
         ("ether[len:1] = 0", "ether[len] = 0"),
         ("ether[len:2] = 0", "ether[(len):2] = 0"),
@@ -1640,42 +1657,23 @@ fn every_form_of_a_mac_address() {
     }
 }
 
-/// Verdicts from libpcap 1.10.4 (#207).
+/// Words with a `-` that are neither arithmetic nor a range (#207). libpcap
+/// 1.10.4 rejects them too.
 #[test]
-fn a_hyphen_inside_a_word_is_not_a_minus_sign() {
+fn ambiguous_or_broken_hyphens_are_rejected() {
     for f in [
-        "ip[10-2] = 64",
-        "ip[8--2] = 0",
-        "ip[8]-1-1 < 64",
-        "tcp[tcpflags-1] = 0",
-        "tcp[tcpflags] & tcp-syn-1 != 0",
-        "len-14 > 100",
-        "0x10-2 = len",
-    ] {
-        let err = try_eth(f).expect_err(f).to_string();
-        assert!(err.contains("write spaces around the '-'"), "{f:?}: {err}");
-    }
-    compiles(&[
-        "ip[10 - 2] = 64",
-        "ip[10 -2] = 64",
-        "ip[10- 2] = 64",
-        "ip[8]-1 < 64",
-        "(len)-1 > 5",
-        "len -14 > 100",
-        "tcp[tcpflags - 1] = 0",
-        "portrange 1-2 or 3-4 or len - 3 > 4",
-    ]);
-    for f in [
-        "portrange 80 - 90",
-        "portrange 80 -90",
-        "portrange 80- 90",
         "portrange 80-",
+        "portrange -90",
         "portrange 80--90",
         "portrange 80_90",
         "portrange pop-3",
         "portrange 1-2 or 3-4 > len",
         "port 80-90",
         "udp port pop-3",
+        "ip[pop-3] = 0",
+        "ip[1-2-3-4-5-6] = 0",
+        // libpcap compiles this one, as `portrange 80-90`.
+        "portrange 80-90-100",
     ] {
         assert!(try_eth(f).is_err(), "{f:?} must be rejected");
     }
@@ -1696,7 +1694,7 @@ fn unknown_names_are_rejected() {
         ("portrange ssh-nosuch", "unknown port 'nosuch'"),
         ("portrange ftp-data", "unknown port 'data'"),
         ("portrange ftp-data-22", "unknown port 'data-22'"),
-        ("portrange http", "expected a second port"),
+        ("portrange http", "expected '-'"),
         ("http", "needs a qualifier"),
         ("tcp or http", "needs a qualifier"),
         ("host http", "expected IP address"),

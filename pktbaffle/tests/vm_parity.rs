@@ -818,13 +818,7 @@ fn ip_ttl_via_folded_offset_expressions() {
     // Each of these is ip[8], the TTL (64), in libpcap's unsigned 32-bit
     // arithmetic (#186).
     let pkt = tcp(IP_A, IP_B, 1234, 80);
-    for offset in [
-        "1<<3",
-        "16/2",
-        "-4/-2+8",
-        "(1<<30)/(1<<27)",
-        "0 - 4294967288",
-    ] {
+    for offset in ["1<<3", "16/2", "-4/-2+8", "(1<<30)/(1<<27)", "0-4294967288"] {
         assert!(run_filter(&format!("ip[{offset}] = 64"), &pkt), "{offset}");
         assert!(
             !run_filter(&format!("ip[{offset}] = 128"), &pkt),

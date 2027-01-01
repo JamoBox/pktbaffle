@@ -61,10 +61,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ast::ByteAccess` and `ast::CmpRhs` are gone, and `ByteLoad` is one term of an
   `Arith`. `Primitive::Len` is still what `len > 100`, `less` and `greater`
   parse to.
-- **Breaking: a `-` between letters or digits is part of a word** (#207), as in
-  libpcap. `ip[10-2]`, `tcp[tcpflags-1]` and `len-14 > 100` subtracted and are
-  now a parse error: write `ip[10 - 2]`. A range is one word as well, so
-  `portrange 80 - 90` is an error and `portrange 80-90` is not.
 - **Breaking: the numbers in `portrange 010-020` are decimal** (#207), as in
   libpcap: ports 10 to 20, not 8 to 16. `port 010` and `portrange 010` are still
   port 8.

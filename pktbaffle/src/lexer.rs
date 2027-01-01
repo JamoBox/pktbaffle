@@ -330,8 +330,7 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
 
         // ── words: numbers, IPv4 and other MAC addresses, keywords, names ────
         if bytes[pos].is_ascii_alphanumeric() {
-            // As in libpcap's scanner, a `-` inside a word is part of it, also
-            // before a digit: `10-2` is a name and not a subtraction.
+            // As in libpcap's scanner, a `-` inside a word is part of it.
             let word = take_while(&src[pos..], |c| {
                 c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
             })
@@ -343,6 +342,14 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
             } else {
                 keyword_or_ident(word)
             };
+            // Unlike in libpcap, `10-2` is a subtraction, or a range of ports.
+            if matches!(token, Token::Ident(_)) {
+                if let Some(operands) = split_operands(word, pos) {
+                    tokens.extend(operands);
+                    pos += word.len();
+                    continue;
+                }
+            }
             push!(token);
             pos += word.len();
             continue;
@@ -372,6 +379,36 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
 /// The start of `s`, up to the first character that is not `wanted`.
 fn take_while(s: &str, wanted: impl Fn(char) -> bool) -> &str {
     &s[..s.find(|c| !wanted(c)).unwrap_or(s.len())]
+}
+
+/// The tokens of a word like `10-2`, `len-14` or `tcp-syn-1`, or `None` if
+/// anything in it is not a number, a named constant or `len`.
+fn split_operands(word: &str, offset: usize) -> Option<Vec<Spanned>> {
+    let operand = |s: &str| match parse_int(s, 0) {
+        Ok(n) => Some(Token::Num(n)),
+        Err(_) => Some(keyword_or_ident(s)).filter(|t| matches!(t, Token::Num(_) | Token::Len)),
+    };
+    let mut tokens = Vec::new();
+    let mut rest = word;
+    while !rest.is_empty() {
+        let (token, len) = if rest.starts_with('-') {
+            (Token::Minus, 1)
+        } else {
+            // Up to the second `-` if that is a name, as in `tcp-syn-1`.
+            let mut hyphens = rest.match_indices('-').map(|(i, _)| i);
+            let first = hyphens.next().unwrap_or(rest.len());
+            let second = hyphens.next().unwrap_or(rest.len());
+            [second, first]
+                .into_iter()
+                .find_map(|end| Some((operand(&rest[..end])?, end)))?
+        };
+        tokens.push(Spanned {
+            token,
+            offset: offset + word.len() - rest.len(),
+        });
+        rest = &rest[len..];
+    }
+    Some(tokens)
 }
 
 fn parse_numlike(raw: &str, offset: usize) -> Result<Token> {
@@ -819,13 +856,25 @@ mod tests {
     }
 
     #[test]
-    fn a_hyphen_inside_a_word_is_part_of_it() {
+    fn a_hyphen_between_operands_is_a_minus_sign() {
         let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
-        for word in ["10-2", "8--2", "0x10-2", "tcpflags-1", "tcp-syn-1", "pop-3"] {
+        for word in ["pop-3", "x11-0", "80-http", "08-09", "len-x", "1.2-3"] {
             assert_eq!(toks(word), [Token::Ident(word.into())]);
         }
-        use Token::{Minus, Num, RBracket};
-        for src in ["10 - 2", "10 -2", "10- 2"] {
+        use Token::{Len, Minus, Num, RBracket};
+        assert_eq!(toks("8--2"), [Num(8), Minus, Minus, Num(2)]);
+        assert_eq!(toks("0x10-1-1"), [Num(16), Minus, Num(1), Minus, Num(1)]);
+        assert_eq!(toks("tcpflags-1"), [Num(13), Minus, Num(1)]);
+        assert_eq!(toks("tcp-syn-1"), [Num(2), Minus, Num(1)]);
+        assert_eq!(toks("1-tcp-syn"), [Num(1), Minus, Num(2)]);
+        assert_eq!(toks("len-14"), [Len, Minus, Num(14)]);
+        let offsets: Vec<_> = lex("ip tcp-syn-1")
+            .unwrap()
+            .iter()
+            .map(|t| t.offset)
+            .collect();
+        assert_eq!(offsets, [0, 3, 10, 11]);
+        for src in ["10-2", "10 - 2", "10 -2", "10- 2"] {
             assert_eq!(toks(src), [Num(10), Minus, Num(2)], "{src}");
         }
         assert_eq!(toks("]-1"), [RBracket, Minus, Num(1)]);

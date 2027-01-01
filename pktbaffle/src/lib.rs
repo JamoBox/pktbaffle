@@ -304,5 +304,5 @@ fn compile_expr(expr: &ast::Expr, link: LinkType, target: Target) -> Result<Prog
 /// ```
 pub fn parse(filter: &str) -> Result<ast::Expr> {
     let tokens = lexer::lex(filter)?;
-    parser::parse(&tokens)
+    parser::parse(filter, &tokens)
 }
