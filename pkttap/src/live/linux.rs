@@ -662,6 +662,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_interfaces_returns_bare_names() {
+        let names = list_interfaces().unwrap();
+        assert!(names.iter().any(|n| n == "lo"), "{names:?}");
+        // No header lines and no counters.
+        assert!(
+            !names.iter().any(|n| n.contains([' ', '|', ':'])),
+            "{names:?}"
+        );
+    }
+
+    #[test]
     fn libc_packet_mreq_fields_accessible() {
         let mreq = libc::packet_mreq {
             mr_ifindex: 0,

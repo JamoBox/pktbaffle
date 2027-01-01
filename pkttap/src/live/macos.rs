@@ -7,7 +7,8 @@
 //! Injection ([`MacosInjector`]) uses the same device type in the other
 //! direction: each write() transmits one complete link-layer frame.
 
-use std::ffi::CString;
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
@@ -367,15 +368,16 @@ fn word_align(n: usize) -> usize {
 pub fn list_interfaces() -> Result<Vec<String>> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     super::check(unsafe { libc::getifaddrs(&mut ifap) })?;
+    // getifaddrs has an entry per address, so names repeat. `seen` borrows from
+    // the list, so it must not be used after freeifaddrs.
+    let mut seen = HashSet::new();
     let mut names = Vec::new();
     let mut cur = ifap;
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        if !names.contains(&name) {
-            names.push(name);
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) };
+        if seen.insert(name) {
+            names.push(name.to_string_lossy().into_owned());
         }
         cur = ifa.ifa_next;
     }
@@ -395,6 +397,14 @@ pub fn default_interface() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_interfaces_has_no_duplicates() {
+        let names = list_interfaces().unwrap();
+        assert!(names.iter().any(|n| n == "lo0"), "{names:?}");
+        let unique: HashSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+    }
 
     /// Serialize one BPF frame (header + payload, word-aligned) the way the
     /// kernel lays it out in the read buffer. `bh_hdrlen` is set to the struct
