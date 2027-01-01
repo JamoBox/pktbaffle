@@ -32,7 +32,24 @@ enum Source {
 
 // ── Builder ───────────────────────────────────────────────────────────────────
 
-/// Builder for a [`Capture`].
+/// Builder for a [`Capture`], from [`Capture::live`] or [`Capture::from_file`].
+///
+/// Set what you need and call [`open`](Self::open). Without any options, a
+/// capture yields every packet whole. For a file, only the filter options matter:
+/// the others are ignored.
+///
+/// # Example
+///
+/// ```no_run
+/// use pkttap::Capture;
+///
+/// let mut cap = Capture::live("eth0")
+///     .filter("icmp or icmp6")
+///     .promiscuous(true) // also packets for other hosts
+///     .snaplen(128) // only the first 128 bytes of each
+///     .open()?;
+/// # Ok::<(), pkttap::Error>(())
+/// ```
 pub struct CaptureBuilder {
     source: Source,
     filter: Option<FilterSpec>,
@@ -123,18 +140,43 @@ impl CaptureBuilder {
     /// The program runs on every packet as it is, so it has to be compiled for
     /// the source's link type. In a pcapng file whose interfaces have different
     /// link types, only [`filter`](Self::filter) suits them all.
+    ///
+    /// This needs `pktbaffle` as a dependency of your crate.
+    ///
+    /// ```no_run
+    /// use pktbaffle::{compile, LinkType, Program, Target};
+    /// use pkttap::Capture;
+    ///
+    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let prog = compile("tcp port 22", LinkType::Ethernet, Target::Classic)?;
+    /// let Program::Classic(prog) = prog else {
+    ///     unreachable!("compiled for Target::Classic")
+    /// };
+    /// for path in ["monday.pcap", "tuesday.pcap"] {
+    ///     let cap = Capture::from_file(path).filter_program(prog.clone()).open()?;
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub fn filter_program(mut self, program: pktbaffle::bpf::Program) -> Self {
         self.filter = Some(FilterSpec::Program(program));
         self
     }
 
     /// Maximum bytes captured per packet (default: 65535).
+    ///
+    /// Longer packets are cut to this, and
+    /// [`PacketRef::orig_len`](crate::PacketRef::orig_len) still gives the original
+    /// length. Ignored for file captures.
     pub fn snaplen(mut self, n: u32) -> Self {
         self.snaplen = n;
         self
     }
 
     /// Enable or disable promiscuous mode (default: off).
+    ///
+    /// It asks the interface for packets addressed to other hosts too. Which of
+    /// those arrive depends on the network: a switch usually forwards only a few.
+    /// Ignored for file captures.
     pub fn promiscuous(mut self, on: bool) -> Self {
         self.promiscuous = on;
         self
@@ -230,6 +272,19 @@ impl CaptureBuilder {
     }
 
     /// Open the capture source.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Filter`](crate::Error::Filter) if the filter can't be compiled for
+    ///   the source.
+    /// - [`Error::PermissionDenied`](crate::Error::PermissionDenied) without the
+    ///   privileges to capture, on Linux, or to read the file.
+    /// - [`Error::Io`](crate::Error::Io) if the file can't be read, and
+    ///   [`Error::Pcap`](crate::Error::Pcap) if it is not a capture file. On macOS
+    ///   also `Io` if the interface does not exist.
+    /// - [`Error::Platform`](crate::Error::Platform) for the rest, such as an
+    ///   interface that does not exist, on Linux and Windows, or a filter on a file
+    ///   with an unsupported link type. Also without the privileges to capture, on macOS and Windows.
     pub fn open(self) -> Result<Capture> {
         match self.source {
             Source::Live(iface) => {
@@ -284,13 +339,36 @@ enum Inner {
 
 /// A packet source: either a live network interface or a pcap/pcapng file.
 ///
-/// Iterate with [`Capture::next`] or collect with a `while let` loop.
+/// Open one with [`Capture::live`] or [`Capture::from_file`], and read it with
+/// [`Capture::next`] in a `while let` loop. It is not an
+/// [`Iterator`], because packets borrow from it.
+///
+/// # Example
+///
+/// ```no_run
+/// use pkttap::Capture;
+///
+/// let mut cap = Capture::from_file("traffic.pcap")
+///     .filter("tcp port 80")
+///     .open()?;
+///
+/// while let Some(pkt) = cap.next()? {
+///     println!("{:?}: {} bytes", pkt.timestamp(), pkt.data().len());
+/// }
+/// # Ok::<(), pkttap::Error>(())
+/// ```
 pub struct Capture {
     inner: Inner,
 }
 
 impl Capture {
     /// Begin building a live capture on `iface`.
+    ///
+    /// Use a name from [`interfaces`](crate::interfaces): `eth0` or `lo` on Linux,
+    /// `en0` on macOS, an adapter description in any case on Windows. Windows also
+    /// takes an Npcap path, such as `\Device\NPF_{GUID}`, but not the names from
+    /// its settings, such as `Wi-Fi`. Nothing is checked before
+    /// [`open`](CaptureBuilder::open).
     pub fn live(iface: &str) -> CaptureBuilder {
         CaptureBuilder::new(Source::Live(iface.to_owned()))
     }
@@ -304,7 +382,15 @@ impl Capture {
         }
     }
 
-    /// Begin building a file capture from a pcap or pcapng file.
+    /// Begin building a file capture from a pcap or pcapng file. The format is
+    /// detected from the contents, not the extension.
+    ///
+    /// # Limitations
+    ///
+    /// Some pcap files with a short snaplen can't be read, and the timestamps of
+    /// most pcapng files are wrong. See [Capture files].
+    ///
+    /// [Capture files]: https://github.com/JamoBox/pktbaffle/blob/main/pkttap/docs/files.md#limitations
     pub fn from_file(path: impl AsRef<Path>) -> CaptureBuilder {
         CaptureBuilder::new(Source::File(path.as_ref().to_owned()))
     }
@@ -328,6 +414,10 @@ impl Capture {
     /// println!("received={} dropped={}", s.received, s.dropped);
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// If the system does not return the statistics. Never for files.
     pub fn stats(&mut self) -> Result<CaptureStats> {
         match &mut self.inner {
             Inner::Live(l) => l.stats(),
@@ -361,6 +451,13 @@ impl Capture {
     /// `Iterator` for two reasons: I/O errors propagate via `?` without
     /// panicking, and the borrowed item makes this a lending iterator, which
     /// `std::iter::Iterator` cannot express.
+    ///
+    /// # Errors
+    ///
+    /// - Live captures: if reading fails, for example because the interface went
+    ///   down.
+    /// - File captures: if the file can't be read or is damaged, and for a pcapng
+    ///   interface whose link type the filter can't be compiled for.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<PacketRef<'_>>> {
         match &mut self.inner {

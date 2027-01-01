@@ -37,7 +37,8 @@ USAGE:
     inspect -h | --help
 
 ARGUMENTS:
-    INTERFACE   Live capture on a network interface (e.g. eth0, Wi-Fi).
+    INTERFACE   Live capture on a network interface (e.g. eth0).
+                -l lists the names.
                 Requires root / administrator privileges.
     FILE        Read packets from a .pcap or .pcapng file.
     FILTER      Optional BPF filter expression (e.g. \"tcp port 443\").
@@ -75,7 +76,7 @@ fn run() -> Result<()> {
 
     // pkttap::interfaces() lists every network interface the OS reports.
     // On Linux these are the names you'd pass to `ip link`; on Windows,
-    // Npcap device GUIDs prefixed with `\Device\NPF_`.
+    // adapter descriptions.
     if args[1] == "-l" || args[1] == "--list-interfaces" {
         for iface in pkttap::interfaces()? {
             println!("{iface}");

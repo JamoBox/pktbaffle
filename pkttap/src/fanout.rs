@@ -6,25 +6,6 @@
 //! share a capture group and has the kernel split traffic between them
 //! directly, with no userspace copy or channel hop.
 //!
-//! ```no_run
-//! use pkttap::{FanoutGroup, FanoutMode};
-//!
-//! # fn run() -> pkttap::Result<()> {
-//! let group = FanoutGroup::new("eth0", FanoutMode::CpuAffinity).promiscuous(true);
-//! let mut captures = group.into_captures(4)?;
-//!
-//! let mut handles = Vec::new();
-//! for mut cap in captures.drain(..) {
-//!     handles.push(std::thread::spawn(move || {
-//!         while let Ok(Some(pkt)) = cap.next() {
-//!             // process pkt
-//!             let _ = pkt.data().len();
-//!         }
-//!     }));
-//! }
-//! # Ok(()) }
-//! ```
-//!
 //! [#91]: https://github.com/JamoBox/pktbaffle/issues/91
 
 use std::net::Ipv4Addr;
@@ -35,7 +16,7 @@ use crate::live::{query_link_type, Live};
 use crate::ring::RingConfig;
 use crate::timestamp::TimestampMode;
 
-/// Packet distribution strategy for a [`FanoutGroup`].
+/// Packet distribution strategy for a [`FanoutGroup`] (Linux only).
 ///
 /// Maps directly to the kernel's `PACKET_FANOUT_*` constants; see
 /// `man 7 packet` for the exact semantics of each mode.
@@ -46,12 +27,12 @@ pub enum FanoutMode {
     Hash,
     /// Round-robin across members, ignoring flow.
     LoadBalance,
-    /// Send each packet to the member whose thread is pinned to the CPU that
-    /// received it. Requires member sockets to be read from CPU-affine
-    /// threads to see the expected balance.
+    /// Choose the member by the CPU that the packet arrived on. Open as many
+    /// members as there are CPUs that handle the interface's interrupts, and pin
+    /// each member's thread to its CPU, to keep a packet on one CPU throughout.
     CpuAffinity,
-    /// Round-robin, falling back to the next socket when the chosen one's
-    /// receive buffer is full rather than dropping the packet.
+    /// Send everything to one member until its buffer is full, then move on to the
+    /// next.
     Rollover,
     /// Random distribution across members.
     Random,
@@ -81,6 +62,31 @@ impl FanoutMode {
 /// fanout group, so the kernel splits the interface's traffic between them
 /// according to `mode`. Every member `Capture` can then be moved to its own
 /// thread and read independently.
+///
+/// # Example
+///
+/// ```no_run
+/// use pkttap::{FanoutGroup, FanoutMode};
+///
+/// let captures = FanoutGroup::new("eth0", FanoutMode::Hash)
+///     .filter("tcp")
+///     .into_captures(4)?;
+///
+/// let workers: Vec<_> = captures
+///     .into_iter()
+///     .map(|mut cap| {
+///         std::thread::spawn(move || {
+///             while let Ok(Some(pkt)) = cap.next() {
+///                 println!("{} bytes", pkt.data().len());
+///             }
+///         })
+///     })
+///     .collect();
+/// for worker in workers {
+///     worker.join().unwrap();
+/// }
+/// # Ok::<(), pkttap::Error>(())
+/// ```
 pub struct FanoutGroup {
     iface: String,
     filter: Option<FilterSpec>,
@@ -125,7 +131,9 @@ impl FanoutGroup {
         self
     }
 
-    /// Set a filter expression applied to every member socket.
+    /// Set a filter expression applied to every member socket, as
+    /// [`CaptureBuilder::filter`](crate::CaptureBuilder::filter) does for one. An
+    /// invalid one is an error in [`into_captures`](Self::into_captures).
     pub fn filter<'a>(mut self, expr: impl Into<Option<&'a str>>) -> Self {
         self.filter = expr.into().map(|s| FilterSpec::String(s.to_owned()));
         self
@@ -191,7 +199,12 @@ impl FanoutGroup {
     /// Open `n` member captures joined to the same fanout group.
     ///
     /// Every member receives a disjoint subset of the interface's traffic,
-    /// split according to the group's [`FanoutMode`]. `n` must be at least 1.
+    /// split according to the group's [`FanoutMode`].
+    ///
+    /// # Errors
+    ///
+    /// As [`CaptureBuilder::open`](crate::CaptureBuilder::open), and if `n` is 0
+    /// ([`Error::Platform`]).
     pub fn into_captures(self, n: usize) -> Result<Vec<Capture>> {
         if n == 0 {
             return Err(Error::Platform(

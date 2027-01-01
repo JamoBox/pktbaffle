@@ -10,6 +10,10 @@ repository = "https://github.com/JamoBox/pktbaffle"
 documentation = "https://docs.rs/pkttap"
 readme = "README.md"
 
+[package.metadata.docs.rs]
+# docs.rs also sets `--cfg docsrs`, which adds the labels of `doc_cfg`.
+all-features = true
+
 [dependencies]
 pktbaffle = { version = "0.3.0", path = "../pktbaffle", features = ["vm"] }
 pcap-file = "2"

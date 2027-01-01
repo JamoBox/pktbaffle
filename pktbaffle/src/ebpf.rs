@@ -1,46 +1,86 @@
 //! Extended BPF (eBPF) instruction encoding.
 //!
+//! [`compile`](crate::compile) with [`Target::Extended`](crate::Target::Extended)
+//! returns a [`Program`] of these [`Insn`]s. You need this module only to look at
+//! the instructions, or to write some by hand. To load a program, its
+//! [bytes](Program::to_le_bytes) are enough on a little-endian host.
+//!
 //! Each instruction is 64 bits: opcode (8), regs (8), offset (16), imm (32).
 //! Registers are encoded as `(dst & 0xf) | ((src & 0xf) << 4)` in the `regs` byte.
+//!
+//! An opcode is a class, such as [`BPF_ALU`], combined with an operation and an
+//! operand, or with a size and a mode: `BPF_ALU | BPF_ADD | BPF_K`. The constants
+//! have the names and values of the kernel's `linux/bpf.h`. The constructors of
+//! [`Insn`] cover everything that pktbaffle emits.
 
 use std::collections::VecDeque;
 
 use crate::error::{Error, Result};
 
 // ── Instruction classes (low 3 bits of opcode) ──────────────────────────────
+/// Class: non-standard loads, such as the two-instruction 64-bit constant
+/// (`lddw`). pktbaffle never emits it.
 pub const BPF_LD: u8 = 0x00;
+/// Class: load from memory into a register.
 pub const BPF_LDX: u8 = 0x01;
+/// Class: store a constant in memory. pktbaffle never emits it.
 pub const BPF_ST: u8 = 0x02;
+/// Class: store a register in memory. pktbaffle never emits it.
 pub const BPF_STX: u8 = 0x03;
-pub const BPF_ALU: u8 = 0x04; // 32-bit arithmetic
+/// Class: 32-bit arithmetic. The upper half of `dst` becomes 0.
+pub const BPF_ALU: u8 = 0x04;
+/// Class: jump, comparing 64 bits.
 pub const BPF_JMP: u8 = 0x05;
+/// Class: jump, comparing 32 bits. It needs Linux 5.1. pktbaffle emits it only to
+/// compare with or test a constant of `0x80000000` or above, as in
+/// `ip[12:4] = 0xc0a80001`.
 pub const BPF_JMP32: u8 = 0x06;
-pub const BPF_ALU64: u8 = 0x07; // 64-bit arithmetic
+/// Class: 64-bit arithmetic.
+pub const BPF_ALU64: u8 = 0x07;
 
 // ── Size modifiers (bits 4:3, memory class) ──────────────────────────────────
-pub const BPF_W: u8 = 0x00; // 32-bit
-pub const BPF_H: u8 = 0x08; // 16-bit
-pub const BPF_B: u8 = 0x10; // 8-bit
-pub const BPF_DW: u8 = 0x18; // 64-bit
+/// Access size: 32 bits.
+pub const BPF_W: u8 = 0x00;
+/// Access size: 16 bits.
+pub const BPF_H: u8 = 0x08;
+/// Access size: 8 bits.
+pub const BPF_B: u8 = 0x10;
+/// Access size: 64 bits.
+pub const BPF_DW: u8 = 0x18;
 
 // ── Mode modifier (bits 7:5, memory class) ───────────────────────────────────
+/// Access mode: ordinary memory, at a register plus `off`.
 pub const BPF_MEM: u8 = 0x60;
 
 // ── Source operand (bit 3, ALU/JMP) ─────────────────────────────────────────
-pub const BPF_K: u8 = 0x00; // use imm
-pub const BPF_X: u8 = 0x08; // use src_reg
+/// Second operand of an ALU or jump instruction: the constant `imm`.
+pub const BPF_K: u8 = 0x00;
+/// Second operand of an ALU or jump instruction: the `src` register.
+pub const BPF_X: u8 = 0x08;
 
 // ── 32-bit ALU operations (high nibble of opcode) ────────────────────────────
+/// ALU operation: `dst += v`, where `v` is the operand that [`BPF_K`] or
+/// [`BPF_X`] selects.
 pub const BPF_ADD: u8 = 0x00;
+/// ALU operation: `dst -= v`.
 pub const BPF_SUB: u8 = 0x10;
+/// ALU operation: `dst *= v`.
 pub const BPF_MUL: u8 = 0x20;
+/// ALU operation: `dst /= v`, unsigned.
 pub const BPF_DIV: u8 = 0x30;
+/// ALU operation: `dst |= v`.
 pub const BPF_OR: u8 = 0x40;
+/// ALU operation: `dst &= v`.
 pub const BPF_AND: u8 = 0x50;
+/// ALU operation: `dst <<= v`.
 pub const BPF_LSH: u8 = 0x60;
+/// ALU operation: `dst >>= v`, filling with zeros.
 pub const BPF_RSH: u8 = 0x70;
+/// ALU operation: `dst %= v`, unsigned.
 pub const BPF_MOD: u8 = 0x90;
+/// ALU operation: `dst ^= v`.
 pub const BPF_XOR: u8 = 0xa0;
+/// ALU operation: `dst = v`.
 pub const BPF_MOV: u8 = 0xb0;
 /// Byte swap (ALU class only). Bit 3 of the opcode selects [`BPF_TO_LE`] or
 /// [`BPF_TO_BE`]; `imm` is the width in bits (16, 32 or 64).
@@ -51,14 +91,24 @@ pub const BPF_TO_LE: u8 = 0x00;
 pub const BPF_TO_BE: u8 = 0x08;
 
 // ── Jump operations (high nibble of opcode) ──────────────────────────────────
+/// Jump operation: always, by `off` instructions.
 pub const BPF_JA: u8 = 0x00;
+/// Jump operation: by `off` if `dst == v`, where `v` is the operand that
+/// [`BPF_K`] or [`BPF_X`] selects. Otherwise the next instruction runs.
 pub const BPF_JEQ: u8 = 0x10;
+/// Jump operation: if `dst > v`, unsigned.
 pub const BPF_JGT: u8 = 0x20;
+/// Jump operation: if `dst >= v`, unsigned.
 pub const BPF_JGE: u8 = 0x30;
+/// Jump operation: if `dst & v` is not 0.
 pub const BPF_JSET: u8 = 0x40;
+/// Jump operation: if `dst != v`.
 pub const BPF_JNE: u8 = 0x50;
+/// Jump operation: if `dst < v`, unsigned.
 pub const BPF_JLT: u8 = 0xa0;
+/// Jump operation: if `dst <= v`, unsigned.
 pub const BPF_JLE: u8 = 0xb0;
+/// Jump operation: end the program and return [`R0`].
 pub const BPF_EXIT: u8 = 0x90;
 
 // ── Registers ────────────────────────────────────────────────────────────────
@@ -96,10 +146,14 @@ pub const XDP_PASS: i32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Insn {
+    /// Opcode: class, operation and operand, or class, size and mode.
     pub code: u8,
     /// Packed registers: `(dst & 0xf) | ((src & 0xf) << 4)`.
     pub regs: u8,
+    /// Signed offset: of a jump, in instructions after the next one, or of a
+    /// memory access, in bytes from the address register.
     pub off: i16,
+    /// Constant operand.
     pub imm: i32,
 }
 
@@ -313,7 +367,11 @@ impl Insn {
     }
 }
 
-/// A compiled eBPF program (sequence of instructions).
+/// A compiled eBPF program for the XDP hook.
+///
+/// Comes from [`compile`](crate::compile) with
+/// [`Target::Extended`](crate::Target::Extended), which also says what it takes
+/// to load one.
 #[derive(Debug, Clone)]
 pub struct Program {
     insns: Vec<Insn>,

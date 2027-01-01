@@ -4,6 +4,9 @@
 /// cumulative since the capture was opened. File-based captures always
 /// return a zeroed struct.
 ///
+/// Look at [`dropped`](Self::dropped) to find out whether you are missing packets:
+/// the kernel drops them without telling the program.
+///
 /// # Platform notes
 ///
 /// | Platform | `received`          | `dropped`               | `if_dropped`          |
@@ -19,7 +22,9 @@
 /// the behaviour of the other platforms.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CaptureStats {
-    /// Total packets delivered to userspace (after BPF filtering).
+    /// Packets that the capture layer has seen for this capture, including those
+    /// it then dropped. On Linux and Windows these are only the packets that match
+    /// the filter, while macOS counts the others too.
     pub received: u64,
     /// Packets dropped because the kernel socket buffer was full.
     pub dropped: u64,

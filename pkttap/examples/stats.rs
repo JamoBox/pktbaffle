@@ -109,7 +109,7 @@ USAGE:
     stats -h | --help
 
 ARGUMENTS:
-    INTERFACE   Network interface to capture on (e.g. eth0, en0, Wi-Fi).
+    INTERFACE   Network interface to capture on (e.g. eth0, en0).
                 Requires root / CAP_NET_RAW / administrator privileges.
     FILTER      Optional BPF filter expression (e.g. \"tcp port 443\").
 

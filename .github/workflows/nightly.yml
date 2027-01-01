@@ -239,20 +239,24 @@ jobs:
         run: cargo +nightly test --workspace --features vm
 
   # ── Documentation ──────────────────────────────────────────────────────────
+  # As docs.rs builds it: nightly, with `--cfg docsrs` for the feature and
+  # platform labels. CI builds the docs with stable on every pull request.
   docs:
     name: docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: docs
 
       - name: Build documentation (deny broken intra-doc links)
         run: cargo doc --workspace --no-deps --all-features
         env:
-          RUSTDOCFLAGS: -D warnings
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   # ── Semver compatibility ────────────────────────────────────────────────────
   # Detects accidental breaking changes to the public API relative to the latest
