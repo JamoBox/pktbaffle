@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `isis`, `esis` and `clnp` also work on `LinkType::LinuxSll`. `geneve` and LLC
   types (`llc rr`) are still errors, which now say so. As `isis` is now a
   keyword, `proto isis` needs a backslash, as in libpcap: `proto \isis`.
+- **`ebpf::Insn::sub64_reg`**, next to `add64_reg`.
 
 ### Changed
 

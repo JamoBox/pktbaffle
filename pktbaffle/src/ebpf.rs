@@ -151,6 +151,11 @@ impl Insn {
         Self::new(BPF_ALU64 | BPF_ADD | BPF_K, dst, 0, 0, imm)
     }
 
+    /// `dst -= src` (64-bit).
+    pub fn sub64_reg(dst: u8, src: u8) -> Self {
+        Self::new(BPF_ALU64 | BPF_SUB | BPF_X, dst, src, 0, 0)
+    }
+
     // ── 32-bit ALU ───────────────────────────────────────────────────────────
 
     /// `dst &= imm` (32-bit).

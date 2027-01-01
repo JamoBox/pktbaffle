@@ -8,7 +8,7 @@
 
 use pktbaffle::ebpf::{
     Insn, BPF_ALU, BPF_ALU64, BPF_END, BPF_EXIT, BPF_H, BPF_JGT, BPF_JMP, BPF_JNE, BPF_K, BPF_LDX,
-    BPF_MEM, BPF_MOV, BPF_SUB, BPF_TO_BE, BPF_W, BPF_X, R1, R2, R3, R4, R5, R6, XDP_DROP, XDP_PASS,
+    BPF_MEM, BPF_MOV, BPF_TO_BE, BPF_W, BPF_X, R1, R2, R3, R4, R5, R6, XDP_DROP, XDP_PASS,
 };
 use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
@@ -177,44 +177,35 @@ fn to_le_bytes_length_matches_instruction_count() {
 
 // ── Capabilities ──────────────────────────────────────────────────────────────
 
-/// The README and `Target::Extended` say which filters need CAP_PERFMON (#216).
+/// The README's table of filters that need CAP_PERFMON to load is right (#216).
 /// The verifier (checked on Linux 6.18) wants it for two instructions: adding a
 /// register to a packet pointer, and subtracting one packet pointer from another.
 #[test]
-fn filters_documented_as_needing_cap_perfmon() {
-    let needs_perfmon = |filter: &str| {
-        ebpf_eth(filter).iter().any(|i| {
-            *i == Insn::add64_reg(R5, R6)
-                || *i == Insn::new(BPF_ALU64 | BPF_SUB | BPF_X, R4, R2, 0, 0)
-        })
-    };
-    for filter in [
-        "port 80",
-        "tcp port 443",
-        "portrange 1-1024",
-        "tcp[13] & 2 != 0",
-        "udp[0] = 1",
-        "icmp[0] = 8",
-        "len > 100",
-        "less 64",
-        "greater 64",
-        "ip protochain 6",
-        "ether[ether[0]] = 1",
-    ] {
-        assert!(needs_perfmon(filter), "{filter}");
+fn readme_cap_perfmon_table_is_right() {
+    let rows = include_str!("../README.md")
+        .lines()
+        .skip_while(|l| *l != "| Filters | `CAP_PERFMON` | Examples |")
+        .skip(2)
+        .take_while(|l| l.starts_with('|'));
+    let mut counts = [0; 2];
+    for row in rows {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let expected = match cells[2] {
+            "needed" => true,
+            "not needed" => false,
+            other => panic!("{other:?} in {row}"),
+        };
+        // The examples are the text between backticks.
+        for filter in cells[3].split('`').skip(1).step_by(2) {
+            let needs_perfmon = ebpf_eth(filter)
+                .iter()
+                .any(|i| [Insn::add64_reg(R5, R6), Insn::sub64_reg(R4, R2)].contains(i));
+            assert_eq!(needs_perfmon, expected, "{filter}");
+            counts[expected as usize] += 1;
+        }
     }
-    for filter in [
-        "tcp",
-        "ip",
-        "host 1.2.3.4",
-        "net 10.0.0.0/8",
-        "ether host aa:bb:cc:dd:ee:ff",
-        "vlan 100",
-        "ip[8] = 64",
-        "icmp6[0] = 128",
-    ] {
-        assert!(!needs_perfmon(filter), "{filter}");
-    }
+    // Guards against the extraction silently finding nothing.
+    assert!(counts.iter().all(|&n| n > 5), "{counts:?}");
 }
 
 // ── Target enum distinguishes programs ────────────────────────────────────────

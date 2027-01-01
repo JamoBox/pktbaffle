@@ -149,7 +149,8 @@ pub enum Target {
     /// [`compile`] does not check the program against the kernel's limits, so
     /// `bpf(2)` can still refuse a long one with `E2BIG`. The kernel takes at most
     /// 1,000,000 instructions, but the verifier usually gives up long before that,
-    /// at 8192 branches left to follow: about 4100 IPv4 hosts joined by `or`.
+    /// at 8192 branches left to follow: about 4100 IPv4 hosts joined by `or` on
+    /// Linux 6.18.
     Extended,
 }
 

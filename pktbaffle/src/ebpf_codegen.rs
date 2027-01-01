@@ -93,10 +93,9 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
         let k = insn.k as i32;
         let (src, imm) = if code & BPF_X != 0 { (R6, 0) } else { (0, k) };
         match (insn.code & 0x07, insn.code & 0xe0) {
-            (bpf::BPF_LD, bpf::BPF_LEN) => out.extend([
-                Insn::mov64_reg(R4, R3),
-                Insn::new(BPF_ALU64 | BPF_SUB | BPF_X, R4, R2, 0, 0),
-            ]),
+            (bpf::BPF_LD, bpf::BPF_LEN) => {
+                out.extend([Insn::mov64_reg(R4, R3), Insn::sub64_reg(R4, R2)])
+            }
             (bpf::BPF_LD, mode @ (bpf::BPF_ABS | bpf::BPF_IND))
             | (bpf::BPF_LDX, mode @ bpf::BPF_MSH) => {
                 let (size, swap) = match insn.code & 0x18 {
