@@ -104,6 +104,7 @@ The link type tells the compiler which layer-2 framing to expect. It determines 
 | `Ethernet`   | Ethernet II (14-byte header) | 14 | `AF_PACKET` sockets, Ethernet NICs, most pcap files |
 | `RawIp`      | No link-layer header | 0 | TUN interfaces, raw IP sockets, `DLT_RAW` captures (IPv4 and IPv6, told apart by the version nibble) |
 | `LinuxSll`   | Linux cooked v1 (16-byte SLL header) | 16 | `any` pseudo-interface, captured as `DLT_LINUX_SLL` (`tcpdump -i any -y LINUX_SLL`) |
+| `BsdLoopback` | BSD loopback (4-byte address family) | 4 | `DLT_NULL` captures: loopback and most tunnel interfaces on macOS, Npcap's loopback adapter on Windows (IPv4 and IPv6, told apart by the version nibble) |
 
 ```rust
 // Ethernet NIC
@@ -114,16 +115,21 @@ compile("tcp port 80", LinkType::RawIp, Target::Classic)?;
 
 // "any" interface
 compile("tcp port 80", LinkType::LinuxSll, Target::Classic)?;
+
+// Loopback on macOS and Windows
+compile("tcp port 80", LinkType::BsdLoopback, Target::Classic)?;
 ```
 
 Not every primitive exists for every link type. These are a `CodegenError` where they are not supported, as in libpcap:
 
-| Primitive | `Ethernet` | `RawIp` | `LinuxSll` |
-|-----------|:---:|:---:|:---:|
-| `ether host` / `src` / `dst`, `[ether] broadcast`, `[ether] multicast` | ✓ | | |
-| `vlan`, `mpls` | ✓ | | |
-| `llc`, `llc rr`, ... | ✓ | | |
-| `inbound`, `outbound` ([elsewhere live only](filter-syntax.md#packet-direction)) | | | ✓ |
+| Primitive | `Ethernet` | `RawIp` | `LinuxSll` | `BsdLoopback` |
+|-----------|:---:|:---:|:---:|:---:|
+| `ether host` / `src` / `dst`, `[ether] broadcast`, `[ether] multicast` | ✓ | | | |
+| `vlan`, `mpls` | ✓ | | | |
+| `llc`, `llc rr`, ... | ✓ | | | |
+| `inbound`, `outbound` ([elsewhere live only](filter-syntax.md#packet-direction)) | | | ✓ | |
+
+`LinkType` is `#[non_exhaustive]`, as more may be added, so a `match` on it needs a `_` arm.
 
 The 20-byte SLL2 header (`DLT_LINUX_SLL2`), which newer versions of `tcpdump` write for `-i any` by default, is not supported.
 

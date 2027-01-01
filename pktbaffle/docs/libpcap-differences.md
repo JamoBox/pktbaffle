@@ -30,7 +30,7 @@ Do not use these in filters you share with `tcpdump`.
 | `decnet host 64.1`, `decnet host 10.1024`, `decnet host 10.1.2` | Not an area up to 63 and a node up to 1023, so an error. libpcap drops the excess and matches another address | Deliberate |
 | `decnet net 10.1/16` | An error. libpcap ignores the `/16` | Deliberate |
 | `portrange 80-90-100`, `portrange 80-90x` | An error. libpcap ignores what follows the second number | Deliberate |
-| `inbound`, `outbound` | On Ethernet and raw IP they need `codegen::compile_linux_live`, as only a live Linux socket knows the direction. libpcap compiles them for any handle on Linux. See [Packet direction](filter-syntax.md#packet-direction) | Deliberate |
+| `inbound`, `outbound` | On all link types but `LinuxSll` they need `codegen::compile_linux_live`, as only a live Linux socket knows the direction. libpcap compiles them for any handle on Linux. See [Packet direction](filter-syntax.md#packet-direction) | Deliberate |
 | `geneve`, `geneve 100` | `udp dst port 6081` matches the outer packets ([#196](https://github.com/JamoBox/pktbaffle/issues/196)) | Gap |
 | `vlan (5)`, `mpls (5)`, `pppoes (5)` | Leave out the parentheses | Gap |
 | `length > 64` | `len > 64` | Gap |
@@ -39,7 +39,7 @@ Do not use these in filters you share with `tcpdump`.
 
 Also:
 
-- **Link types** (gap): only the three that [pktbaffle supports](usage.md#link-types), so the keywords for 802.11, ATM, SS7 and `pflog` are errors, as they are in libpcap on these link types.
+- **Link types** (gap): only the four that [pktbaffle supports](usage.md#link-types), so the keywords for 802.11, ATM, SS7 and `pflog` are errors, as they are in libpcap on these link types.
 - **`gateway`** (deliberate): needs name lookups too. libpcap builds with IPv6 support, which are the usual ones, reject it as well.
 - **Long programs** (deliberate): a classic program over 4096 instructions is a `CodegenError`. libpcap's `pcap_compile` returns it, and `pcap_setfilter` then fails. See [Classic BPF](usage.md#classic-bpf-targetclassic).
 
@@ -55,5 +55,6 @@ Also:
 | `pppoes and inbound`, `pppoes and outbound` on `LinkType::LinuxSll` | Reads the direction from the cooked header | Reads another field | Deliberate |
 | `host 10.0.0.1 or ip host (10.0.0.1 or 10.0.0.2)` | Matches packets from 10.0.0.2 | Misses them: its optimiser drops that check (`tcpdump -O` matches them) | Deliberate |
 | `0 % ip[1] = 0` | Matches IPv4 packets where `ip[1]` is not 0 | Matches every packet: its optimiser drops the checks (`tcpdump -O` agrees with pktbaffle) | Deliberate |
+| `ip` and `ip6` on `LinkType::BsdLoopback` (`DLT_NULL`) | Goes by the version in the IP header, so captures from any system work | Goes by the address family before it. For IPv6 it knows the values of the BSDs and macOS in files, and only that of the system it runs on otherwise | Deliberate |
 | Filters that no packet can match | "expression rejects all packets" | The same error, but each finds a few that the other compiles | Not deliberate |
 | Packets that end before a field the filter reads | No match if a field it reads is missing, but the fields are not always read in libpcap's order. `ether host` matches a frame cut off after a matching destination address | Reads the source address first, so no match. Its optimiser also skips reads that cannot change the result | Not deliberate |

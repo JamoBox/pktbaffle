@@ -58,6 +58,16 @@ fn dump_open_unknown_extension_leaves_files_alone() {
 
 // ── pcap roundtrips ───────────────────────────────────────────────────────────
 
+/// libpcap filters on `BsdLoopback` files only match if the file is in the byte
+/// order of the address family, which is that of the host (#315).
+#[test]
+fn dump_pcap_is_in_host_byte_order() {
+    let out = pcap_tmp();
+    pkttap::dump_packets(out.path(), &[], LinkType::BsdLoopback).unwrap();
+    let header = std::fs::read(out.path()).unwrap();
+    assert_eq!(header[..4], 0xa1b2_c3d4_u32.to_ne_bytes());
+}
+
 #[test]
 fn dump_pcap_single_packet_roundtrip() {
     let src = common::tcp_frame(80);

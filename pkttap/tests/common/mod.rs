@@ -183,3 +183,12 @@ pub fn read_all(path: &std::path::Path) -> Vec<Packet> {
     }
     out
 }
+
+/// The loopback interface: `lo` on Linux, `lo0` on macOS, and Npcap's loopback
+/// adapter on Windows.
+pub fn loopback() -> pkttap::Result<String> {
+    pkttap::interfaces()?
+        .into_iter()
+        .find(|n| ["lo", "lo0"].contains(&n.as_str()) || n.to_lowercase().contains("loopback"))
+        .ok_or_else(|| pkttap::Error::Platform("no loopback interface".into()))
+}

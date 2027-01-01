@@ -5,6 +5,7 @@
   - [Linux](#linux)
   - [macOS](#macos)
   - [Windows](#windows)
+- [Unsupported link types](#unsupported-link-types)
 
 ## Platform support
 
@@ -37,7 +38,7 @@ sudo setcap cap_net_raw=ep ./your_binary
 
 **Interface names:** Use the names shown by `ip link` or `ifconfig` (e.g., `eth0`, `enp3s0`, `wlan0`, `lo`).
 
-**Link type:** Determined automatically by reading `/sys/class/net/<iface>/type`. Ethernet NICs and the loopback interface both report `Ethernet` (the kernel prepends a synthetic Ethernet header on loopback for `AF_PACKET`).
+**Link type:** Determined automatically by reading `/sys/class/net/<iface>/type`. Ethernet NICs and the loopback interface both report `Ethernet` (the kernel prepends a synthetic Ethernet header on loopback for `AF_PACKET`). Wi-Fi in monitor mode and CAN are [not supported](#unsupported-link-types), and all other interfaces, such as tunnels, count as `RawIp`.
 
 ```rust
 // All interfaces (including loopback)
@@ -54,11 +55,13 @@ let mut cap = Capture::live("lo").filter("icmp").open()?;
 
 pkttap uses `/dev/bpf*` character devices with `BIOCSETF` for kernel-level cBPF filtering. No C libraries are required.
 
+**Receive path:** each `read()` returns a batch of packets from a 512 KiB kernel buffer, the size libpcap uses.
+
 **Privileges:** `/dev/bpf*` is typically root-only. Either run as root or use Wireshark's `ChmodBPF` helper to grant access to a group.
 
 **Interface names:** Use names shown by `ifconfig` (e.g., `en0`, `en1`).
 
-**Link type:** Determined by `BIOCGDLT` after opening the device — the authoritative DLT from the kernel. pkttap has no `LinkType` for the BSD loopback framing of `lo0` (`DLT_NULL`, a 4-byte address family before the IP packet) and reports `Ethernet`, so filter strings look at the wrong bytes there.
+**Link type:** Determined by `BIOCGDLT` after opening the device — the authoritative DLT from the kernel. `lo0` and most tunnels (`utun0`) are `BsdLoopback`: a 4-byte address family in host byte order (`2` for IPv4, `30` for IPv6), followed by the IP packet.
 
 ```rust
 let mut cap = Capture::live("en0")
@@ -90,9 +93,13 @@ for name in pkttap::interfaces()? {
 }
 ```
 
-**Loopback:** Npcap's "Adapter for loopback traffic capture" accepts injected frames, but it uses BSD loopback (`DLT_NULL`) framing, not Ethernet. Each frame starts with a 4-byte address family in host byte order (`2` for IPv4), followed by the IP packet. pkttap has no `LinkType` for that framing, so `link_type()` reports `Ethernet` for this adapter and filter strings look at the wrong bytes.
+**Loopback:** Npcap's "Adapter for loopback traffic capture" uses BSD loopback framing (`LinkType::BsdLoopback`), not Ethernet, for captured and injected frames. Each frame starts with a 4-byte address family in host byte order (`2` for IPv4, `24` for IPv6), followed by the IP packet.
 
 **DLL search order:** pkttap looks for `wpcap.dll` in:
 1. `%SystemRoot%\System32\Npcap\` (Npcap's default install path)
 2. `%SystemRoot%\System32\` (WinPcap legacy / manually placed)
 3. Directories on `%PATH%`
+
+## Unsupported link types
+
+An interface can have a link type that `LinkType` lacks, such as Wi-Fi in monitor mode. As for [files](files.md#link-type-detection), a filter string is then an error, unless it is blank. Without one the capture works, but `link_type()` reports `Ethernet`.

@@ -3,6 +3,8 @@
 
 #![cfg(windows)]
 
+mod common;
+
 use std::time::{Duration, Instant};
 
 use pkttap::{Capture, Injector};
@@ -11,11 +13,7 @@ use pkttap::{Capture, Injector};
 /// Skips when Npcap or its loopback adapter is unavailable.
 #[test]
 fn windows_holds_a_packet_for_the_buffer_timeout() {
-    let lo = pkttap::interfaces()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|n| n.to_lowercase().contains("loopback"));
-    let Some(lo) = lo else {
+    let Ok(lo) = common::loopback() else {
         eprintln!("skipping: no Npcap loopback adapter");
         return;
     };

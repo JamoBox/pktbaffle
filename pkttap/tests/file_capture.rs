@@ -330,6 +330,24 @@ fn pcapng_filter_with_mixed_link_types() {
     assert_eq!(matching(tmp.path(), "tcp port 80"), want);
 }
 
+/// #315: BSD loopback, here as written on macOS and on a big-endian FreeBSD.
+#[test]
+fn filter_on_bsd_loopback_files() {
+    let (tcp, udp) = (common::tcp_frame(80), common::udp_frame(53));
+    let tcp = [&[2, 0, 0, 0], &tcp[14..]].concat();
+    let udp = [&[0, 0, 0, 2], &udp[14..]].concat();
+    for bytes in [
+        common::pcap_bytes(0, &[&tcp, &udp]),
+        common::pcapng_bytes(&[0], &[(0, &tcp), (0, &udp)]),
+    ] {
+        let tmp = common::temp_file(&bytes);
+        assert_eq!(matching(tmp.path(), "tcp port 80"), [&tcp[..]]);
+        assert_eq!(matching(tmp.path(), "udp port 53"), [&udp[..]]);
+        let cap = Capture::from_file(tmp.path()).open().unwrap();
+        assert_eq!(cap.link_type(), LinkType::BsdLoopback);
+    }
+}
+
 /// A blank filter needs no program, so any link type will do, as in libpcap
 /// 1.10.3 (#168).
 #[test]
