@@ -38,7 +38,6 @@
 //! | `portrange 0x50-0x5a`, `portrange 80 - 90` | Accepted as `portrange 80-90` | libpcap takes only one word, with decimal numbers or names |
 //! | `ip[10-2]`, `len-14 > 100`, `64-ip[8] = 3` | Accepted as `ip[10 - 2]`, `len - 14 > 100`, `64 - ip[8] = 3` | libpcap: "syntax error", as `10-2` is one word (#207) |
 //! | `portrange 80-90-100` | `Err(ParseError)` | libpcap ignores what follows the second number |
-//! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | `protochain N` | Looks past up to 8 headers | libpcap has no limit, but the Linux kernel refuses its loop. After an AH, or a fragment header whose reserved byte is not 0, libpcap reads the next header from the wrong place (#163) |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |

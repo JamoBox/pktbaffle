@@ -8,8 +8,8 @@
 use crate::bpf::{
     is_valid_opcode, Insn, BPF_ABS, BPF_ADD, BPF_ALU, BPF_AND, BPF_B, BPF_DIV, BPF_H, BPF_IMM,
     BPF_IND, BPF_JA, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JMP, BPF_JSET, BPF_LD, BPF_LDX, BPF_LEN,
-    BPF_LSH, BPF_MEM, BPF_MEMWORDS, BPF_MISC, BPF_MSH, BPF_MUL, BPF_NEG, BPF_OR, BPF_RET, BPF_RSH,
-    BPF_ST, BPF_STX, BPF_SUB, BPF_W, BPF_X, BPF_XOR,
+    BPF_LSH, BPF_MEM, BPF_MEMWORDS, BPF_MISC, BPF_MOD, BPF_MSH, BPF_MUL, BPF_NEG, BPF_OR, BPF_RET,
+    BPF_RSH, BPF_ST, BPF_STX, BPF_SUB, BPF_W, BPF_X, BPF_XOR,
 };
 
 /// Returns `true` if `insns` accepts `pkt`, `false` if it drops it or faults
@@ -76,12 +76,9 @@ fn inner(insns: &[Insn], pkt: &[u8], wire_len: u32) -> Option<bool> {
                     BPF_ADD => a.wrapping_add(v),
                     BPF_SUB => a.wrapping_sub(v),
                     BPF_MUL => a.wrapping_mul(v),
-                    BPF_DIV => {
-                        if v == 0 {
-                            return None;
-                        }
-                        a / v
-                    }
+                    // No result for a zero divisor: the packet is dropped.
+                    BPF_DIV => a.checked_div(v)?,
+                    BPF_MOD => a.checked_rem(v)?,
                     BPF_OR => a | v,
                     BPF_AND => a & v,
                     // As libpcap; Linux uses the low 5 bits of X.
@@ -223,6 +220,26 @@ mod tests {
         assert!(run(&insns, &pkt));
         pkt[23] = 17;
         assert!(!run(&insns, &pkt));
+    }
+
+    #[test]
+    fn modulo() {
+        use crate::bpf::BPF_TAX;
+        let is_1 = [Insn::jeq_k(1, 0, 1), Insn::ret_k(1), Insn::ret_k(0)];
+        let mod_k = [&[Insn::ldb_abs(0), Insn::mod_k(3)], &is_1[..]].concat();
+        assert!(run(&mod_k, &[7]));
+        assert!(!run(&mod_k, &[8]));
+
+        // P[1] % P[0]; a zero divisor drops the packet.
+        let mod_x = [
+            Insn::ldb_abs(0),
+            Insn::stmt(BPF_MISC | BPF_TAX, 0),
+            Insn::ldb_abs(1),
+            Insn::stmt(BPF_ALU | BPF_MOD | BPF_X, 0),
+            Insn::ret_k(BPF_ACCEPT),
+        ];
+        assert!(run(&mod_x, &[3, 7]));
+        assert!(!run(&mod_x, &[0, 7]));
     }
 
     #[test]

@@ -18,8 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the length of the slice, which gave the opposite result for such packets.
 - **Arithmetic on both sides of a comparison** (#169), as in libpcap: fields,
   `len`, constants, parentheses and unary `-` in any combination, such as
-  `len - 14 > 100`, `0x45 = ip[0]` and `ip[8] = ip[9] + 1`. `%` still needs
-  constants.
+  `len - 14 > 100`, `0x45 = ip[0]` and `ip[8] = ip[9] + 1`.
+- **`%` on packet fields and `len`** (#198), as in libpcap and for both targets:
+  `ip[0] % 16 = 5`, `ip[2:2] % ip[8] = 40`. A zero divisor from the packet is no
+  match. The VM and the disassembler now know the `mod` instruction, and there
+  are `bpf::Insn::mod_k` and `ebpf::Insn::mod32_imm`.
 - **Offsets that depend on the packet** (#152), for both targets:
   `ip[ip[0] & 0xf * 4]`, `tcp[((tcp[12] & 0xf0) >> 2):4] = 0x47455420`,
   `ether[len - 1]`. The entry for 0.2.0 claimed these, but only constant
@@ -62,6 +65,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Parse errors quote the filter and give a byte offset** (#211):
   `expected 'and' or 'or', got 'foo' at offset 4` instead of
   `unexpected token Some(Ident("foo")) — trailing input`.
+- **Divisors and shift counts are checked by their value** (#198), for `/`, `%`,
+  `<<` and `>>`. `ip[8] / ip[0]`, `ip[0] / (0 + 2)` and `ip[0] >> (32 - 4)` now
+  compile. libpcap rejects them, as it only looks at the first number written.
 - **Breaking: `ip broadcast` needs a netmask** (#159), as in libpcap, and matches
   destinations whose host bits are all ones or all zeros. It matched only
   255.255.255.255, for which you can write `ip dst host 255.255.255.255`.

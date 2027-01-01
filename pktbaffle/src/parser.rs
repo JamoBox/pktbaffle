@@ -83,10 +83,7 @@ const MAX_PAREN_DEPTH: usize = 9995;
 struct Value {
     /// What it is, if it is constant. It is then a single term.
     constant: Option<u32>,
-    /// The number it was written with, if it starts with one (that of a field
-    /// is in its offset). libpcap also checks a divisor or shift count by that
-    /// number alone, so it rejects `ip[0] / (0 + 2)`, `ip[0] >> (32 - 4)` and
-    /// even `ip[8] / ip[0]`.
+    /// The number it was written with, if it starts with one: 16 for `16 + 16`.
     first: Option<u32>,
     /// What the fields in it require of the packet.
     checks: Vec<Primitive>,
@@ -173,13 +170,20 @@ fn apply(
     right: Value,
 ) -> std::result::Result<Value, &'static str> {
     let over_31 = |n: Option<u32>| n.is_some_and(|n| n > 31);
+    // libpcap goes by the first number in `right` alone, even if that is the
+    // offset of a field, so it also rejects `ip[0] / (0 + 2)`,
+    // `ip[0] >> (32 - 4)` and `ip[8] / ip[0]`.
     match op {
-        ArithOp::Div | ArithOp::Mod if [right.constant, right.first].contains(&Some(0)) => {
-            return Err("division by zero")
+        ArithOp::Div | ArithOp::Mod if right.constant == Some(0) => {
+            return Err(if op == ArithOp::Mod {
+                "modulus by zero"
+            } else {
+                "division by zero"
+            })
         }
-        // Only constants may be shifted by a count that folds to more than 31.
+        // As in libpcap, `1 << (16 + 16)` is 0 but `1 << 32` is an error.
         ArithOp::Shl | ArithOp::Shr
-            if over_31(right.first) || (over_31(right.constant) && left.constant.is_none()) =>
+            if over_31(right.constant) && (left.constant.is_none() || over_31(right.first)) =>
         {
             return Err("shift by more than 31 bits")
         }
