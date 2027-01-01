@@ -495,8 +495,7 @@ fn lay_out(
 /// of a general redundant-load pass; kept as a standalone utility for
 /// callers that hold raw instruction sequences.
 ///
-/// Jump offsets are not updated, so use it only on instructions without jumps
-/// over a removed load.
+/// Jumps over a removed load are adjusted to keep their targets.
 pub fn dedup_loads(insns: &mut Vec<Insn>) {
     if insns.is_empty() {
         return;

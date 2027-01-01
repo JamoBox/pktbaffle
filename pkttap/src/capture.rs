@@ -365,8 +365,10 @@ impl Capture {
     /// Begin building a live capture on `iface`.
     ///
     /// Use a name from [`interfaces`](crate::interfaces): `eth0` or `lo` on Linux,
-    /// `en0` on macOS, `Wi-Fi` or an Npcap path such as `\Device\NPF_{GUID}` on
-    /// Windows. Nothing is checked before [`open`](CaptureBuilder::open).
+    /// `en0` on macOS, an adapter description in any case on Windows. Windows also
+    /// takes an Npcap path, such as `\Device\NPF_{GUID}`, but not the names from
+    /// its settings, such as `Wi-Fi`. Nothing is checked before
+    /// [`open`](CaptureBuilder::open).
     pub fn live(iface: &str) -> CaptureBuilder {
         CaptureBuilder::new(Source::Live(iface.to_owned()))
     }
@@ -385,11 +387,10 @@ impl Capture {
     ///
     /// # Limitations
     ///
-    /// - In a pcap file, a packet that was longer on the wire than the snaplen of
-    ///   the file is an error, so files written with `tcpdump -s` may not be
-    ///   readable.
-    /// - pcapng timestamps are taken for nanoseconds. Most tools write
-    ///   microseconds, and [`PacketRef::timestamp`] is wrong for their files.
+    /// Some pcap files with a short snaplen can't be read, and the timestamps of
+    /// most pcapng files are wrong. See [Capture files].
+    ///
+    /// [Capture files]: https://github.com/JamoBox/pktbaffle/blob/main/pkttap/docs/files.md#limitations
     pub fn from_file(path: impl AsRef<Path>) -> CaptureBuilder {
         CaptureBuilder::new(Source::File(path.as_ref().to_owned()))
     }

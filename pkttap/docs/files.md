@@ -43,7 +43,7 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
-**Limitations:**
+#### Limitations
 
 - In a pcap file, a packet that was longer on the wire than the snaplen of the file is an error, so files written with `tcpdump -s` may not be readable.
 - pcapng timestamps are taken for nanoseconds. Most tools write microseconds, and `timestamp()` is wrong for their files.

@@ -113,8 +113,15 @@
 //! | Platform | Requirement | Interface names |
 //! |----------|-------------|-----------------|
 //! | Linux    | `CAP_NET_RAW`, or root: `sudo setcap cap_net_raw=ep ./your_binary` | `eth0`, `lo` |
-//! | macOS    | Read and write permission on `/dev/bpf*`, or root | `en0`, `lo0` |
-//! | Windows  | [Npcap](https://npcap.com), which may be set to admit only administrators | `Wi-Fi`, `Ethernet` |
+//! | macOS    | Read and write permission on `/dev/bpf*`, or root | `en0` |
+//! | Windows  | [Npcap](https://npcap.com), which may be set to admit only administrators | `Realtek Gaming 2.5GbE Family Controller` |
+//!
+//! On Windows these are adapter descriptions. Names from the Windows settings, such
+//! as `Wi-Fi`, are not found.
+//!
+//! Don't use filter strings on loopback on macOS (`lo0`) or Windows. Its packets
+//! don't start with an Ethernet header, but pkttap treats them as if they did, so
+//! filters look at the wrong bytes. See [Platforms].
 //!
 //! No C library is needed to build on any of them. On Windows, Npcap is loaded when
 //! it is first used, and without it the calls that need it return an error.
@@ -195,9 +202,9 @@ pub use timestamp::TimestampMode;
 /// List the network interfaces, by the names that [`Capture::live`] and
 /// [`Injector::on_interface`] take.
 ///
-/// These are system names on Linux and macOS (`eth0`, `en0`) and Npcap's
-/// descriptions on Windows (`Wi-Fi`). Interfaces that are down, and those you
-/// lack the privileges for, are listed too.
+/// These are system names on Linux and macOS (`eth0`, `en0`) and adapter
+/// descriptions on Windows (`Realtek Gaming 2.5GbE Family Controller`).
+/// Interfaces that are down, and those you lack the privileges for, are listed too.
 ///
 /// # Example
 ///

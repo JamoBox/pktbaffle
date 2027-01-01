@@ -12,7 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a front page that covers files, non-blocking mode, errors, privileges and
   platforms. The docs.rs page marks what is Linux only. The docs of
   `Error::WouldBlock`, `Dump`, `default_interface`, `CaptureStats::received` and
-  two `FanoutMode`s no longer promise things that don't happen.
+  two `FanoutMode`s no longer promise things that don't happen, and interface
+  names on Windows are described as the adapter descriptions they are.
 - **`CaptureBuilder::netmask` and `FanoutGroup::netmask`**
   ([#159](https://github.com/JamoBox/pktbaffle/issues/159)) give the IPv4 netmask
   that `ip broadcast` in a filter string needs, as in libpcap.

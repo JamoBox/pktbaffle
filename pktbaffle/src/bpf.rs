@@ -609,17 +609,8 @@ impl Program {
     /// `len`, `less` and `greater` use the length of `pkt`. If `pkt` may have
     /// been cut short by a snaplen, use [`matches_with_len`](Self::matches_with_len).
     ///
-    /// ```
-    /// use pktbaffle::{compile, LinkType, Target};
-    ///
-    /// let prog = compile("arp", LinkType::Ethernet, Target::Classic)?;
-    /// let prog = prog.as_classic().unwrap();
-    ///
-    /// let mut frame = [0u8; 42]; // an Ethernet header and 28 bytes of ARP
-    /// frame[12..14].copy_from_slice(&[0x08, 0x06]); // EtherType
-    /// assert!(prog.matches(&frame));
-    /// # Ok::<(), pktbaffle::Error>(())
-    /// ```
+    /// There is an example on the
+    /// [front page](crate#matching-packets-without-the-kernel).
     #[cfg(feature = "vm")]
     pub fn matches(&self, pkt: &[u8]) -> bool {
         crate::vm::run(&self.insns, pkt)

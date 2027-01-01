@@ -23,8 +23,8 @@
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CaptureStats {
     /// Packets that the capture layer has seen for this capture, including those
-    /// it then dropped. On Linux these are only the packets that match the filter,
-    /// while macOS counts the others too.
+    /// it then dropped. On Linux and Windows these are only the packets that match
+    /// the filter, while macOS counts the others too.
     pub received: u64,
     /// Packets dropped because the kernel socket buffer was full.
     pub dropped: u64,

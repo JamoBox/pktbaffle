@@ -31,7 +31,9 @@ pub const BPF_STX: u8 = 0x03;
 pub const BPF_ALU: u8 = 0x04;
 /// Class: jump, comparing 64 bits.
 pub const BPF_JMP: u8 = 0x05;
-/// Class: jump, comparing 32 bits. pktbaffle never emits it.
+/// Class: jump, comparing 32 bits. It needs Linux 5.1. pktbaffle emits it only to
+/// compare with or test a constant of `0x80000000` or above, as in
+/// `ip[12:4] = 0xc0a80001`.
 pub const BPF_JMP32: u8 = 0x06;
 /// Class: 64-bit arithmetic.
 pub const BPF_ALU64: u8 = 0x07;

@@ -66,7 +66,7 @@ impl Injector {
     ///
     /// Interface names follow the same rules as
     /// [`Capture::live`](crate::Capture::live): `eth0` / `lo` on Linux, `en0`
-    /// on macOS, and an Npcap friendly name or `\Device\NPF_{GUID}` path on
+    /// on macOS, and an adapter description or `\Device\NPF_{GUID}` path on
     /// Windows.
     ///
     /// # Errors

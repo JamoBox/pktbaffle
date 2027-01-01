@@ -2,8 +2,10 @@ use std::fmt;
 
 /// Everything that can go wrong in this crate.
 ///
-/// The [`Display`](fmt::Display) text says what happened and can be shown to the
-/// user.
+/// The [`Display`](fmt::Display) text says what happened, but for files it can
+/// mislead: [`PermissionDenied`](Self::PermissionDenied) always speaks of the
+/// privileges to capture, and [`Pcap`](Self::Pcap) of reading, even if writing
+/// failed. Show your own text for those.
 ///
 /// # Example
 ///
@@ -19,16 +21,18 @@ use std::fmt;
 /// ```
 #[derive(Debug)]
 pub enum Error {
-    /// The operating system reported an error: a file does not exist or the disk
-    /// is full, for example, or an interface went down.
-    /// [`kind`](std::io::Error::kind) tells them apart.
+    /// The operating system reported an error: a file does not exist, for example,
+    /// or an interface went down. [`kind`](std::io::Error::kind) tells them apart.
+    /// Failures to write to a file, and most to read an open one, are
+    /// [`Pcap`](Self::Pcap) instead.
     Io(std::io::Error),
     /// The filter can't be compiled. It is not valid, or it does not suit the
     /// [`LinkType`](crate::LinkType) of the source. The inner error says what is
     /// wrong, to whoever wrote the filter.
     Filter(pktbaffle::Error),
     /// A capture file is damaged or not a capture file, or a packet can't be
-    /// stored in the format being written.
+    /// stored in the format being written. Also a failure to read or write an open
+    /// file, such as a full disk, as `PcapError::IoError`.
     Pcap(pcap_file::PcapError),
     /// Anything else, described by the text. For example, the interface does not
     /// exist, Npcap is not installed, no `/dev/bpf*` device can be opened on

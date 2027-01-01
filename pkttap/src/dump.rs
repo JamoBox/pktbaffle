@@ -55,10 +55,11 @@ enum Inner {
 ///
 /// # Timestamps
 ///
-/// A `.pcap` file holds microseconds, so the rest of a timestamp is lost. A
-/// `.pcapng` file holds nanoseconds, but does not say so yet: pkttap reads them
-/// back correctly, while other tools take them for microseconds and show wrong
-/// times. Use `.pcap` for files that other tools will read.
+/// A `.pcap` file holds microseconds, so the rest of a timestamp is lost. Use it
+/// for files that other tools will read: they show wrong times for the `.pcapng`
+/// files written here. See [pcapng output].
+///
+/// [pcapng output]: https://github.com/JamoBox/pktbaffle/blob/main/pkttap/docs/files.md#pcapng-output
 pub struct Dump {
     inner: Inner,
 }
@@ -104,9 +105,9 @@ impl Dump {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if writing fails, and [`Error::Pcap`] if a `.pcap` file
-    /// can't hold the packet: it has over 65,535 bytes of data, or more than its
-    /// [`orig_len`](PacketRef::orig_len).
+    /// [`Error::Pcap`] if writing fails, for example because the disk is full, or if
+    /// a `.pcap` file can't hold the packet: it has over 65,535 bytes of data, or
+    /// more than its [`orig_len`](PacketRef::orig_len).
     pub fn write_packet(&mut self, pkt: PacketRef<'_>) -> Result<()> {
         let ts = pkt
             .timestamp()
@@ -171,6 +172,7 @@ impl DumpBuilder {
     ///   checked last, so even then the file has been created, or emptied if it
     ///   existed.
     /// - [`Error::Io`] or [`Error::PermissionDenied`] if the file can't be created.
+    /// - [`Error::Pcap`] if the header can't be written.
     pub fn open(self) -> Result<Dump> {
         let lt = self.link_type.ok_or_else(|| {
             Error::Platform(
