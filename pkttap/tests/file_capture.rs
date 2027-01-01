@@ -489,6 +489,38 @@ fn pcap_packets_longer_than_the_snaplen() {
     assert!(cap.next().unwrap().is_none());
 }
 
+/// #317: these returned the same error on every call.
+#[test]
+fn damaged_files_end_after_one_error() {
+    let pkt = common::tcp_frame(80);
+    let pcap = common::pcap_bytes(1, &[&pkt, &pkt]);
+    let pcapng = common::pcapng_bytes(&[ETHERNET], &[(0, &pkt), (0, &pkt)]);
+    // Where the captured length of the second packet is.
+    let pcap_len = 24 + (16 + pkt.len()) + 8;
+    let pcapng_len = 48 + (pcapng.len() - 48) / 2 + 20;
+    let corrupt = |bytes: &[u8], at: usize| {
+        let mut bytes = bytes.to_vec();
+        assert_eq!(bytes[at..at + 4], (pkt.len() as u32).to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        bytes
+    };
+    for (name, bytes) in [
+        ("pcap, cut", pcap[..pcap.len() - 1].to_vec()),
+        ("pcap, cut in a header", pcap[..pcap_len].to_vec()),
+        ("pcap, captured length", corrupt(&pcap, pcap_len)),
+        ("pcapng, cut", pcapng[..pcapng.len() - 1].to_vec()),
+        ("pcapng, captured length", corrupt(&pcapng, pcapng_len)),
+    ] {
+        let tmp = common::temp_file(&bytes);
+        let mut cap = Capture::from_file(tmp.path()).open().unwrap();
+        assert_eq!(cap.next().unwrap().unwrap().data(), pkt, "{name}");
+        assert!(cap.next().is_err(), "{name}");
+        for _ in 0..2 {
+            assert!(matches!(cap.next(), Ok(None)), "{name}");
+        }
+    }
+}
+
 /// `ip broadcast` needs the netmask, whichever order the two are set in.
 #[test]
 fn ip_broadcast_filter_uses_the_netmask() {

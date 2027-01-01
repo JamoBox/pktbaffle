@@ -29,7 +29,7 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
-`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors. After a packet with an invalid timestamp, the next call goes on with the next packet. Other errors can repeat on every call, for example if the file ends in the middle of a packet or a captured length is corrupt, so do not retry until `Ok(None)`.
+`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors. After an error in one packet, such as an invalid timestamp, the next call goes on with the next packet. If the file can't be read any further, for example because it ends in the middle of a packet or a captured length is corrupt, `next()` returns the error once and then `Ok(None)`.
 
 A packet that the snaplen cut short, as in files from `tcpdump -s`, has `is_truncated()` set, and `orig_len()` is its length on the wire. As in libpcap, a packet with more captured bytes than the snaplen is cut to the snaplen, and a snaplen of 0 means no limit.
 

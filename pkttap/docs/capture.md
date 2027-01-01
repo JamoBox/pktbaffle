@@ -52,7 +52,7 @@ loop {
 }
 ```
 
-`next()` blocks until a packet arrives. It returns `Ok(None)` only for file captures at end-of-file; a live capture blocks indefinitely.
+`next()` blocks until a packet arrives. It returns `Ok(None)` only for file captures, at end-of-file or after an error that [reading can't go on from](files.md#reading-a-pcap-file); a live capture blocks indefinitely.
 
 ### Promiscuous mode
 

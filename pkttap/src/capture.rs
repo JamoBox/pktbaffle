@@ -430,7 +430,8 @@ impl Capture {
 
     /// Return the next matching packet, blocking if necessary.
     ///
-    /// Returns `Ok(None)` at end-of-file for file captures.
+    /// Returns `Ok(None)` at end-of-file for file captures, and after an error
+    /// that reading the file can't go on from.
     /// In blocking mode (the default), live captures block until a packet arrives.
     /// In non-blocking mode (enabled via [`CaptureBuilder::nonblocking`]),
     /// returns `Ok(None)` immediately when no packet is available.
@@ -449,7 +450,9 @@ impl Capture {
     /// - Live captures: if reading fails, for example because the interface went
     ///   down.
     /// - File captures: if the file can't be read or is damaged, and for a pcapng
-    ///   interface whose link type the filter can't be compiled for.
+    ///   interface whose link type the filter can't be compiled for. The next call
+    ///   goes on with the next packet, or returns `Ok(None)` if the rest of the file
+    ///   can't be read.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<PacketRef<'_>>> {
         match &mut self.inner {

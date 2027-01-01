@@ -96,6 +96,9 @@ pub struct FileCapture {
     link_type: LinkType,
     /// Reusable per-packet byte buffer that yielded `PacketRef`s borrow from.
     scratch: Vec<u8>,
+    /// Set when the reader fails. It does not move past data it can't read, so
+    /// another read would fail in the same way (#317).
+    failed: bool,
 }
 
 impl FileCapture {
@@ -134,6 +137,7 @@ impl FileCapture {
             filter,
             link_type: datalink.map_or(LinkType::Ethernet, link_type_or_ethernet),
             scratch: Vec::new(),
+            failed: false,
         })
     }
 
@@ -141,15 +145,19 @@ impl FileCapture {
         self.link_type
     }
 
-    /// Returns the next matching packet, or `None` at EOF.
+    /// Returns the next matching packet, or `None` at EOF and after the reader
+    /// has failed.
     pub fn next_packet(&mut self) -> Result<Option<PacketRef<'_>>> {
+        if self.failed {
+            return Ok(None);
+        }
         loop {
             // Read the next packet's bytes into `self.scratch`, returning Copy
             // metadata. `self.inner` and `self.scratch` are disjoint fields, so
             // borrowing the reader and writing the buffer at once is fine.
             let meta = match &mut self.inner {
-                Inner::Pcap(r) => fetch_pcap(r, &mut self.scratch)?,
-                Inner::PcapNg(r) => fetch_pcapng(r, &mut self.scratch)?,
+                Inner::Pcap(r) => fetch_pcap(r, &mut self.scratch, &mut self.failed)?,
+                Inner::PcapNg(r) => fetch_pcapng(r, &mut self.scratch, &mut self.failed)?,
             };
             let Some(meta) = meta else { return Ok(None) };
 
@@ -238,14 +246,19 @@ fn fill_scratch(scratch: &mut Vec<u8>, src: &[u8]) -> usize {
     scratch.len()
 }
 
+/// Sets `failed` if the reader can't go on, but not for an error in a packet that
+/// it has moved past.
 fn fetch_pcap(
     r: &mut PcapReader<BufReader<File>>,
     scratch: &mut Vec<u8>,
+    failed: &mut bool,
 ) -> Result<Option<PktMeta>> {
     let header = r.header();
     // `next_packet` rejects packets that were longer than the snaplen on the
     // wire, and does not move past a packet that it rejects (#313).
-    let Some(raw) = r.next_raw_packet().transpose()? else {
+    let raw = r.next_raw_packet().transpose();
+    *failed = raw.is_err();
+    let Some(raw) = raw? else {
         return Ok(None);
     };
     // `u32::MAX` turns off the crate's own snaplen checks.
@@ -263,13 +276,17 @@ fn fetch_pcap(
     }))
 }
 
+/// Sets `failed` as [`fetch_pcap`] does.
 fn fetch_pcapng(
     r: &mut PcapNgReader<BufReader<File>>,
     scratch: &mut Vec<u8>,
+    failed: &mut bool,
 ) -> Result<Option<PktMeta>> {
     loop {
         let endianness = r.section().endianness;
-        let Some(block) = r.next_block().transpose()? else {
+        let block = r.next_block().transpose();
+        *failed = block.is_err();
+        let Some(block) = block? else {
             return Ok(None);
         };
         let (data, interface, raw_ts, orig_len) = match block {
