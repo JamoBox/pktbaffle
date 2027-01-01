@@ -83,6 +83,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Parse errors quote the filter and give a byte offset** (#211):
   `expected 'and' or 'or', got 'foo' at offset 4` instead of
   `unexpected token Some(Ident("foo")) — trailing input`.
+- **Parsing makes fewer allocations** (#98): names in a filter are no longer
+  copied.
 - **Divisors and shift counts are checked by their value** (#198), for `/`, `%`,
   `<<` and `>>`. `ip[8] / ip[0]`, `ip[0] / (0 + 2)` and `ip[0] >> (32 - 4)` now
   compile. libpcap rejects them, as it only looks at the first number written.

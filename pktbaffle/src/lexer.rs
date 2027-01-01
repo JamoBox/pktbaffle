@@ -7,8 +7,8 @@ use crate::error::{Error, Result};
 /// Variants map directly to keywords, operators, punctuation, and literals in
 /// the libpcap filter grammar. The grouping comments below match the grammar
 /// sections where each token appears.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Token {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Token<'a> {
     // ── logical operators ────────────────────────────────────────────────────
     And,
     Or,
@@ -52,7 +52,7 @@ pub enum Token {
     // ── protocols of the link-layer header ───────────────────────────────────
     /// `stp`, `ipx`, `isis`, ...: one keyword for each protocol that is neither
     /// IP nor ARP, and `l1`, `csnp`, ... for the kinds of IS-IS packets.
-    LinkProto(String),
+    LinkProto(&'a str),
     Llc,
 
     // ── protocol chain traversal ─────────────────────────────────────────────
@@ -126,14 +126,14 @@ pub enum Token {
     Ipv6(std::net::Ipv6Addr),
     Mac([u8; 6]),
     /// A word that is no keyword, or any word written with a `\` before it.
-    Ident(String),
+    Ident(&'a str),
 }
 
 /// A [`Token`] together with its byte offset in the source string.
 #[derive(Debug, Clone)]
-pub struct Spanned {
+pub struct Spanned<'a> {
     /// The token value.
-    pub token: Token,
+    pub token: Token<'a>,
     /// Byte offset of this token's first character in the original input.
     /// Used by the parser to say where a prefix length is missing (the lexer
     /// is a private module since 0.2.0, so the field is not public API).
@@ -160,11 +160,11 @@ pub struct Spanned {
 /// assert_eq!(tokens[0].offset, 0);
 /// assert_eq!(tokens[1].token, Token::Port);
 /// ```
-pub fn lex(src: &str) -> Result<Vec<Spanned>> {
+pub fn lex(src: &str) -> Result<Vec<Spanned<'_>>> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut pos = 0;
-    let mut tokens: Vec<Spanned> = Vec::new();
+    let mut tokens = Vec::new();
 
     macro_rules! push {
         ($tok:expr) => {
@@ -370,7 +370,7 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
             let rest = &src[pos + 1..];
             let word = rest.split([' ', '!', '(', ')', '\n', '\t']).next();
             if let Some(word) = word.filter(|w| !w.is_empty()) {
-                push!(Token::Ident(word.to_string()));
+                push!(Token::Ident(word));
                 pos += 1 + word.len();
                 continue;
             }
@@ -393,8 +393,8 @@ fn take_while(s: &str, wanted: impl Fn(char) -> bool) -> &str {
 /// The tokens of a word like `10-2`, `len-14` or `tcp-syn-1`, or `None` if
 /// anything in it is not a number, a named constant or `len`. If the word is
 /// `indexed`, as in `64-ip[8]`, its last operand is the protocol of a field.
-fn split_operands(word: &str, offset: usize, indexed: bool) -> Option<Vec<Spanned>> {
-    let operand = |s: &str| match parse_int(s, 8, 0) {
+fn split_operands<'a>(word: &'a str, offset: usize, indexed: bool) -> Option<Vec<Spanned<'a>>> {
+    let operand = |s: &'a str| match parse_int(s, 8, 0) {
         Ok(n) => Some(Token::Num(n)),
         Err(_) => Some(keyword_or_ident(s)).filter(|t| matches!(t, Token::Num(_) | Token::Len)),
     };
@@ -424,7 +424,7 @@ fn split_operands(word: &str, offset: usize, indexed: bool) -> Option<Vec<Spanne
     Some(tokens)
 }
 
-fn parse_numlike(raw: &str, offset: usize) -> Result<Token> {
+fn parse_numlike(raw: &str, offset: usize) -> Result<Token<'_>> {
     // IPv4 (contains a dot): up to four decimal octets, leading zeros allowed
     // (`010` is 10, as in libpcap). Fewer than four are zero-padded; the token
     // keeps how many were written, which sets the mask of a bare `host`/`net`.
@@ -511,7 +511,7 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
     (found == groups).then_some(mac)
 }
 
-fn keyword_or_ident(s: &str) -> Token {
+fn keyword_or_ident(s: &str) -> Token<'_> {
     match s {
         "and" => Token::And,
         "or" => Token::Or,
@@ -547,7 +547,7 @@ fn keyword_or_ident(s: &str) -> Token {
         // Protocols of the link-layer header
         "aarp" | "atalk" | "clnp" | "decnet" | "es-is" | "esis" | "ipx" | "is-is" | "isis"
         | "iso" | "lat" | "mopdl" | "moprc" | "netbeui" | "sca" | "stp" | "l1" | "l2" | "iih"
-        | "lsp" | "snp" | "csnp" | "psnp" => Token::LinkProto(s.to_string()),
+        | "lsp" | "snp" | "csnp" | "psnp" => Token::LinkProto(s),
         "llc" => Token::Llc,
         // Encapsulation
         "vlan" => Token::Vlan,
@@ -630,7 +630,7 @@ fn keyword_or_ident(s: &str) -> Token {
         "icmp6-multicastrouteradvert" => Token::Num(151),
         "icmp6-multicastroutersolicit" => Token::Num(152),
         "icmp6-multicastrouterterm" => Token::Num(153),
-        s => Token::Ident(s.to_string()),
+        s => Token::Ident(s),
     }
 }
 
@@ -685,7 +685,7 @@ mod tests {
             (r"\é", "é", 1),
         ] {
             let toks = lex(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
-            assert_eq!(toks[0].token, Token::Ident(name.into()), "{src:?}");
+            assert_eq!(toks[0].token, Token::Ident(name), "{src:?}");
             assert_eq!(toks.len(), tokens, "{src:?}");
         }
         assert_eq!(lex(r"proto \tcp").unwrap()[1].offset, 6);
@@ -705,18 +705,20 @@ mod tests {
 
     #[test]
     fn link_layer_protocol_keywords() {
-        let one = |src: &str| lex(src).unwrap().remove(0).token;
+        fn one(src: &str) -> Token<'_> {
+            lex(src).unwrap().remove(0).token
+        }
         assert_eq!(one("link"), Token::Ether);
         assert_eq!(one("carp"), Token::Vrrp);
         assert_eq!(one("llc"), Token::Llc);
         for word in ["stp", "is-is", "netbeui"] {
-            assert_eq!(one(word), Token::LinkProto(word.into()));
+            assert_eq!(one(word), Token::LinkProto(word));
             // Case matters, and a `\` makes it a name.
             let upper = word.to_uppercase();
-            assert_eq!(one(&upper), Token::Ident(upper.clone()));
-            assert_eq!(one(&format!("\\{word}")), Token::Ident(word.into()));
+            assert_eq!(one(&upper), Token::Ident(&upper));
+            assert_eq!(one(&format!("\\{word}")), Token::Ident(word));
         }
-        assert_eq!(one("iso-tsap"), Token::Ident("iso-tsap".into()));
+        assert_eq!(one("iso-tsap"), Token::Ident("iso-tsap"));
     }
 
     #[test]
@@ -879,7 +881,7 @@ mod tests {
     fn a_hyphen_between_operands_is_a_minus_sign() {
         let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
         for word in ["pop-3", "x11-0", "80-http", "08-09", "len-x", "1.2-3"] {
-            assert_eq!(toks(word), [Token::Ident(word.into())]);
+            assert_eq!(toks(word), [Token::Ident(word)]);
         }
         use Token::{Len, Minus, Num, RBracket};
         assert_eq!(toks("8--2"), [Num(8), Minus, Minus, Num(2)]);
@@ -889,7 +891,7 @@ mod tests {
         assert_eq!(toks("1-tcp-syn"), [Num(1), Minus, Num(2)]);
         assert_eq!(toks("len-14"), [Len, Minus, Num(14)]);
         assert_eq!(toks("64-ip[")[..3], [Num(64), Minus, Token::Ip]);
-        assert_eq!(toks("64-ip"), [Token::Ident("64-ip".into())]);
+        assert_eq!(toks("64-ip"), [Token::Ident("64-ip")]);
         let offsets: Vec<_> = lex("ip tcp-syn-1")
             .unwrap()
             .iter()
@@ -1120,8 +1122,9 @@ mod tests {
     #[test]
     fn colon_sensitive_number_lexing_is_unchanged() {
         // The digit-first IPv6 scan now accepts '.', so pin the colon cases.
-        let toks =
-            |s: &str| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
+        fn toks(s: &str) -> Vec<Token<'_>> {
+            lex(s).unwrap().into_iter().map(|t| t.token).collect()
+        }
         assert_eq!(
             toks("tcp[0:2]"),
             [

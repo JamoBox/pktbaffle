@@ -312,22 +312,22 @@ struct Level {
 struct Parser<'a> {
     /// What `tokens` were read from.
     src: &'a str,
-    tokens: &'a [Spanned],
+    tokens: &'a [Spanned<'a>],
     pos: usize,
     /// The qualifier an id at the current position gets.
     qual: Option<Qualifier>,
 }
 
 impl Parser<'_> {
-    fn cur_tok(&self) -> Option<&Token> {
+    fn cur_tok(&self) -> Option<&Token<'_>> {
         self.tokens.get(self.pos).map(|s| &s.token)
     }
 
-    fn peek_tok(&self, lookahead: usize) -> Option<&Token> {
+    fn peek_tok(&self, lookahead: usize) -> Option<&Token<'_>> {
         self.tokens.get(self.pos + lookahead).map(|s| &s.token)
     }
 
-    fn advance(&mut self) -> Option<&Token> {
+    fn advance(&mut self) -> Option<&Token<'_>> {
         let t = self.tokens.get(self.pos).map(|s| &s.token);
         if t.is_some() {
             self.pos += 1;
@@ -596,9 +596,7 @@ impl Parser<'_> {
             _ if ether => None,
             (Some(Token::Proto), _) => Some((1, IdKind::AnyIpProto)),
             (Some(Token::Protochain), _) => Some((1, IdKind::AnyIpProtoChain)),
-            (Some(Token::LinkProto(name)), Some(Token::Proto)) if name == "iso" => {
-                Some((2, IdKind::IsoProto))
-            }
+            (Some(Token::LinkProto("iso")), Some(Token::Proto)) => Some((2, IdKind::IsoProto)),
             (Some(Token::LinkProto(name)), Some(Token::Proto))
                 if iso_proto_by_name(name) == Some(ISIS) =>
             {
@@ -1407,12 +1405,9 @@ impl Parser<'_> {
             Some(Token::Arp) => net(Proto::Arp),
             Some(Token::Rarp) => net(Proto::Rarp),
             // Not the others, as in libpcap.
-            Some(Token::LinkProto(name))
-                if matches!(
-                    &**name,
-                    "atalk" | "decnet" | "lat" | "mopdl" | "moprc" | "sca"
-                ) =>
-            {
+            Some(Token::LinkProto(
+                name @ ("atalk" | "decnet" | "lat" | "mopdl" | "moprc" | "sca"),
+            )) => {
                 let ethertype = ethertype_by_name(name).expect("an EtherType");
                 (0, vec![Primitive::EtherProto(ethertype)])
             }
@@ -1515,7 +1510,7 @@ impl Parser<'_> {
             Some(Token::Pim) => 103,
             Some(Token::Igrp) => 9,
             Some(Token::Vrrp) => 112,
-            Some(Token::LinkProto(name)) if name == "isis" => 124,
+            Some(Token::LinkProto("isis")) => 124,
             _ => return self.parse_proto_id(),
         };
         self.advance();
