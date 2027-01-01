@@ -11,7 +11,9 @@ use std::time::UNIX_EPOCH;
 
 use pcap_file::pcap::{PcapHeader, PcapPacket, PcapWriter};
 use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
-use pcap_file::pcapng::blocks::interface_description::InterfaceDescriptionBlock;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption,
+};
 use pcap_file::pcapng::{Block, PcapNgWriter};
 
 use crate::codec::link_type_to_datalink;
@@ -136,7 +138,8 @@ impl DumpBuilder {
                 w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
                     linktype: link_type_to_datalink(lt),
                     snaplen: 65535,
-                    options: Vec::new(),
+                    // `pcap-file` writes nanoseconds; the default is microseconds.
+                    options: vec![InterfaceDescriptionOption::IfTsResol(9)],
                 }))?;
                 Inner::PcapNg(w)
             }
