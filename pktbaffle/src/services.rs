@@ -3,16 +3,15 @@
 //! libpcap asks the system's services file. This table is built in instead, so
 //! a filter compiles to the same program on every machine. It is Debian 12's
 //! `/etc/services` (netbase 6.4), aliases included, with every entry checked
-//! against libpcap 1.10.3. Left out: `ipx`, a libpcap keyword, and `pop-3` and
-//! `x11-0` to `x11-7`, whose `-` before a digit is a minus sign to our lexer.
+//! against libpcap 1.10.3. Left out: `ipx`, a libpcap keyword.
 
 use crate::ast::Proto;
 
 const TCP: &str = "
     tcpmux=1 systat=11 users=11 netstat=15 qotd=17 quote=17 ftp-data=20 ftp=21 ssh=22 telnet=23
     mail=25 smtp=25 nicname=43 whois=43 gopher=70 finger=79 http=80 www=80 iso-tsap=102 tsap=102
-    acr-nema=104 dicom=104 poppassd=106 pop3=110 auth=113 authentication=113 ident=113 tap=113
-    nntp=119 readnews=119 untp=119 epmap=135 loc-srv=135 netbios-ssn=139 imap=143 imap2=143
+    acr-nema=104 dicom=104 poppassd=106 pop3=110 pop-3=110 auth=113 authentication=113 ident=113
+    tap=113 nntp=119 readnews=119 untp=119 epmap=135 loc-srv=135 netbios-ssn=139 imap=143 imap2=143
     mailq=174 bgp=179 smux=199 qmtp=209 wais=210 z3950=210 pawserv=345 zserv=346 snpp=444
     microsoft-ds=445 smtps=465 ssmtp=465 submissions=465 urd=465 saft=487 exec=512 login=513
     cmd=514 shell=514 printer=515 spooler=515 uucp=540 uucpd=540 klogin=543 krcmd=544 kshell=544
@@ -29,7 +28,8 @@ const TCP: &str = "
     sieve=4190 f5-iquery=4353 epmd=4369 remctl=4373 ntske=4460 fax=4557 hylafax=4559 mtn=4691
     radmin-port=4899 lrrd=4949 munin=4949 jabber-client=5222 xmpp-client=5222 jabber-server=5269
     xmpp-server=5269 cfengine=5308 postgres=5432 postgresql=5432 freeciv=5556 rptp=5556
-    nrpe=5666 nsca=5667 amqps=5671 amqp=5672 canna=5680 x11=6000 redis=6379 sge-qmaster=6444
+    nrpe=5666 nsca=5667 amqps=5671 amqp=5672 canna=5680 x11=6000 x11-0=6000 x11-1=6001
+    x11-2=6002 x11-3=6003 x11-4=6004 x11-5=6005 x11-6=6006 x11-7=6007 redis=6379 sge-qmaster=6444
     sge_qmaster=6444 sge-execd=6445 sge_execd=6445 mysql-proxy=6446 syslog-tls=6514 sane=6566
     sane-port=6566 saned=6566 ircd=6667 ircs-u=6697 bbs=7000 font-service=7100 xfs=7100
     zope-ftp=8021 http-alt=8080 webcache=8080 tproxy=8081 omniorb=8088 puppet=8140

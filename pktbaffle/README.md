@@ -87,7 +87,7 @@ $ cargo run --example dump_filter -- --ebpf "tcp port 80"
 
 The filter language is the one accepted by `tcpdump` and `pcap_compile(3)`, with [a few differences](#differences-from-libpcap). A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
 
-Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
+Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. Twelve digits in a row are always a [MAC address](#ethernet-and-link-layer), so `len = 000000000012` is an error, as in libpcap. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
 
 ### IP hosts and networks
 
@@ -158,7 +158,8 @@ Service names come from a built-in copy of Debian 12's `/etc/services`, aliases 
 - Names are case-sensitive.
 - A service listed for only one of TCP and UDP matches only that protocol: `port http` is `tcp port 80`, and `udp port http` is an error. One listed for both matches SCTP as well.
 - A `portrange` splits at its first `-` and needs a name or number on both sides. It is limited to one protocol only if both ends are services of that protocol. `portrange ftp-data` is therefore an error, but `port ftp-data` and `portrange 20-ftp-data` work.
-- `pop-3` and `x11-0` to `x11-7` are not recognised, unlike in libpcap; use `pop3` or the number.
+- Numbers in a `portrange` are decimal, so `010-020` is ports 10 to 20, while `port 010` is port 8 as a leading `0` means octal everywhere else.
+- Hex numbers (`portrange 0x50-0x5a`) and spaces around the `-` (`portrange 80 - 90`) work in a range, unlike in libpcap. With spaces, `08` and `09` are still errors: write `portrange 08-09` or `portrange 8 - 9`.
 
 ### Protocols
 
@@ -296,7 +297,17 @@ ether proto \arp                 # EtherType by name
 ether proto 0x42                 # 802.2 LLC frame with DSAP 0x42 (spanning tree)
 ```
 
-The names are `ip`, `ip6`, `arp`, `rarp`, `loopback` and those in the first table [below](#link-layer-protocols); see [Protocols](#protocols) for the backslash. `link`, `ppp`, `slip`, `fddi`, `tr` and `wlan` are other words for `ether`, as in `link host aa:bb:cc:dd:ee:ff`. As in libpcap, they do not test what kind of link it is.
+A MAC address can be written in any of libpcap's forms, in upper or lower case:
+
+```
+ether host aa:bb:cc:dd:ee:ff     # or a:b:c:d:e:f, with one digit for 0a to 0f
+ether host aa-bb-cc-dd-ee-ff
+ether host aa.bb.cc.dd.ee.ff
+ether host aabb.ccdd.eeff
+ether host aabbccddeeff
+```
+
+The names `ether proto` takes are `ip`, `ip6`, `arp`, `rarp`, `loopback` and those in the first table [below](#link-layer-protocols); see [Protocols](#protocols) for the backslash. `link`, `ppp`, `slip`, `fddi`, `tr` and `wlan` are other words for `ether`, as in `link host aa:bb:cc:dd:ee:ff`. As in libpcap, they do not test what kind of link it is.
 
 `src` and `dst` apply to a MAC address only: `ether src broadcast` and `ether src proto 0x0800` are a `ParseError`, as in libpcap.
 
@@ -487,6 +498,8 @@ ip[(ip[0] & 0xf) * 4] == 8  # first byte after the IP header, options or not
 tcp[((tcp[12] & 0xf0) >> 2):4] == 0x47455420  # TCP payload starts with "GET "
 tcp and ip[2:2] - ((ip[0] & 0xf) << 2) - ((tcp[12] & 0xf0) >> 2) != 0  # has payload
 ```
+
+A `-` between numbers, named constants, `len` or fields subtracts with or without spaces: `ip[10-2]`, `len-14 > 100` and `64-ip[8] = 3` work, while libpcap needs `ip[10 - 2]`, `len - 14 > 100` and `64 - ip[8] = 3`. After a field, `ip[8]-1` works in both.
 
 Arithmetic is unsigned and 32-bit, with libpcap's operators and precedence, from the tightest: unary `-`, then `*` `/`, `+` `-`, `<<` `>>`, `&`, `|`. So `ip[0] & 0xf << 2` is `ip[0] & (0xf << 2)`; use parentheses to group. `^` and `%` have no precedence in libpcap: everything after them is their right operand, so `1 ^ 2 | 4` is `1 ^ (2 | 4)`. Dividing by zero (with `/` or `%`) and shifting a field by more than 31 bits are errors. Only the value of a divisor or shift count matters. libpcap goes by the first number in it, even the offset of a field, so it rejects `ip[8] / ip[0]` and `ip[0] >> (32 - 4)`; for a filter that works in both, write `ip[8] / (1 * ip[0])`. When a filter runs, dividing by a zero from the packet is no match, and shifting by more than 31 gives 0 (the Linux kernel instead uses the low 5 bits of the count in classic programs).
 
@@ -976,7 +989,7 @@ Also:
 | `host 10.0.0.1 or ip host (10.0.0.1 or 10.0.0.2)` | Matches packets from 10.0.0.2 | Misses them: its optimiser drops that check (`tcpdump -O` matches them) | Deliberate |
 | `0 % ip[1] = 0` | Matches IPv4 packets where `ip[1]` is not 0 | Matches every packet: its optimiser drops the checks (`tcpdump -O` agrees with pktbaffle) | Deliberate |
 | Filters that no packet can match | "expression rejects all packets" | The same error, but each finds a few that the other compiles | Not deliberate |
-| Packets cut off inside a header the filter reads | No match if a field it reads is missing, but the fields are not always read in libpcap's order. `ether host` matches a frame cut off after a matching destination address | Reads the source address first, so no match | Not deliberate |
+| Packets that end before a field the filter reads | No match if a field it reads is missing, but the fields are not always read in libpcap's order. `ether host` matches a frame cut off after a matching destination address | Reads the source address first, so no match. Its optimiser also skips reads that cannot change the result | Not deliberate |
 
 ---
 
