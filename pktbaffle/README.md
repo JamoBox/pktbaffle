@@ -903,6 +903,8 @@ Do not use these in filters you share with `tcpdump`.
 |--------|--------------|--------|
 | `ip proto tcp`, `ip6 proto icmp6`, `ip protochain tcp`, `ether proto ip`, `iso proto isis` | The same as with a backslash (`ip proto \tcp`), which libpcap needs before a keyword. Not after plain `proto`, or in a parenthesised list. See [Protocols](#protocols) | Deliberate |
 | `ip proto Gre` | `ip proto gre`: protocol names work in any mix of cases. libpcap knows only the spellings in `/etc/protocols` | Deliberate |
+| `tcp !udp`, `tcp (port 80)`, `host 10.0.0.1 port 80`, `src host 10.0.0.1 dst host 10.0.0.2` | Primitives side by side mean `and`, unless that is ambiguous. libpcap needs the `and`. See [Logical operators](#logical-operators) | Deliberate |
+| `tcp broadcast` | `tcp and ether broadcast` | Deliberate |
 | `portrange 0x50-0x60` | `portrange 80-96`. libpcap takes only decimal numbers and names in a range | Deliberate |
 | `portrange 80 - 90` | `portrange 80-90`. libpcap needs a range to be one word | Deliberate |
 | `ip[10-2] = 0`, `len-14 > 100` | Subtraction. libpcap needs spaces around the `-` | Deliberate |
@@ -912,8 +914,9 @@ Do not use these in filters you share with `tcpdump`.
 | Filter | Instead | Status |
 |--------|---------|--------|
 | `host localhost`, `net loopback`, `ether host localhost` | Use addresses. libpcap looks names up in DNS and system files when it compiles the filter; pktbaffle does no I/O | Deliberate |
-| `ip proto 256`, `ether proto 65536` | A number too large for its field is an error. In libpcap such a filter compiles and matches nothing | Deliberate |
-| `decnet host 64.1` | An area over 63 is an error. libpcap drops the excess bits and matches another address | Deliberate |
+| `ip proto 256`, `ether proto 65536`, `isis proto 256` | A number too large for its field is an error. In libpcap such a filter compiles and matches nothing | Deliberate |
+| `decnet host 64.1`, `decnet host 10.1024`, `decnet host 10.1.2` | Not an area up to 63 and a node up to 1023, so an error. libpcap drops the excess and matches another address | Deliberate |
+| `portrange 80-90-100` | An error. libpcap ignores the `-100` | Deliberate |
 | `inbound`, `outbound` | On Ethernet and raw IP they need `codegen::compile_linux_live`, as only a live Linux socket knows the direction. libpcap compiles them for any handle on Linux. See [Packet direction](#packet-direction) | Deliberate |
 | `geneve`, `geneve 100` | `udp dst port 6081` matches the outer packets ([#196](https://github.com/JamoBox/pktbaffle/issues/196)) | Gap |
 | `vlan (5)`, `mpls (5)`, `pppoes (5)` | Leave out the parentheses | Gap |
