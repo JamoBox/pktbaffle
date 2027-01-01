@@ -891,7 +891,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 pktbaffle follows libpcap's syntax and results, and this section lists where it does not. Two rules decide what it does:
 
 - libpcap's limitations are not copied. A filter that libpcap rejects may work here, if it can only mean one thing.
-- A filter that is ambiguous, or that libpcap reads in a surprising way, is not guessed at. It is an error, or means what it does in libpcap.
+- Where a filter is ambiguous, libpcap is the guide: it means what it does there, or is an error if libpcap rejects it.
 
 *Deliberate* differences are meant to stay. A *gap* is something pktbaffle could support but does not yet. The lists come from running filters and packets through libpcap 1.10.4; if you find a difference that is missing, please [open an issue](https://github.com/JamoBox/pktbaffle/issues).
 
@@ -903,8 +903,6 @@ Do not use these in filters you share with `tcpdump`.
 |--------|--------------|--------|
 | `ip proto tcp`, `ip6 proto icmp6`, `ip protochain tcp`, `ether proto ip`, `iso proto isis` | The same as with a backslash (`ip proto \tcp`), which libpcap needs before a keyword. Not after plain `proto`, or in a parenthesised list. See [Protocols](#protocols) | Deliberate |
 | `ip proto Gre` | `ip proto gre`: protocol names work in any mix of cases. libpcap knows only the spellings in `/etc/protocols` | Deliberate |
-| `tcp !udp`, `tcp (port 80)`, `host 10.0.0.1 port 80`, `src host 10.0.0.1 dst host 10.0.0.2` | Primitives side by side mean `and`, unless that is ambiguous. libpcap needs the `and`. See [Logical operators](#logical-operators) | Deliberate |
-| `tcp broadcast` | `tcp and ether broadcast` | Deliberate |
 | `portrange 0x50-0x60` | `portrange 80-96`. libpcap takes only decimal numbers and names in a range | Deliberate |
 | `portrange 80 - 90` | `portrange 80-90`. libpcap needs a range to be one word | Deliberate |
 | `ip[10-2] = 0`, `len-14 > 100`, `64-ip[8] = 3` | Subtraction. libpcap needs spaces around the `-` | Deliberate |
