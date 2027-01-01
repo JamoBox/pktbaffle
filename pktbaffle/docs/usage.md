@@ -110,7 +110,7 @@ Not every primitive exists for every link type. These are a `CodegenError` where
 |-----------|:---:|:---:|:---:|
 | `ether host` / `src` / `dst`, `[ether] broadcast`, `[ether] multicast` | ✓ | | |
 | `vlan`, `mpls` | ✓ | | |
-| `llc` | ✓ | | |
+| `llc`, `llc rr`, ... | ✓ | | |
 | `inbound`, `outbound` ([elsewhere live only](filter-syntax.md#packet-direction)) | | | ✓ |
 
 The 20-byte SLL2 header (`DLT_LINUX_SLL2`), which newer versions of `tcpdump` write for `-i any` by default, is not supported.
@@ -304,6 +304,6 @@ The `Error` type implements `std::error::Error` and `Display`, so it works with 
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression; classic BPF has 16 slots. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
 - **`%` and `^` on macOS** — the macOS kernel's BPF (checked in xnu-6153, macOS 10.15) has neither instruction, so a live capture with a classic program that computes them from packet fields or `len` fails to open. Capture files, the software VM and Linux are not affected.
 - **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](filter-syntax.md#packet-direction).
-- **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets), LLC types (`llc rr`), DECnet addresses (`decnet host 10.1`), IS-IS PDU types (`isis proto N`, `l1`, `iih`, ...) and `gateway` are a `ParseError`. So is any other libpcap keyword not in the [filter reference](filter-syntax.md), such as `length`, `wlan`, `fddi`, `ppp` and those for ATM, SS7 and 802.11 fields.
+- **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets) and `gateway` are a `ParseError`. So is any other libpcap keyword not in the [filter reference](filter-syntax.md), such as `length` and those for ATM, SS7 and 802.11 fields.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does. `protochain N` looks past up to 8 headers.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).

@@ -138,17 +138,23 @@ fn may_be_llc(et: u32) -> bool {
     et <= ETHERMTU || matches!(et, 0x809b | 0x80f3)
 }
 
+/// The EtherType of DECnet Phase IV.
+pub(crate) const DECNET: u16 = 0x6003;
+
+/// The OSI protocol number of IS-IS.
+pub(crate) const ISIS: u8 = 0x83;
+
 /// The PPP protocol number for an ethertype, as libpcap maps them.
 fn ppp_protocol(et: u32) -> u32 {
     match et {
         0x0800 => 0x0021,
         0x86dd => 0x0057,
         0x0600 => 0x0025, // XNS
-        0x6003 => 0x0027, // DECnet
         0x809b => 0x0029, // AppleTalk
         0x00fe => 0x0023, // OSI
         0x0042 => 0x0031, // spanning tree
         0x00e0 => 0x002b, // IPX
+        _ if et == DECNET.into() => 0x0027,
         _ => et,
     }
 }
@@ -317,6 +323,8 @@ struct Facts {
     net: u32,
     /// The packet is of this ethertype, however `Encap` has that tested.
     ethertype: Option<u32>,
+    /// `emit_iso_proto` has passed for this OSI protocol.
+    iso: Option<u8>,
     /// `emit_l4` has passed for a protocol in this set: the packet is IPv4
     /// carrying it, or IPv6 carrying it directly or inside one fragment header.
     l4: Option<L4Set>,
@@ -361,6 +369,7 @@ impl Facts {
         Facts {
             net: b.net,
             ethertype: both(a.ethertype, b.ethertype),
+            iso: both(a.iso, b.iso),
             l4: join(a.l4, b.l4),
             l4_in_a: both(a.l4_in_a, b.l4_in_a),
             ports_ready: join(a.ports_ready, b.ports_ready),
@@ -378,6 +387,8 @@ impl Facts {
 #[derive(Debug, Default, Clone, PartialEq)]
 struct GuardSet {
     ethertype: Option<u32>,
+    /// The OSI protocol that the expression tests before anything else.
+    iso: Option<u8>,
     /// The protocol an `emit_l4` check requires; see [`Facts::l4`].
     l4: Option<u8>,
     port_prereqs: Option<L4Set>,
@@ -409,7 +420,8 @@ struct GuardSet {
 impl GuardSet {
     /// Guards required by a conjunction: anything either side requires.
     ///
-    /// If each side pins a different value both are required; keep the left.
+    /// If each side pins a different value both are required; keep the left. Its
+    /// `iso` is also the only one tested first.
     fn union(mut self, other: GuardSet) -> GuardSet {
         if self.shifts {
             return self;
@@ -442,6 +454,7 @@ impl GuardSet {
         }
         GuardSet {
             ethertype: both(self.ethertype, other.ethertype),
+            iso: both(self.iso, other.iso),
             l4: both(self.l4, other.l4),
             port_prereqs: both(self.port_prereqs, other.port_prereqs),
             l4_first: self.l4_first && other.l4_first,
@@ -577,6 +590,8 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         Primitive::Vlan { .. } | Primitive::Mpls { .. } | Primitive::PppoeSession { .. } => {
             g.shifts = true;
         }
+        Primitive::IsoProto(n) => g.iso = Some(*n),
+        Primitive::IsisProto(_) => g.iso = Some(ISIS),
         Primitive::PppoeDiscovery => g.ethertype = Some(0x8863),
         // The number may be that of any header in the chain, so it pins no `l4`.
         Primitive::IpProtoChain(_) => g.ethertype = Some(0x0800),
@@ -584,7 +599,6 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         // The rest imply no hoistable guard.
         Primitive::EtherHost { .. }
         | Primitive::EtherMulticast
-        | Primitive::IsoProto(_)
         | Primitive::Llc
         | Primitive::Len { .. }
         | Primitive::Relation(_)
@@ -1124,6 +1138,9 @@ impl Codegen {
         if let Some(et) = guards.ethertype.or(ip4.then_some(0x0800)) {
             failure.extend(self.emit_ethertype(et)?.failure);
         }
+        if let Some(n) = guards.iso {
+            failure.extend(self.emit_iso_proto(n)?.failure);
+        }
         if let Some(set) = guards.port_prereqs {
             failure.extend(self.emit_port_prereqs_set(set)?.failure);
         }
@@ -1154,6 +1171,7 @@ impl Codegen {
             Primitive::EtherHost { addr, dir } => self.emit_ether_host(addr, *dir),
             Primitive::EtherProto(et) => self.emit_ether_proto(*et as u32),
             Primitive::IsoProto(n) => self.emit_iso_proto(*n),
+            Primitive::IsisProto(n) => self.emit_isis_proto(*n),
             Primitive::Llc => self.emit_llc(),
             Primitive::EtherMulticast => self.emit_ether_multicast(),
             Primitive::IpBroadcast { netmask } => self.emit_ip_broadcast(*netmask),
@@ -1344,11 +1362,28 @@ impl Codegen {
     /// Match OSI protocol `n`, the first byte after the LLC header. PPP frames
     /// have no such header.
     fn emit_iso_proto(&mut self, n: u8) -> Result<Patches> {
+        if self.facts.iso == Some(n) {
+            return Ok(Patches::default());
+        }
         let mut p = self.emit_ether_proto(0xfe)?;
-        // libpcap 1.10.3 leaves the header out on DLT_LINUX_SLL too, and so
+        self.push(Insn::ldb_abs(self.osi_offset()));
+        p.failure.push(self.eq(n as u32));
+        self.facts.iso.get_or_insert(n);
+        Ok(p)
+    }
+
+    /// Byte offset of the OSI network-layer header.
+    fn osi_offset(&self) -> u32 {
+        // libpcap 1.10.3 leaves the LLC header out on DLT_LINUX_SLL too, and so
         // never matches there.
         let llc_len = if self.encap.in_ppp() { 0 } else { 3 };
-        self.push(Insn::ldb_abs(self.net_offset() + llc_len));
+        self.net_offset() + llc_len
+    }
+
+    /// Match IS-IS packets of PDU type `n`, the fifth byte of their header.
+    fn emit_isis_proto(&mut self, n: u8) -> Result<Patches> {
+        let mut p = self.emit_iso_proto(ISIS)?;
+        self.push(Insn::ldb_abs(self.osi_offset() + 4));
         p.failure.push(self.eq(n as u32));
         Ok(p)
     }

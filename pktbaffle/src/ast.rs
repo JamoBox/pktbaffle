@@ -150,8 +150,12 @@ pub enum Primitive {
     /// Match on the OSI network-layer protocol (NLPID): `iso proto N`, `clnp`
     /// (0x81), `esis` (0x82), `isis` (0x83).
     IsoProto(u8),
+    /// Match on the PDU type of an IS-IS packet: `isis proto N`. `l1`, `csnp` and
+    /// the like are several of these.
+    IsisProto(u8),
     /// Match frames with an 802.2 LLC header: `llc`. [`LinkType::Ethernet`]
-    /// only.
+    /// only. `llc rr` and the like are this and a [`Relation`](Self::Relation)
+    /// on the control byte.
     ///
     /// [`LinkType::Ethernet`]: crate::LinkType::Ethernet
     Llc,
