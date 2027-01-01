@@ -325,51 +325,83 @@ fn not_negates_a_whole_qualified_primitive() {
     );
 }
 
-/// Two operands need a written `and` or `or` between them (#179), and an address
-/// has to fit the protocol before it. libpcap 1.10.3 rejects each of these,
-/// mostly with "syntax error", and accepts those below.
+/// Operands side by side mean `and` if nothing else makes sense (#179). libpcap
+/// 1.10.3 rejects them all with "syntax error".
 #[test]
-fn operands_need_an_operator_between_them() {
-    for (f, got) in [
-        ("tcp !udp", "'!' at offset 4"),
-        ("tcp not udp", "'not' at offset 4"),
-        ("tcp udp", "'udp' at offset 4"),
-        ("ip tcp", "'tcp' at offset 3"),
-        ("(tcp) udp", "'udp' at offset 6"),
-        ("tcp (port 80)", "'(' at offset 4"),
-        ("(tcp udp)", "'udp' at offset 5"),
-        ("port 80 port 81", "'port' at offset 8"),
-        ("host 1.2.3.4 port 80", "'port' at offset 13"),
-        ("host 1.2.3.4 5.6.7.8", "'5.6.7.8' at offset 13"),
-        ("host 1.1.1.1 host 2.2.2.2", "'host' at offset 13"),
-        ("tcp port 80 host 1.2.3.4", "'host' at offset 12"),
-        ("not ip proto 6 host 1.2.3.4", "'host' at offset 15"),
-        ("ip[0] = 4 tcp", "'tcp' at offset 10"),
-        // `mask` is missing, then something after the net.
-        ("net 10.0.0.0 255.0.0.0", "'255.0.0.0' at offset 13"),
-        ("net 10.0.0.0 mask 255.0.0.0 tcp", "'tcp' at offset 28"),
+fn operands_side_by_side_mean_and() {
+    for (f, and) in [
+        ("tcp !udp", "tcp and !udp"),
+        ("tcp not udp", "tcp and not udp"),
+        ("!(tcp) udp", "!tcp and udp"),
+        ("ip tcp", "ip and tcp"),
+        ("tcp (port 80)", "tcp and port 80"),
+        ("(tcp or udp) host 1.2.3.4", "(tcp or udp) and host 1.2.3.4"),
+        ("host 1.2.3.4 port 80", "host 1.2.3.4 and port 80"),
+        (
+            "host (1.1.1.1 or ::1) port 80",
+            "host (1.1.1.1 or ::1) and port 80",
+        ),
+        ("tcp port 80 host 1.2.3.4", "tcp port 80 and host 1.2.3.4"),
+        (
+            "src host 1.1.1.1 dst host 2.2.2.2",
+            "src host 1.1.1.1 and dst host 2.2.2.2",
+        ),
+        ("src port 80 dst port 81", "src port 80 and dst port 81"),
+        ("ip[0] = 4 tcp", "ip[0] = 4 and tcp"),
+        (
+            "net 10.0.0.0 mask 255.0.0.0 tcp",
+            "net 10.0.0.0 mask 255.0.0.0 and tcp",
+        ),
+        // Everything before the `or` is one operand either way.
+        ("tcp (port 80) or udp", "tcp and port 80 or udp"),
+        // The `or` is in other parentheses.
+        (
+            "arp or (tcp (port 80 or 81))",
+            "arp or (tcp and (port 80 or 81))",
+        ),
+        (
+            "!(tcp !(port 80) len > 5)",
+            "!(tcp and !(port 80) and len > 5)",
+        ),
+    ] {
+        assert_eq!(ast(f), ast(and), "{f:?}");
+    }
+}
+
+/// Side by side is an error if it could mean something else, or if what follows
+/// is a stray address, number or word (#179). libpcap 1.10.3 rejects them all.
+#[test]
+fn ambiguous_operands_need_an_operator() {
+    for (f, why, offset) in [
+        ("port 80 port 81", "or either?", 8),
+        ("port 80 tcp port 81", "or either?", 8),
+        ("port 80 portrange 90-99", "or either?", 8),
+        ("host 1.1.1.1 host 2.2.2.2", "or either?", 13),
+        ("host 1.1.1.1 net 10.0.0.0/8", "or either?", 13),
+        ("src host 1.1.1.1 src host ::1", "or either?", 17),
+        ("port 80 host 1.1.1.1 port 81", "or either?", 21),
+        ("host (1.1.1.1 or ::1) host 2.2.2.2", "or either?", 22),
+        ("port 22 or port 80 host 1.2.3.4", "follows the 'or'", 19),
+        ("host 1.1.1.1 or ::1 port 80", "follows the 'or'", 20),
+        ("arp or tcp (port 80)", "follows the 'or'", 11),
+        ("not host 1.2.3.4 port 80", "does the 'not'", 17),
+        ("not host (1.1.1.1 or ::1) port 80", "does the 'not'", 26),
+        ("tcp !udp ip", "does the 'not'", 9),
+        // `mask` is missing.
+        ("net 10.0.0.0 255.0.0.0", "expected 'and' or 'or'", 13),
+        ("host 1.2.3.4 5.6.7.8", "expected 'and' or 'or'", 13),
+        ("port 80 81", "expected 'and' or 'or'", 8),
+        ("tcp 80", "expected 'and' or 'or'", 4),
     ] {
         let err = pktbaffle::parse(f).expect_err(f).to_string();
         assert!(
-            err.contains("'and' or 'or'") && err.ends_with(got),
+            err.contains(why) && err.ends_with(&format!("at offset {offset}")),
             "{f:?}: {err}"
         );
     }
     for f in ["ip6 host 10.1.1.1", "ip host ::1", "arp host ::1"] {
         let err = pktbaffle::parse(f).expect_err(f).to_string();
         assert!(err.contains("other IP version"), "{f:?}: {err}");
-    }
-    for f in [
-        "tcp port 80",
-        "tcp src port 80",
-        "ip host 1.2.3.4",
-        "ip src host 1.2.3.4",
-        "ip6 host ::1",
-        "tcp and !udp",
-        "tcp && not port 80",
-        "net 10.0.0.0 mask 255.0.0.0",
-    ] {
-        ast(f);
     }
 }
 
@@ -1322,11 +1354,12 @@ fn chain(term: &str, op: &str, n: usize) -> String {
     vec![term; n].join(&format!(" {op} "))
 }
 
-/// The long-chain inputs: `or`, `and`, `!` and `not` chains.
+/// The long-chain inputs: `or`, `and`, juxtaposition, `!` and `not` chains.
 fn long_chains(n: usize) -> Vec<String> {
     vec![
         chain("tcp", "or", n),
         chain("tcp", "and", n),
+        vec!["tcp"; n].join(" "),
         format!("{}tcp", "!".repeat(n)),
         format!("{}tcp", "not ".repeat(n)),
     ]

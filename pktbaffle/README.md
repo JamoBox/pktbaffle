@@ -261,7 +261,16 @@ Both word and symbol forms are accepted:
 | `or`  | `\|\|` | Either side must match |
 | `not` | `!`    | Negation |
 
-As in libpcap, two primitives need an `and` or `or` between them: `tcp !udp`, `host 10.0.0.1 port 80` and `net 10.0.0.0 255.0.0.0` (where `mask` is missing) are a `ParseError`. Only the words of one primitive go without, as in `tcp dst port 80`. Only `ip`, `ip6`, `arp` and `rarp` go before an IP address that way, and only `tcp`, `udp` and `sctp` before a port: `tcp host 10.0.0.1` and `ip port 80` are errors, for which you can write `tcp and host 10.0.0.1` and `ip and port 80`.
+Two primitives side by side mean `and`, which libpcap does not allow: `host 10.0.0.1 port 80` is `host 10.0.0.1 and port 80`, and `tcp !udp` is `tcp and !udp`. Where that could mean something else, it is a `ParseError` that asks for the operator:
+
+| Error | Why |
+|-------|-----|
+| `port 80 port 443`, `host 10.0.0.1 host 10.0.0.2` | Both, or either? Addresses, ports or MAC addresses with the same direction; `src port 80 dst port 443` is fine |
+| `port 22 or port 80 host 10.0.0.1` | The host may go with both ports or only with the second |
+| `not host 10.0.0.1 port 80` | The `not` may apply to both |
+| `net 10.0.0.0 255.0.0.0`, `tcp 80` | An address, number or word without a qualifier; here `mask` and `port` are missing |
+
+Inside one primitive, only `ip`, `ip6`, `arp` and `rarp` go before an IP address, and only `tcp`, `udp` and `sctp` before a port, as in libpcap: `tcp host 10.0.0.1` and `ip port 80` are errors, for which you can write `tcp and host 10.0.0.1` and `ip and port 80`.
 
 **Precedence:** `not` binds tightest. `and` and `or` have *equal* precedence and associate left to right, exactly
 as in libpcap/tcpdump (see pcap-filter(7)). So `a or b and c` is `(a or b) and c`,
