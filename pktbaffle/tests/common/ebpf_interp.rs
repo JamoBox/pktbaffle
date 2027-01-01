@@ -10,13 +10,12 @@
 use pktbaffle::ebpf::{
     Insn, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_AND, BPF_B, BPF_DIV, BPF_DW, BPF_EXIT, BPF_H, BPF_JA,
     BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JLE, BPF_JLT, BPF_JMP, BPF_JMP32, BPF_JNE, BPF_JSET, BPF_LDX,
-    BPF_LSH, BPF_MEM, BPF_MOV, BPF_MUL, BPF_OR, BPF_RSH, BPF_SUB, BPF_W, BPF_X, BPF_XOR, R1, R10,
-    XDP_DROP, XDP_PASS,
+    BPF_LSH, BPF_MEM, BPF_MOD, BPF_MOV, BPF_MUL, BPF_OR, BPF_RSH, BPF_SUB, BPF_W, BPF_X, BPF_XOR,
+    R1, R10, XDP_DROP, XDP_PASS,
 };
 
 // ── Opcodes the crate does not export ────────────────────────────────────────
 pub const BPF_NEG: u8 = 0x80;
-pub const BPF_MOD: u8 = 0x90;
 pub const BPF_ARSH: u8 = 0xc0;
 /// Byte-swap operation (ALU class only); bit 3 selects the direction.
 pub const BPF_END: u8 = 0xd0;

@@ -723,6 +723,11 @@ fn arithmetic_verdicts_match_libpcap() {
         ("ip[16:4] % -16 = 0xc0a80101",                                        "xxxxxxxxxx.", "xxxxxxxxxx."),
         ("ip[2:2] % ip[1] = 0",                                                "...........", "..........."),
         ("not ip[2:2] % ip[1] = 0",                                            "..........x", "..........x"),
+        // libpcap needs `1 *` before a divisor or count that starts with the
+        // wrong number, and gives these verdicts with it.
+        ("ip[8] % ip[0] = 64",                                                 "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[0] / ip[0] = 1",                                                  "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[8] << ip[32] = 64",                                               ".....xxx...", ".....xxx..."),
     ];
     for (filter, eth, raw) in table {
         for (link, want) in [(LinkType::Ethernet, eth), (LinkType::RawIp, raw)] {
@@ -764,14 +769,9 @@ fn modulo_verdicts_match_libpcap() {
     ] {
         for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
             let prog = compile(filter, link, Target::Classic).unwrap();
-            let got = packets.each_ref().map(|p| {
-                let header: &[u8] = match link {
-                    LinkType::Ethernet => &p[..14],
-                    LinkType::LinuxSll => &[0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0],
-                    _ => &[],
-                };
-                pktbaffle::vm::run(prog.instructions(), &[header, &p[14..]].concat())
-            });
+            let got = packets
+                .each_ref()
+                .map(|p| pktbaffle::vm::run(prog.instructions(), &reframe(link, p)));
             assert_eq!(got, want, "{filter} on {link:?}");
         }
     }

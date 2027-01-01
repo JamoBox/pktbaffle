@@ -50,6 +50,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Divisors and shift counts are checked by their value** (#198), for `/`, `%`,
+  `<<` and `>>`. `ip[8] / ip[0]`, `ip[0] / (0 + 2)` and `ip[0] >> (32 - 4)` now
+  compile. libpcap rejects them, as it only looks at the first number written.
 - **Breaking: `ip broadcast` needs a netmask** (#159), as in libpcap, and matches
   destinations whose host bits are all ones or all zeros. It matched only
   255.255.255.255, for which you can write `ip dst host 255.255.255.255`.

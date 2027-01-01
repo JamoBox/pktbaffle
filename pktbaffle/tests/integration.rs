@@ -780,9 +780,8 @@ fn byte_access_divide_by_zero_is_error() {
 
 #[test]
 fn modulus_by_zero_is_error() {
-    // libpcap 1.10.4: "modulus by zero". It goes by the first number in the
-    // divisor, like for `/`.
-    for filter in ["ip[1] % 0 = 1", "ip[8] % (1 - 1) = 1", "ip[8] % ip[0] = 1"] {
+    // libpcap 1.10.4: "modulus by zero".
+    for filter in ["ip[1] % 0 = 1", "ip[8] % (1 - 1) = 1"] {
         for target in [Target::Classic, Target::Extended] {
             let err = compile(filter, LinkType::Ethernet, target).unwrap_err();
             assert!(
@@ -986,6 +985,21 @@ fn byte_access_arithmetic_folds_like_libpcap() {
     }
 }
 
+/// A divisor or shift count is checked by its value. libpcap rejects the left
+/// filters, because of the first number in it.
+#[test]
+fn divisors_and_shift_counts_go_by_their_value() {
+    for (filter, plain) in [
+        ("ip[0] / (0 + 2) = 1", "ip[0] / 2 = 1"),
+        ("ip[0] % (0 + 2) = 1", "ip[0] % 2 = 1"),
+        ("ip[0] >> (32 - 4) = 0", "ip[0] >> 28 = 0"),
+        ("ip[1 << (33 - 32)] = 0", "ip[2] = 0"),
+    ] {
+        let parse = |f| pktbaffle::parse(f).unwrap_or_else(|e| panic!("{f}: {e}"));
+        assert_eq!(parse(filter), parse(plain), "{filter} vs {plain}");
+    }
+}
+
 #[test]
 fn malformed_relations_are_parse_errors() {
     for filter in [
@@ -1006,14 +1020,9 @@ fn malformed_relations_are_parse_errors() {
         "ip[0] + = 1",
         "ip[(1] = 1",
         "ip[] = 1",
-        // ... and a divisor or shift count, going by its first literal alone.
+        // ... and a divisor of 0 or a shift count over 31.
         "ip[0] / (1 - 1) = 1",
-        "ip[0] / (0 + 2) = 1",
         "ip[0] >> (16 + 16) = 0",
-        "ip[0] >> (32 - 4) = 0",
-        // For a field that literal is in its offset.
-        "ip[8] / ip[0] = 1",
-        "ip[8] << ip[32] = 1",
         // No comparison (#169, #206).
         "len & 1",
         "tcp[13] & 2",
