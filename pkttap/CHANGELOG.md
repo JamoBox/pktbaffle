@@ -53,6 +53,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `BsdLoopback` there and not `Ethernet`, and `Dump` labels files accordingly. On
   macOS this also fixes filters on tunnels, such as `utun0`, and on both systems
   those on raw IP interfaces.
+- **`Dump` writes `.pcap` files in the byte order of the host** (#315), as it does
+  `.pcapng` files, and not always big-endian. tcpdump filters such as `ip` and `udp`
+  matched nothing in files of loopback packets.
 - **Opening a capture on Windows lists the devices once** (#99) and opens one
   handle. It did both twice.
 - **`Dump` and `dump_packets` leave the file alone if its extension is not

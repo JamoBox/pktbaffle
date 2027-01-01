@@ -341,6 +341,7 @@ An owned `Packet` borrows back as a `PacketRef` via `.as_ref()` — for example,
 | `Ethernet` | 14-byte Ethernet header (dst MAC, src MAC, EtherType) |
 | `RawIp`    | IP header directly (no link-layer header) |
 | `LinuxSll` | 16-byte Linux SLL header |
+| `BsdLoopback` | 4-byte address family in the byte order of the capturing system, then the IP header |
 
 ## Error handling
 

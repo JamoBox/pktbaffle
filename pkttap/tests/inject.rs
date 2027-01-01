@@ -11,6 +11,8 @@
 //!     still exercises everything above. Loopback keeps the injected traffic
 //!     inside the machine.
 
+mod common;
+
 use pkttap::Injector;
 
 // ── API surface (no privileges required) ──────────────────────────────────────
@@ -252,6 +254,8 @@ mod live_windows {
 
     use pkttap::{Capture, Injector};
 
+    use crate::common;
+
     /// A DLT_NULL frame — the Npcap loopback adapter's link layer: a 4-byte
     /// host-order address family (AF_INET = 2), then an IPv4/UDP packet from
     /// 127.0.0.1 to 127.0.0.1:45872 carrying `payload`. The IP identification
@@ -292,12 +296,7 @@ mod live_windows {
     /// would mutate memory behind `send`'s `&[u8]`.
     #[test]
     fn loopback_roundtrip_leaves_caller_buffer_untouched() {
-        let lo = pkttap::interfaces().ok().and_then(|names| {
-            names
-                .into_iter()
-                .find(|n| n.to_lowercase().contains("loopback"))
-        });
-        let Some(lo) = lo else {
+        let Ok(lo) = common::loopback() else {
             eprintln!("skipping live injection test: no Npcap loopback adapter");
             return;
         };

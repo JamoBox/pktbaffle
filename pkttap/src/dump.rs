@@ -15,6 +15,7 @@ use pcap_file::pcapng::blocks::interface_description::{
     InterfaceDescriptionBlock, InterfaceDescriptionOption,
 };
 use pcap_file::pcapng::{Block, PcapNgWriter};
+use pcap_file::Endianness;
 
 use crate::codec::link_type_to_datalink;
 use crate::error::{Error, Result};
@@ -203,6 +204,9 @@ impl DumpBuilder {
             "pcap" => {
                 let header = PcapHeader {
                     datalink,
+                    // libpcap expects the address family of BSD loopback packets,
+                    // which is in host byte order, in that of the file.
+                    endianness: Endianness::native(),
                     ..Default::default()
                 };
                 let w = PcapWriter::with_header(File::create(&self.path)?, header)?;

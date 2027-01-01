@@ -4,6 +4,8 @@
 //! Ethernet header. The tests skip themselves, with a note, where loopback can't
 //! be captured. With `PKTTAP_REQUIRE_LIVE` set, as in CI on macOS, they fail.
 
+mod common;
+
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
@@ -17,13 +19,8 @@ const LINK_TYPE: LinkType = if cfg!(target_os = "linux") {
 
 /// Open a capture on the loopback interface, or `None` to skip the test.
 fn open(filter: &str) -> Option<Capture> {
-    let lo = pkttap::interfaces().and_then(|names| {
-        let lo = names
-            .into_iter()
-            .find(|n| ["lo", "lo0"].contains(&n.as_str()) || n.to_lowercase().contains("loopback"));
-        lo.ok_or(pkttap::Error::Platform("no loopback interface".into()))
-    });
-    let cap = lo.and_then(|lo| Capture::live(&lo).filter(filter).nonblocking(true).open());
+    let cap = common::loopback()
+        .and_then(|lo| Capture::live(&lo).filter(filter).nonblocking(true).open());
     match cap {
         Ok(cap) => Some(cap),
         Err(e) if std::env::var_os("PKTTAP_REQUIRE_LIVE").is_none() => {

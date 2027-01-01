@@ -78,12 +78,7 @@ fn nonblocking_flag_ignored_for_file_capture() {
 fn nonblocking_windows_loopback_returns_none_when_idle() {
     use std::time::{Duration, Instant};
 
-    let lo = pkttap::interfaces().ok().and_then(|names| {
-        names
-            .into_iter()
-            .find(|n| n.to_lowercase().contains("loopback"))
-    });
-    let Some(lo) = lo else {
+    let Ok(lo) = common::loopback() else {
         eprintln!("skipping: no Npcap loopback adapter");
         return;
     };
@@ -139,12 +134,7 @@ fn nonblocking_windows_loopback_inject_and_receive_single_threaded() {
     use pkttap::Injector;
     use std::time::{Duration, Instant};
 
-    let lo = pkttap::interfaces().ok().and_then(|names| {
-        names
-            .into_iter()
-            .find(|n| n.to_lowercase().contains("loopback"))
-    });
-    let Some(lo) = lo else {
+    let Ok(lo) = common::loopback() else {
         eprintln!("skipping live injection test: no Npcap loopback adapter");
         return;
     };
