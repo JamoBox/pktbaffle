@@ -28,8 +28,8 @@
 //! # Differences from libpcap
 //!
 //! Listed in the README, under "Differences from libpcap".
-//! `readme_lists_real_differences` checks the filters there, so a change to one
-//! of them has to update the list.
+//! `readme_lists_real_differences` in `tests/readme_examples.rs` checks the
+//! filters there, so a change to one of them has to update the list.
 
 #[cfg(feature = "vm")]
 mod common;
@@ -49,35 +49,6 @@ fn compiles(filters: &[&str]) {
 
 fn try_eth(filter: &str) -> Result<pktbaffle::Program, pktbaffle::Error> {
     compile(filter, LinkType::Ethernet, Target::Classic)
-}
-
-/// The filters in the first column of the README table under `heading`.
-fn readme_filters(heading: &str) -> Vec<&'static str> {
-    let (_, section) = include_str!("../README.md")
-        .split_once(&format!("\n### {heading}\n"))
-        .unwrap_or_else(|| panic!("no section {heading:?} in the README"));
-    section
-        .lines()
-        .take_while(|line| !line.starts_with('#'))
-        .filter_map(|line| line.strip_prefix("| `"))
-        .flat_map(|row| {
-            let (cell, _) = row.split_once("` |").expect("a first column of filters");
-            cell.split("`, `")
-        })
-        .collect()
-}
-
-#[test]
-fn readme_lists_real_differences() {
-    let accepted = readme_filters("Accepted here, rejected by libpcap");
-    assert!(!accepted.is_empty());
-    compiles(&accepted);
-
-    let rejected = readme_filters("Rejected here, accepted by libpcap");
-    assert!(!rejected.is_empty());
-    for f in rejected {
-        assert!(try_eth(f).is_err(), "{f:?} compiles; update the README");
-    }
 }
 
 // ── Syntax parity: host primitives ───────────────────────────────────────────
@@ -217,7 +188,7 @@ fn protocol_keywords() {
 
 /// All but the DECnet, IS-IS, Geneve and LLC type ones, and `mpls and llc`, which
 /// compiles but never matches, are errors in libpcap
-/// 1.10.3 too; those are the known gaps above (#176).
+/// 1.10.3 too; the README lists those differences (#176).
 #[test]
 fn link_protocol_keywords_rejected() {
     for (filter, why) in [

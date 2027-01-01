@@ -912,7 +912,7 @@ Do not use these in filters you share with `tcpdump`.
 |--------|--------------|--------|
 | `ip proto tcp`, `ip6 proto icmp6`, `ip protochain tcp`, `ether proto ip`, `iso proto isis` | The same as with a backslash (`ip proto \tcp`), which libpcap needs before a keyword. Not after plain `proto`, or in a parenthesised list. See [Protocols](#protocols) | Deliberate |
 | `ip proto Gre` | `ip proto gre`: protocol names work in any mix of cases. libpcap knows only the spellings in `/etc/protocols` | Deliberate |
-| `portrange 0x50-0x60` | `portrange 80-96`. libpcap takes only decimal numbers and names in a range | Deliberate |
+| `portrange 0x50-0x60` | `portrange 80-96`. libpcap takes only decimal numbers and names in a range. If only the second number is hex, it [matches other ports](#different-results) | Deliberate |
 | `portrange 80 - 90` | `portrange 80-90`. libpcap needs a range to be one word | Deliberate |
 | `ip[10-2] = 0`, `len-14 > 100`, `64-ip[8] = 3` | Subtraction. libpcap needs spaces around the `-` | Deliberate |
 
@@ -920,10 +920,12 @@ Do not use these in filters you share with `tcpdump`.
 
 | Filter | Instead | Status |
 |--------|---------|--------|
-| `host localhost`, `net loopback`, `ether host localhost` | Use addresses. libpcap looks names up in DNS and system files when it compiles the filter; pktbaffle does no I/O | Deliberate |
+| `host localhost`, `net loopback`, `ether host localhost` | Use addresses. libpcap accepts a name that it finds in DNS or, for the last two, usually `/etc/networks` and `/etc/ethers`; pktbaffle does no I/O | Deliberate |
+| `port \80`, `host \10.0.0.1` | Leave out the backslash, which is only for names | Deliberate |
 | `ip proto 256`, `ether proto 65536`, `isis proto 256` | A number too large for its field is an error. In libpcap such a filter compiles and matches nothing | Deliberate |
 | `decnet host 64.1`, `decnet host 10.1024`, `decnet host 10.1.2` | Not an area up to 63 and a node up to 1023, so an error. libpcap drops the excess and matches another address | Deliberate |
-| `portrange 80-90-100` | An error. libpcap ignores the `-100` | Deliberate |
+| `decnet net 10.1/16` | An error. libpcap ignores the `/16` | Deliberate |
+| `portrange 80-90-100`, `portrange 80-90x` | An error. libpcap ignores what follows the second number | Deliberate |
 | `inbound`, `outbound` | On Ethernet and raw IP they need `codegen::compile_linux_live`, as only a live Linux socket knows the direction. libpcap compiles them for any handle on Linux. See [Packet direction](#packet-direction) | Deliberate |
 | `geneve`, `geneve 100` | `udp dst port 6081` matches the outer packets ([#196](https://github.com/JamoBox/pktbaffle/issues/196)) | Gap |
 | `vlan (5)`, `mpls (5)`, `pppoes (5)` | Leave out the parentheses | Gap |
@@ -935,7 +937,7 @@ Also:
 
 - **Link types** (gap): only the three [above](#link-types), so the keywords for 802.11, ATM, SS7 and `pflog` are errors, as they are in libpcap on these link types.
 - **`gateway`** (deliberate): needs name lookups too. libpcap builds with IPv6 support, which are the usual ones, reject it as well.
-- **Long programs** (deliberate): a classic program over 4096 instructions is a `CodegenError`. libpcap returns it, and it then fails to attach.
+- **Long programs** (deliberate): a classic program over 4096 instructions is a `CodegenError`. libpcap's `pcap_compile` returns it, and `pcap_setfilter` then fails. See [Classic BPF](#classic-bpf-targetclassic).
 
 ### Different results
 
@@ -943,8 +945,9 @@ Also:
 |------|-----------|---------|--------|
 | Service and protocol names, as in `port http` and `ip proto gre` | Built-in copies of Debian's lists, so a filter means the same on every machine | Reads `/etc/services` and `/etc/protocols` | Deliberate |
 | `protochain` with more than 8 headers to look past | Not found | No limit, but the Linux kernel refuses the loop it uses | Deliberate |
-| `protochain` past an AH, or a fragment header whose reserved byte is not 0 | Finds the protocol | Reads the next header from the wrong place | Deliberate |
-| `isis`, `esis` and `clnp` on `LinkType::LinuxSll` | Match | Never match: reads the wrong byte | Deliberate |
+| `protochain` past an AH, or a fragment header whose reserved byte is not 0, and then another header | Finds the protocol | Reads the header after it from the wrong place. A protocol directly after the AH or fragment header is found | Deliberate |
+| `portrange 80-0x5a` | `portrange 80-90` | `portrange 0-80`: it reads the second number only up to the `x` | Deliberate |
+| `isis`, `esis`, `clnp`, `iso proto N`, `isis proto N` and the IS-IS types (`l1`, `l2`, `iih`, `lsp`, `snp`, `csnp`, `psnp`) on `LinkType::LinuxSll` | Match | Never match: reads the wrong byte | Deliberate |
 | `pppoes and inbound` on `LinkType::LinuxSll` | Reads the direction from the cooked header | Reads another field | Deliberate |
 | `host 10.0.0.1 or ip host (10.0.0.1 or 10.0.0.2)` | Matches packets from 10.0.0.2 | Misses them: its optimiser drops that check (`tcpdump -O` matches them) | Deliberate |
 | Filters that no packet can match | "expression rejects all packets" | The same error, but each finds a few that the other compiles | Not deliberate |
@@ -954,15 +957,12 @@ Also:
 
 ## Limitations
 
-For filters that libpcap treats differently, see [Differences from libpcap](#differences-from-libpcap).
+For unsupported keywords, and other filters that libpcap treats differently, see [Differences from libpcap](#differences-from-libpcap).
 
 - **Repeated checks** — most repeated protocol checks and packet loads are eliminated, but generated programs are not always minimal.
 - **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
-- **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression; classic BPF has 16 slots. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
 - **Byte-access arithmetic** — `%` with a packet field or `len` is a `CodegenError`, unlike in libpcap.
-- **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
-- **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets), LLC types (`llc rr`), DECnet addresses (`decnet host 10.1`), IS-IS PDU types (`isis proto N`, `l1`, `iih`, ...) and `gateway` are a `ParseError`. So is any other libpcap keyword not in this document, such as `length`, `wlan`, `fddi`, `ppp` and those for ATM, SS7 and 802.11 fields.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does. `protochain N` looks past up to 8 headers.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 
