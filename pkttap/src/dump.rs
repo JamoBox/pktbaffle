@@ -188,6 +188,7 @@ impl DumpBuilder {
                 "Dump::open requires a link type — call .link_type() on the builder".into(),
             )
         })?;
+        let datalink = link_type_to_datalink(lt)?;
 
         let ext = self
             .path
@@ -201,7 +202,7 @@ impl DumpBuilder {
         let inner = match ext.as_str() {
             "pcap" => {
                 let header = PcapHeader {
-                    datalink: link_type_to_datalink(lt),
+                    datalink,
                     ..Default::default()
                 };
                 let w = PcapWriter::with_header(File::create(&self.path)?, header)?;
@@ -210,7 +211,7 @@ impl DumpBuilder {
             "pcapng" => {
                 let mut w = PcapNgWriter::new(File::create(&self.path)?)?;
                 w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
-                    linktype: link_type_to_datalink(lt),
+                    linktype: datalink,
                     snaplen: 65535,
                     // `pcap-file` writes nanoseconds; the default is microseconds.
                     options: vec![InterfaceDescriptionOption::IfTsResol(9)],

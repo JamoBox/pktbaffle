@@ -324,7 +324,7 @@ while let Some(pkt) = cap.next()? {
         println!("packet was truncated");
     }
 
-    // Link type (Ethernet, RawIp, or LinuxSll)
+    // Link type (Ethernet, RawIp, LinuxSll or BsdLoopback)
     println!("{:?}", pkt.link_type());
 
     // To retain this packet beyond the current iteration, take ownership:
@@ -383,7 +383,7 @@ match Capture::live("eth0").open() {
 |---------|----------------|
 | `Error::PermissionDenied` | Insufficient privileges for live capture on Linux (macOS and Windows give `Error::Platform`), or for a file |
 | `Error::Filter(pktbaffle::Error)` | Filter expression is invalid |
-| `Error::Platform(String)` | Interface not found, Npcap not installed, filter on a file with an unsupported link type, etc. |
+| `Error::Platform(String)` | Interface not found, Npcap not installed, filter string on a file or interface with an unsupported link type, etc. |
 | `Error::Io(std::io::Error)` | A file can't be opened or created, or any other error from the operating system |
 | `Error::Pcap(pcap_file::PcapError)` | Malformed pcap or pcapng file, a packet that the format can't hold, or a failure to read or write an open file, such as a full disk |
 

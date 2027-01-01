@@ -12,6 +12,10 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
+use pcap_file::DataLink;
+use pktbaffle::bpf::Program;
+
+use crate::codec::link_type_or_ethernet;
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
 use crate::stats::CaptureStats;
@@ -40,13 +44,6 @@ struct BpfStat {
     bs_drop: u32,
 }
 
-/// The link type to compile a filter for before the device is open.
-/// [`device_link_type`] is authoritative. Always Ethernet: DLT_NULL (loopback)
-/// is not yet supported in pktbaffle codegen.
-pub fn query_link_type(_iface: &str) -> Result<LinkType> {
-    Ok(LinkType::Ethernet)
-}
-
 #[repr(C)]
 struct BpfProgram {
     bf_len: u32,
@@ -73,9 +70,10 @@ pub struct MacosLive {
 }
 
 impl MacosLive {
+    /// `filter` gives the program for the link type of the device.
     pub fn open(
         iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
+        filter: impl FnOnce(DataLink) -> Result<Option<Program>>,
         snaplen: u32,
         promiscuous: bool,
         // macOS BPF embeds kernel timestamps in bpf_hdr; hardware timestamps
@@ -100,7 +98,7 @@ impl MacosLive {
         }
 
         bind_interface(&fd, iface)?;
-        let link_type = device_link_type(&fd);
+        let datalink = device_datalink(&fd)?;
 
         // Enable promiscuous mode
         if promiscuous {
@@ -108,7 +106,7 @@ impl MacosLive {
         }
 
         // Attach BPF filter
-        if let Some(prog) = filter {
+        if let Some(prog) = filter(datalink)? {
             set_filter(&fd, prog.instructions())?;
         }
 
@@ -123,7 +121,7 @@ impl MacosLive {
             buf_filled: 0,
             buf_pos: 0,
             snaplen: snaplen as usize,
-            link_type,
+            link_type: link_type_or_ethernet(datalink),
         })
     }
 
@@ -281,7 +279,7 @@ impl MacosInjector {
             &[pktbaffle::bpf::Insn::ret_k(pktbaffle::bpf::BPF_DROP)],
         )?;
 
-        let link_type = device_link_type(&fd);
+        let link_type = link_type_or_ethernet(device_datalink(&fd)?);
         Ok(Self { fd, link_type })
     }
 
@@ -321,15 +319,10 @@ fn bind_interface(fd: &OwnedFd, iface: &str) -> Result<()> {
 }
 
 /// Query the attached interface's data link type from the kernel (BIOCGDLT).
-/// This is authoritative, unlike the pre-open estimate in `query_link_type`.
-fn device_link_type(fd: &OwnedFd) -> LinkType {
+fn device_datalink(fd: &OwnedFd) -> Result<DataLink> {
     let mut dlt: libc::c_uint = 0;
-    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), BIOCGDLT, &mut dlt) };
-    if rc >= 0 {
-        super::dlt_to_link_type(dlt)
-    } else {
-        LinkType::Ethernet
-    }
+    super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCGDLT, &mut dlt) })?;
+    Ok(super::dlt_to_datalink(dlt))
 }
 
 /// Install a cBPF read filter on a BPF device (BIOCSETF).

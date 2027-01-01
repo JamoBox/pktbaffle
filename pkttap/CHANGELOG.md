@@ -17,9 +17,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`CaptureBuilder::netmask` and `FanoutGroup::netmask`**
   ([#159](https://github.com/JamoBox/pktbaffle/issues/159)) give the IPv4 netmask
   that `ip broadcast` in a filter string needs, as in libpcap.
+- **`LinkType::BsdLoopback`** (#315), in live captures, files and `Dump`.
 
 ### Changed
 
+- **Breaking: `LinkType` is `#[non_exhaustive]`** (#315). A `match` on it needs a
+  `_` arm.
+- **Breaking: a filter string on an interface with an unsupported link type is an
+  error** (#315), as for files, e.g. Wi-Fi in monitor mode. Such captures were
+  filtered as Ethernet, or on Linux as raw IP. Without a filter they still work,
+  and `link_type()` is now `Ethernet` for them on Linux too.
 - **Breaking: some filter strings that libpcap rejects are now errors**
   ([#179](https://github.com/JamoBox/pktbaffle/issues/179)) when opening the
   capture: primitives side by side, such as `host 10.0.0.1 port 80`
@@ -36,6 +43,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Filters work on loopback on macOS (`lo0`) and Windows** (#315). They were
+  compiled for Ethernet, so they looked at the wrong bytes. `link_type()` is now
+  `BsdLoopback` there and not `Ethernet`, and `Dump` labels files accordingly. On
+  macOS this also fixes filters on tunnels, such as `utun0`, and on both systems
+  those on raw IP interfaces.
+- **Opening a capture on Windows lists the devices once** (#99) and opens one
+  handle. It did both twice.
 - **`Dump` and `dump_packets` leave the file alone if its extension is not
   supported** (#310). They returned an error, but had already emptied an existing
   file or created an empty one.

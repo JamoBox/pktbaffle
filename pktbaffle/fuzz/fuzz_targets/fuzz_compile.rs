@@ -13,8 +13,13 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    // Exercise all three link types and both targets — none may panic.
-    for &link in &[LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+    // Exercise all link types and both targets — none may panic.
+    for &link in &[
+        LinkType::Ethernet,
+        LinkType::RawIp,
+        LinkType::LinuxSll,
+        LinkType::BsdLoopback,
+    ] {
         let _ = compile(s, link, Target::Classic);
         let _ = compile(s, link, Target::Extended);
     }

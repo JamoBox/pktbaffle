@@ -29,7 +29,7 @@ use pktbaffle::ast::Expr;
 use pktbaffle::bpf::Program;
 
 use crate::capture::{parse_filter, FilterSpec};
-use crate::codec::datalink_to_link_type;
+use crate::codec::{filter_link_type, link_type_or_ethernet};
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
 
@@ -61,18 +61,14 @@ enum Filter {
 }
 
 impl Filter {
-    /// `None` for a blank string: it matches every packet, so it needs no
-    /// program and works on link types we can't compile for (#168).
+    /// `None` for a blank string, which needs no program.
     fn new(spec: FilterSpec, netmask: Option<Ipv4Addr>) -> Result<Option<Self>> {
         Ok(match spec {
             FilterSpec::Program(p) => Some(Filter::Program(p)),
-            FilterSpec::String(s) => {
-                let expr = parse_filter(&s, netmask)?;
-                (expr != pktbaffle::parse("")?).then(|| Filter::Expr {
-                    expr,
-                    programs: Vec::new(),
-                })
-            }
+            FilterSpec::String(s) => parse_filter(&s, netmask)?.map(|expr| Filter::Expr {
+                expr,
+                programs: Vec::new(),
+            }),
         })
     }
 
@@ -85,12 +81,7 @@ impl Filter {
         let i = match programs.iter().position(|(dl, _)| *dl == datalink) {
             Some(i) => i,
             None => {
-                let link_type = datalink_to_link_type(datalink).ok_or_else(|| {
-                    Error::Platform(format!(
-                        "filters do not support link type {} ({datalink:?})",
-                        u32::from(datalink)
-                    ))
-                })?;
+                let link_type = filter_link_type(datalink)?;
                 programs.push((datalink, pktbaffle::codegen::compile(expr, link_type)?));
                 programs.len() - 1
             }
@@ -141,7 +132,7 @@ impl FileCapture {
         Ok(Self {
             inner,
             filter,
-            link_type: link_type_or_ethernet(datalink),
+            link_type: datalink.map_or(LinkType::Ethernet, link_type_or_ethernet),
             scratch: Vec::new(),
         })
     }
@@ -177,18 +168,10 @@ impl FileCapture {
                 meta.ts.as_secs(),
                 meta.ts.subsec_nanos(),
                 meta.orig_len,
-                link_type_or_ethernet(Some(meta.datalink)),
+                link_type_or_ethernet(meta.datalink),
             )));
         }
     }
-}
-
-/// The link type to report. `LinkType` has no value for one we don't support, so
-/// that is `Ethernet`; filters use [`Filter::program`], which returns an error.
-fn link_type_or_ethernet(datalink: Option<DataLink>) -> LinkType {
-    datalink
-        .and_then(datalink_to_link_type)
-        .unwrap_or(LinkType::Ethernet)
 }
 
 /// Read up to the first Interface Description Block and return its link type, or

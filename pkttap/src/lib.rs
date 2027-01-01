@@ -119,9 +119,9 @@
 //! On Windows these are adapter descriptions. Names from the Windows settings, such
 //! as `Wi-Fi`, are not found.
 //!
-//! Don't use filter strings on loopback on macOS (`lo0`) or Windows. Its packets
-//! don't start with an Ethernet header, but pkttap treats them as if they did, so
-//! filters look at the wrong bytes. See [Platforms].
+//! Packets start with an Ethernet header on loopback on Linux, but not on macOS
+//! (`lo0`) and Windows: there the link type is [`LinkType::BsdLoopback`]. Filter
+//! strings work on both.
 //!
 //! No C library is needed to build on any of them. On Windows, Npcap is loaded when
 //! it is first used, and without it the calls that need it return an error.

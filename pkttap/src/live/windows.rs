@@ -17,7 +17,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use libloading::Library;
+use pcap_file::DataLink;
+use pktbaffle::bpf::Program;
 
+use crate::codec::link_type_or_ethernet;
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
 use crate::stats::CaptureStats;
@@ -234,8 +237,8 @@ impl Handle {
         Ok(Self { lib, raw })
     }
 
-    fn link_type(&self) -> LinkType {
-        super::dlt_to_link_type(unsafe { (self.lib.pcap_datalink)(self.raw) } as u32)
+    fn datalink(&self) -> DataLink {
+        super::dlt_to_datalink(unsafe { (self.lib.pcap_datalink)(self.raw) } as u32)
     }
 
     /// Install a cBPF filter.
@@ -276,9 +279,10 @@ pub struct WindowsLive {
 }
 
 impl WindowsLive {
+    /// `filter` gives the program for the link type of the device.
     pub fn open(
         iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
+        filter: impl FnOnce(DataLink) -> Result<Option<Program>>,
         snaplen: u32,
         promiscuous: bool,
         // Windows Npcap embeds timestamps in PcapPkthdr; NIC hardware timestamps
@@ -288,12 +292,13 @@ impl WindowsLive {
     ) -> Result<Self> {
         let timeout = buffer_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
         let handle = Handle::open(iface, snaplen, promiscuous, timeout)?;
-        if let Some(prog) = filter {
+        let datalink = handle.datalink();
+        if let Some(prog) = filter(datalink)? {
             handle.set_filter(prog.instructions())?;
         }
 
         Ok(Self {
-            link_type: handle.link_type(),
+            link_type: link_type_or_ethernet(datalink),
             handle,
             snaplen: snaplen as usize,
             nonblocking: AtomicBool::new(false),
@@ -405,7 +410,7 @@ impl WindowsInjector {
         let handle = Handle::open(iface, 65535, false, DEFAULT_READ_TIMEOUT)?;
         handle.set_filter(&[pktbaffle::bpf::Insn::ret_k(pktbaffle::bpf::BPF_DROP)])?;
         Ok(Self {
-            link_type: handle.link_type(),
+            link_type: link_type_or_ethernet(handle.datalink()),
             tx: std::sync::Mutex::new(Tx {
                 handle,
                 buf: Vec::new(),
@@ -434,11 +439,6 @@ impl WindowsInjector {
         }
         Ok(frame.len())
     }
-}
-
-/// Query the link type by opening a temporary capture handle and reading the DLT.
-pub fn query_link_type(iface: &str) -> Result<LinkType> {
-    Ok(Handle::open(iface, 65535, false, DEFAULT_READ_TIMEOUT)?.link_type())
 }
 
 /// List available network interfaces by their friendly names.

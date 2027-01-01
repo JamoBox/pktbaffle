@@ -12,7 +12,7 @@ use std::net::Ipv4Addr;
 
 use crate::capture::{compile_live_filter, Capture, FilterSpec};
 use crate::error::{Error, Result};
-use crate::live::{query_link_type, Live};
+use crate::live::Live;
 use crate::ring::RingConfig;
 use crate::timestamp::TimestampMode;
 
@@ -212,15 +212,13 @@ impl FanoutGroup {
             ));
         }
 
-        let link_type = query_link_type(&self.iface)?;
-        let prog = compile_live_filter(self.filter, self.netmask, link_type)?;
         let mode = self.mode.kernel_value();
 
         let mut captures = Vec::with_capacity(n);
         for _ in 0..n {
             let live = Live::open(
                 &self.iface,
-                prog.as_ref(),
+                |datalink| compile_live_filter(self.filter.as_ref(), self.netmask, datalink),
                 self.snaplen,
                 self.promiscuous,
                 self.timestamp_mode,

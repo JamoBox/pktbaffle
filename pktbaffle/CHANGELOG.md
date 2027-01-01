@@ -62,9 +62,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`ppp`, `slip`, `fddi`, `tr` and `wlan`** (#197) are other words for `ether`,
   like `link`: `ppp[0] = 1`, `wlan host 00:11:22:33:44:55`.
 - **`ebpf::Insn::sub64_reg`**, next to `add64_reg`.
+- **`LinkType::BsdLoopback`** (#315) for `DLT_NULL` captures: loopback on macOS and
+  Npcap's loopback adapter on Windows. It works for either byte order and every
+  system's number for IPv6.
 
 ### Changed
 
+- **Breaking: `LinkType` is `#[non_exhaustive]`** (#315), so that adding a link type
+  is no longer a breaking change. A `match` on it in another crate needs a `_` arm.
 - **Breaking: primitives side by side are an error** (#179), as in libpcap. They
   meant `and`, so `port 80 port 443` and a forgotten `or` compiled to something
   else than intended. Write `host 10.0.0.1 and port 80`, not
