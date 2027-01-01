@@ -57,13 +57,18 @@ enum Filter {
 }
 
 impl Filter {
-    fn new(spec: FilterSpec) -> Result<Self> {
+    /// `None` for a blank string: it matches every packet, so it needs no
+    /// program and works on link types we can't compile for (#168).
+    fn new(spec: FilterSpec) -> Result<Option<Self>> {
         Ok(match spec {
-            FilterSpec::Program(p) => Filter::Program(p),
-            FilterSpec::String(s) => Filter::Expr {
-                expr: pktbaffle::parse(&s)?,
-                programs: Vec::new(),
-            },
+            FilterSpec::Program(p) => Some(Filter::Program(p)),
+            FilterSpec::String(s) => {
+                let expr = pktbaffle::parse(&s)?;
+                (expr != pktbaffle::parse("")?).then(|| Filter::Expr {
+                    expr,
+                    programs: Vec::new(),
+                })
+            }
         })
     }
 
@@ -117,7 +122,7 @@ impl FileCapture {
             let datalink = pcap.header().datalink;
             (Inner::Pcap(pcap), Some(datalink))
         };
-        let mut filter = filter.map(Filter::new).transpose()?;
+        let mut filter = filter.map(Filter::new).transpose()?.flatten();
         if let (Some(filter), Some(datalink)) = (&mut filter, datalink) {
             // Report a filter that can't be compiled now, not at the first packet.
             filter.program(datalink)?;

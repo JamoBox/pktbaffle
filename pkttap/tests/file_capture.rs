@@ -324,6 +324,22 @@ fn pcapng_filter_with_mixed_link_types() {
     assert_eq!(matching(tmp.path(), "tcp port 80"), want);
 }
 
+/// A blank filter needs no program, so any link type will do, as in libpcap
+/// 1.10.3 (#168).
+#[test]
+fn blank_filter_works_on_unsupported_link_types() {
+    let pkt: &[u8] = &[0; 20];
+    let pcap = common::temp_file(&common::pcap_bytes(LINUX_SLL2.into(), &[pkt]));
+    let pcapng = common::temp_file(&common::pcapng_bytes(
+        &[ETHERNET, LINUX_SLL2],
+        &[(0, pkt), (1, pkt)],
+    ));
+    for filter in ["", " \t\n"] {
+        assert_eq!(matching(pcap.path(), filter), [pkt], "{filter:?}");
+        assert_eq!(matching(pcapng.path(), filter), [pkt, pkt], "{filter:?}");
+    }
+}
+
 /// Interface numbers start again in each section, e.g. in concatenated files.
 #[test]
 fn pcapng_interfaces_are_per_section() {
