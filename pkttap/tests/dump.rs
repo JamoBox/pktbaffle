@@ -38,6 +38,24 @@ fn dump_open_errors_on_unknown_extension() {
     );
 }
 
+#[test]
+fn dump_open_unknown_extension_leaves_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["existing.xyz", "existing"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"precious").unwrap();
+        assert!(pkttap::dump_packets(&path, &[], LinkType::Ethernet).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+    }
+
+    let missing = dir.path().join("missing.xyz");
+    assert!(pkttap::dump_packets(&missing, &[], LinkType::Ethernet).is_err());
+    assert!(
+        !missing.exists(),
+        "a failed open should not create the file"
+    );
+}
+
 // ── pcap roundtrips ───────────────────────────────────────────────────────────
 
 #[test]

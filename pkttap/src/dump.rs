@@ -105,7 +105,7 @@ impl DumpBuilder {
     /// Open the file and write the format header.
     ///
     /// Errors if `link_type` was not set, or if the file extension is not
-    /// `.pcap` or `.pcapng`.
+    /// `.pcap` or `.pcapng`. In both cases no file is created or overwritten.
     pub fn open(self) -> Result<Dump> {
         let lt = self.link_type.ok_or_else(|| {
             Error::Platform(
@@ -120,19 +120,19 @@ impl DumpBuilder {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let file = File::create(&self.path)?;
-
+        // Each arm creates the file itself, so that an unknown extension leaves an
+        // existing file alone.
         let inner = match ext.as_str() {
             "pcap" => {
                 let header = PcapHeader {
                     datalink: link_type_to_datalink(lt),
                     ..Default::default()
                 };
-                let w = PcapWriter::with_header(file, header)?;
+                let w = PcapWriter::with_header(File::create(&self.path)?, header)?;
                 Inner::Pcap(w)
             }
             "pcapng" => {
-                let mut w = PcapNgWriter::new(file)?;
+                let mut w = PcapNgWriter::new(File::create(&self.path)?)?;
                 w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
                     linktype: link_type_to_datalink(lt),
                     snaplen: 65535,

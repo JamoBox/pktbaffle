@@ -30,6 +30,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`Dump` and `dump_packets` leave the file alone if its extension is not
+  supported** (#310). They returned an error, but had already emptied an existing
+  file or created an empty one.
 - **An empty or blank filter string captures every packet** (#168), as in
   libpcap, including from files with an unsupported link type. `open` returned a
   parse error.
