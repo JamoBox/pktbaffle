@@ -74,6 +74,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without `ether`), `vlan` and `mpls`. They read other fields of the cooked
   header, so they missed what they should match and `ether dst` could match
   anything. They are now an `Err(CodegenError)`; `pppoes and mpls` still works.
+- **Breaking: every public `ast` enum is `#[non_exhaustive]`** (#218). `Dir`,
+  `AddrType`, `Proto`, `AccessSize` and `Layer` were not, so a `match` on them
+  outside the crate now needs a wildcard arm.
 - **Documentation of what the kernel accepts.** Extended programs for filters on
   ports, transport-header fields or `len` need `CAP_PERFMON` to load (#216), and
   their length is not checked against the kernel's limits (#237).

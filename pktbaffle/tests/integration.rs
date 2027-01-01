@@ -2645,3 +2645,16 @@ fn byte_access_parses_as_header_checks_and_access() {
         assert!(pktbaffle::parse(filter).is_err(), "{filter}");
     }
 }
+
+/// The changelog says that every public `ast` enum is `#[non_exhaustive]` (#218).
+#[test]
+fn ast_enums_are_non_exhaustive() {
+    let lines: Vec<&str> = include_str!("../src/ast.rs").lines().collect();
+    let enums: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("pub enum "))
+        .collect();
+    assert!(!enums.is_empty());
+    for i in enums {
+        assert_eq!(lines[i - 1], "#[non_exhaustive]", "{}", lines[i]);
+    }
+}
