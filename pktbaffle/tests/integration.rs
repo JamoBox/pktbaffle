@@ -2685,6 +2685,21 @@ fn link_protocol_keywords_are_their_numbers() {
         ("link multicast", "ether multicast"),
         ("link proto 0x800", "ether proto 0x800"),
         ("link[0] & 1 != 0", "ether[0] & 1 != 0"),
+        // So are the rest of libpcap's words for it (#197).
+        ("ppp[0] = 1", "ether[0] = 1"),
+        ("ip[0] = slip[1]", "ip[0] = ether[1]"),
+        ("fddi src 00:11:22:33:44:55", "ether src 00:11:22:33:44:55"),
+        ("tr multicast", "ether multicast"),
+        ("wlan proto 0x800", "ether proto 0x800"),
+        // LLC types and IS-IS PDU types (#297).
+        ("llc RR", "llc rr"),
+        ("iih", "isis proto 15 or isis proto 16 or isis proto 17"),
+        ("csnp", "is-is proto (24 or 25)"),
+        ("decnet host 10.1", "decnet src or dst host 10241"),
+        (
+            "decnet src 10.1 or 10.2",
+            "decnet src 10.1 or decnet src 10.2",
+        ),
         // A keyword does not inherit a qualifier.
         ("port 80 or stp", "port 80 or ether proto 0x42"),
         ("not stp", "not ether proto 0x42"),
@@ -2737,6 +2752,8 @@ fn every_numeric_field_is_bounded() {
         ("ip protochain", "IP protocol number", 0xff),
         ("protochain", "IP protocol number", 0xff),
         ("ether proto", "EtherType", 0xffff),
+        ("isis proto", "IS-IS PDU type", 0xff),
+        ("decnet host", "DECnet address", 0xffff),
         ("port", "port number", 0xffff),
         ("tcp dst port", "port number", 0xffff),
         ("portrange 1-", "port number", 0xffff),
