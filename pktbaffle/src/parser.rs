@@ -792,18 +792,14 @@ impl Parser<'_> {
 
             // ── protocols of the link-layer header ───────────────────────────
             Some(Token::LinkProto(name)) => {
-                use Token::*;
-                if let Some(Src | Dst | Host | Net | Port | PortRange | Proto | Protochain) =
-                    self.peek_tok(1)
-                {
-                    return Err(self.err(format!("'{name}' cannot be used as a qualifier")));
-                }
+                self.reject_as_qualifier(name)?;
                 match iso_proto_by_name(name) {
                     Some(_) => Ok(Primitive::IsoProto(self.parse_iso_proto()?)),
                     None => Ok(Primitive::EtherProto(self.parse_ethertype()?)),
                 }
             }
             Some(Token::Llc) => {
+                self.reject_as_qualifier("llc")?;
                 self.advance();
                 if let Some(Token::Ident(kind)) = self.cur_tok() {
                     return Err(self.err(format!("'llc {kind}': LLC types are not supported")));
@@ -1373,10 +1369,28 @@ impl Parser<'_> {
         Ok(n)
     }
 
+    /// Fail if `name`, the current keyword, is followed by what only a qualifier
+    /// can be: `stp host X` is not `stp and host X`.
+    fn reject_as_qualifier(&self, name: &str) -> Result<()> {
+        use Token::*;
+        if let Some(Src | Dst | Host | Net | Port | PortRange | Proto | Protochain) =
+            self.peek_tok(1)
+        {
+            return Err(self.err(format!("'{name}' cannot be used as a qualifier")));
+        }
+        Ok(())
+    }
+
     /// The operand of `proto`: a number or a name.
     fn parse_proto_id(&mut self) -> Result<u8> {
-        let Some(Token::Ident(name)) = self.cur_tok() else {
-            return self.parse_num("IP protocol number", u8::MAX);
+        let name = match self.cur_tok() {
+            Some(Token::Ident(name)) => name,
+            Some(Token::LinkProto(name)) if ip_proto_by_name(name).is_some() => {
+                return Err(self.err(format!(
+                    "'{name}' is a keyword; write '\\{name}' for the IP protocol"
+                )));
+            }
+            _ => return self.parse_num("IP protocol number", u8::MAX),
         };
         let n =
             ip_proto_by_name(name).ok_or_else(|| self.err(format!("unknown ip proto '{name}'")))?;

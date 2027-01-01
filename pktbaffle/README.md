@@ -859,6 +859,7 @@ Not every primitive exists for every link type. These are a `CodegenError` where
 |-----------|:---:|:---:|:---:|
 | `ether host` / `src` / `dst`, `[ether] broadcast`, `[ether] multicast` | ✓ | | |
 | `vlan`, `mpls` | ✓ | | |
+| `llc` | ✓ | | |
 | `inbound`, `outbound` ([elsewhere live only](#packet-direction)) | | | ✓ |
 
 The 20-byte SLL2 header (`DLT_LINUX_SLL2`), which newer versions of `tcpdump` write for `-i any` by default, is not supported.

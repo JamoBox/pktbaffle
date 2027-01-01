@@ -213,6 +213,9 @@ fn link_protocol_keywords_rejected() {
     for (filter, why) in [
         ("stp host 1.2.3.4", "'stp' cannot be used as a qualifier"),
         ("stp proto 6", "'stp' cannot be used as a qualifier"),
+        ("llc host 1.2.3.4", "'llc' cannot be used as a qualifier"),
+        ("llc proto 6", "'llc' cannot be used as a qualifier"),
+        ("proto isis", r"write '\isis'"),
         ("decnet host 10.1", "'decnet' cannot be used as a qualifier"),
         ("isis proto 1", "'isis' cannot be used as a qualifier"),
         ("port lat", ""),
