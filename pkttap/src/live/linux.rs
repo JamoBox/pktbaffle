@@ -45,8 +45,6 @@
 //! [`LinuxInjector`] is the transmit side: a separate, receive-nothing
 //! `AF_PACKET` socket that `send()`s frames out of the interface it is bound to.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use super::linux_ring::Ring;
@@ -634,10 +632,9 @@ fn iface_index(fd: libc::c_int, name: &str) -> Result<libc::c_int> {
 
 /// List network interfaces by reading /proc/net/dev.
 pub fn list_interfaces() -> Result<Vec<String>> {
-    let dev = BufReader::new(File::open("/proc/net/dev")?);
+    let content = std::fs::read_to_string("/proc/net/dev")?;
     let mut ifaces = Vec::new();
-    for line in dev.lines().skip(2) {
-        let line = line?;
+    for line in content.lines().skip(2) {
         let name = line.split(':').next().unwrap_or("").trim();
         if !name.is_empty() {
             ifaces.push(name.to_owned());
