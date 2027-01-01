@@ -41,9 +41,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `clnp`, `esis`, `isis` and `llc`. Also `iso proto`, `carp` (IP protocol 112,
   like `vrrp`), `link` as another word for `ether`, and the names
   `ether proto` lacked, such as `\ipx` and `\stp`. Unlike in libpcap 1.10.3,
-  `isis`, `esis` and `clnp` also work on `LinkType::LinuxSll`. `geneve` and LLC
-  types (`llc rr`) are still errors, which now say so. As `isis` is now a
-  keyword, `proto isis` needs a backslash, as in libpcap: `proto \isis`.
+  `isis`, `esis` and `clnp` also work on `LinkType::LinuxSll`. `geneve` is still
+  an error, which now says so. As `isis` is now a keyword, `proto isis` needs a
+  backslash, as in libpcap: `proto \isis`.
+- **LLC types, DECnet addresses and IS-IS PDU types** (#297), as in libpcap:
+  `llc rr`, `llc u` and the like; `decnet host 10.1`, also with `src` and `dst`;
+  `isis proto N`, `l1`, `l2`, `iih`, `lsp`, `snp`, `csnp` and `psnp`. Unlike in
+  libpcap 1.10.3, the IS-IS ones also work on `LinkType::LinuxSll`, and a DECnet
+  address out of range is an error.
+- **`ppp`, `slip`, `fddi`, `tr` and `wlan`** (#197) are other words for `ether`,
+  like `link`: `ppp[0] = 1`, `wlan host 00:11:22:33:44:55`.
 
 ### Changed
 

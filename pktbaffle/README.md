@@ -292,7 +292,7 @@ ether proto \arp                 # EtherType by name
 ether proto 0x42                 # 802.2 LLC frame with DSAP 0x42 (spanning tree)
 ```
 
-The names are `ip`, `ip6`, `arp`, `rarp`, `loopback` and those in the first table [below](#link-layer-protocols); see [Protocols](#protocols) for the backslash. `link` is another word for `ether`, as in `link host aa:bb:cc:dd:ee:ff`.
+The names are `ip`, `ip6`, `arp`, `rarp`, `loopback` and those in the first table [below](#link-layer-protocols); see [Protocols](#protocols) for the backslash. `link`, `ppp`, `slip`, `fddi`, `tr` and `wlan` are other words for `ether`, as in `link host aa:bb:cc:dd:ee:ff`. As in libpcap, they do not test what kind of link it is.
 
 `src` and `dst` apply to a MAC address only: `ether src broadcast` and `ether src proto 0x0800` are a `ParseError`, as in libpcap.
 
@@ -325,10 +325,32 @@ isis                      # iso proto 0x83; is-is is the same
 esis                      # iso proto 0x82; es-is is the same
 clnp                      # iso proto 0x81
 iso proto \isis           # by name: clnp, esis or isis
+isis proto 24             # IS-IS PDU type 24
+csnp                      # isis proto (24 or 25)
 llc                       # any frame with an 802.2 LLC header (LinkType::Ethernet only)
+llc rr                    # LLC frames of one type
+decnet host 10.1          # DECnet address: area 10, node 1
+decnet src 10.1           # source only; dst, and "src and dst", work too
 ```
 
-These work after `vlan` and, except for `llc`, after `pppoes`. libpcap 1.10.3 never matches `isis`, `esis` and `clnp` on `LinkType::LinuxSll`, because it reads the wrong byte; pktbaffle does match them.
+| Keyword | IS-IS PDU types | |
+|---------|-----------------|---|
+| `l1` | 15, 17, 18, 24, 26 | level 1, and point-to-point hellos |
+| `l2` | 16, 17, 20, 25, 27 | level 2, and point-to-point hellos |
+| `iih` | 15, 16, 17 | hellos |
+| `lsp` | 18, 20 | link-state PDUs |
+| `snp` | 24 to 27 | `csnp` or `psnp` |
+| `csnp`, `psnp` | 24 and 25, 26 and 27 | complete and partial sequence numbers PDUs |
+
+| `llc` type | Frames |
+|------------|--------|
+| `i`, `s`, `u` | any information, supervisory or unnumbered frame |
+| `rr`, `rnr`, `rej` | one type of supervisory frame |
+| `ui`, `ua`, `disc`, `dm`, `sabme`, `test`, `xid`, `frmr` | one type of unnumbered frame |
+
+A DECnet address has an area up to 63 and a node up to 1023. Anything higher is a `ParseError`; libpcap matches another address instead.
+
+These work after `vlan` and, except for `llc`, after `pppoes`. libpcap 1.10.3 never matches the OSI and IS-IS ones on `LinkType::LinuxSll`, because it reads the wrong byte; pktbaffle does match them.
 
 ### VLAN and MPLS
 
@@ -435,7 +457,7 @@ Compare arbitrary bytes within the packet, read with the `proto[offset:size]` sy
 
   | `proto` | Offset 0 | Matches only |
   |---------|----------|--------------|
-  | `ether`, `link` | start of the frame | any packet |
+  | `ether`, `link`, `ppp`, `slip`, `fddi`, `tr`, `wlan` | start of the frame | any packet |
   | `ip`, `ip6`, `arp`, `rarp`, `atalk`, `decnet`, `lat`, `mopdl`, `moprc`, `sca` | the network header | packets of that protocol |
   | `tcp`, `udp`, `icmp`, `igmp`, `igrp`, `pim`, `sctp`, `vrrp`, `carp` | the transport header | IPv4 packets of that protocol that are not later fragments |
   | `icmp6` | right after the IPv6 header | IPv6 packets with ICMPv6 directly after that header |
@@ -876,7 +898,7 @@ Not every primitive exists for every link type. These are a `CodegenError` where
 |-----------|:---:|:---:|:---:|
 | `ether host` / `src` / `dst`, `[ether] broadcast`, `[ether] multicast` | ✓ | | |
 | `vlan`, `mpls` | ✓ | | |
-| `llc` | ✓ | | |
+| `llc`, `llc rr`, ... | ✓ | | |
 | `inbound`, `outbound` ([elsewhere live only](#packet-direction)) | | | ✓ |
 
 The 20-byte SLL2 header (`DLT_LINUX_SLL2`), which newer versions of `tcpdump` write for `-i any` by default, is not supported.
@@ -893,7 +915,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression; classic BPF has 16 slots. Program length is not checked: the kernel verifier (6.6) loads an `or` list of 4000 IPv4 hosts and rejects one of 6000.
 - **Byte-access arithmetic** — `%` with a packet field or `len` is a `CodegenError`, unlike in libpcap.
 - **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
-- **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets), LLC types (`llc rr`), DECnet addresses (`decnet host 10.1`), IS-IS PDU types (`isis proto N`, `l1`, `iih`, ...) and `gateway` are a `ParseError`. So is any other libpcap keyword not in this document, such as `length`, `wlan`, `fddi`, `ppp` and those for ATM, SS7 and 802.11 fields.
+- **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets) and `gateway` are a `ParseError`. So is any other libpcap keyword not in this document, such as `length` and those for ATM, SS7 and 802.11 fields.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does. `protochain N` looks past up to 8 headers.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 

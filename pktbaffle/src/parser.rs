@@ -29,6 +29,7 @@
 use std::net::IpAddr;
 
 use crate::ast::*;
+use crate::codegen::ISIS;
 use crate::error::{Error, Result};
 use crate::lexer::{Spanned, Token};
 use crate::services;
@@ -220,6 +221,32 @@ fn all_of(checks: Vec<Primitive>, last: Primitive) -> Expr {
     all.fold(first, |l, r| Expr::And(Box::new(l), Box::new(r)))
 }
 
+/// `terms`, joined with `or`.
+fn any_of(terms: impl IntoIterator<Item = Expr>) -> Expr {
+    let any = terms
+        .into_iter()
+        .reduce(|l, r| Expr::Or(Box::new(l), Box::new(r)));
+    any.expect("at least one term")
+}
+
+/// The field at `offset` in the network-layer header, or its bits in `mask`,
+/// equals `value`.
+fn header_eq(offset: i32, size: AccessSize, mask: Option<u32>, value: u32) -> Primitive {
+    let mut left = vec![ArithTerm::Load(ByteLoad {
+        layer: Layer::Net,
+        offset,
+        size,
+    })];
+    if let Some(mask) = mask {
+        left.extend([ArithTerm::Const(mask), ArithTerm::Binary(ArithOp::And)]);
+    }
+    Primitive::Relation(Relation {
+        left: Arith(left),
+        op: CmpOp::Eq,
+        right: Arith(vec![ArithTerm::Const(value)]),
+    })
+}
+
 /// What an address, port or number stands for: the words before it, or those
 /// it inherits from the operand before it (#137).
 #[derive(Clone)]
@@ -239,6 +266,7 @@ enum IdKind {
     EtherHost,
     EtherProto,
     IsoProto,
+    IsisProto,
     AnyIpProto,
     /// `protochain`, for IPv4 and IPv6.
     AnyIpProtoChain,
@@ -392,7 +420,7 @@ impl Parser<'_> {
                 (relation, Operand::Term)
             } else {
                 self.qual = None;
-                (Expr::Primitive(self.parse_primitive()?), Operand::Term)
+                (self.parse_term()?, Operand::Term)
             };
             // Fold the operand into its level. If no operator follows, the
             // level is complete: close its `(` and fold it, as an operand,
@@ -526,7 +554,12 @@ impl Parser<'_> {
         matches!(
             self.cur_tok(),
             Some(
-                Token::Ipv4(..) | Token::Ipv6(_) | Token::Num(_) | Token::Mac(_) | Token::Ident(_)
+                Token::Ipv4(..)
+                    | Token::Dotted(..)
+                    | Token::Ipv6(_)
+                    | Token::Num(_)
+                    | Token::Mac(_)
+                    | Token::Ident(_)
             )
         )
     }
@@ -564,6 +597,11 @@ impl Parser<'_> {
             (Some(Token::LinkProto(name)), Some(Token::Proto)) if name == "iso" => {
                 Some((2, IdKind::IsoProto))
             }
+            (Some(Token::LinkProto(name)), Some(Token::Proto))
+                if iso_proto_by_name(name) == Some(ISIS) =>
+            {
+                Some((2, IdKind::IsisProto))
+            }
             (Some(Token::Ip), Some(Token::Proto)) => {
                 Some((2, IdKind::IpProto(|n| Primitive::Proto(Proto::Num(n)))))
             }
@@ -594,11 +632,11 @@ impl Parser<'_> {
         if !ether && !is_qualifier(self.cur_tok()) && is_qualifier(self.peek_tok(1)) {
             proto = match self.parse_primitive() {
                 // One token, so not `ip broadcast`, say.
-                Ok(p @ (Primitive::Proto(_) | Primitive::AnyIpProto(_)))
-                    if self.pos == start + 1 =>
-                {
-                    Some(p)
-                }
+                Ok(
+                    p @ (Primitive::Proto(_)
+                    | Primitive::AnyIpProto(_)
+                    | Primitive::EtherProto(DECNET)),
+                ) if self.pos == start + 1 => Some(p),
                 _ => {
                     self.pos = start;
                     return Ok(None);
@@ -659,6 +697,16 @@ impl Parser<'_> {
                 self.cur_tok()
             )));
         };
+        if let Some(guard @ Primitive::EtherProto(DECNET)) = proto {
+            let addr = match kind {
+                IdKind::Host | IdKind::Net => self.parse_decnet_addr(dir)?,
+                _ => return Err(self.err("'decnet' cannot qualify a port")),
+            };
+            return Ok(Expr::And(Box::new(Expr::Primitive(guard)), Box::new(addr)));
+        }
+        if let Some(Token::Dotted(a, b)) = self.cur_tok() {
+            return Err(self.err(format!("invalid IPv4 address '{a}.{b}'")));
+        }
         let l4 = match proto {
             Some(Primitive::Proto(p @ (Proto::Tcp | Proto::Udp | Proto::Sctp))) => Some(p),
             _ => None,
@@ -674,6 +722,7 @@ impl Parser<'_> {
             },
             IdKind::EtherProto => Primitive::EtherProto(self.parse_ethertype()?),
             IdKind::IsoProto => Primitive::IsoProto(self.parse_iso_proto()?),
+            IdKind::IsisProto => Primitive::IsisProto(self.parse_num("IS-IS PDU type", u8::MAX)?),
             // No keywords: libpcap rejects `proto tcp`.
             IdKind::AnyIpProto => Primitive::AnyIpProto(self.parse_proto_id()?),
             IdKind::AnyIpProtoChain => {
@@ -704,6 +753,28 @@ impl Parser<'_> {
     }
 
     // ── primitives ───────────────────────────────────────────────────────────
+
+    /// Parse a primitive, or a keyword that is short for more than one.
+    fn parse_term(&mut self) -> Result<Expr> {
+        if let Some(Token::LinkProto(name)) = self.cur_tok() {
+            if let Some(types) = isis_types_by_name(name) {
+                self.reject_as_qualifier(name)?;
+                self.advance();
+                let pdus = types.iter().map(|&n| Primitive::IsisProto(n));
+                return Ok(any_of(pdus.map(Expr::Primitive)));
+            }
+        }
+        let primitive = self.parse_primitive()?;
+        if let (Primitive::Llc, Some(Token::Ident(name))) = (&primitive, self.cur_tok()) {
+            let (mask, value) = llc_type_by_name(name)
+                .ok_or_else(|| self.err(format!("unknown LLC type name '{name}'")))?;
+            self.advance();
+            // The control byte, after the DSAP and the SSAP.
+            let control = header_eq(2, AccessSize::Byte, Some(mask), value);
+            return Ok(all_of(vec![primitive], control));
+        }
+        Ok(Expr::Primitive(primitive))
+    }
 
     fn parse_primitive(&mut self) -> Result<Primitive> {
         match self.cur_tok() {
@@ -823,9 +894,6 @@ impl Parser<'_> {
             Some(Token::Llc) => {
                 self.reject_as_qualifier("llc")?;
                 self.advance();
-                if let Some(Token::Ident(kind)) = self.cur_tok() {
-                    return Err(self.err(format!("'llc {kind}': LLC types are not supported")));
-                }
                 Ok(Primitive::Llc)
             }
 
@@ -963,6 +1031,28 @@ impl Parser<'_> {
             return Err(self.err("mask syntax for networks only"));
         }
         Ok(Primitive::Host { addr, dir })
+    }
+
+    /// The address after `decnet host`: `area.node` or, as in libpcap, the two as
+    /// one number. Unlike in libpcap it is an error if either is out of range.
+    fn parse_decnet_addr(&mut self, dir: Dir) -> Result<Expr> {
+        let (area, node) = match self.cur_tok() {
+            Some(&Token::Ipv4([area, node, ..], 2)) => (area.into(), node.into()),
+            Some(&Token::Dotted(area, node)) => (area, node),
+            Some(Token::Num(_)) => {
+                let n = self.parse_num("DECnet address", u16::MAX)?;
+                return Ok(decnet_addr(n, dir));
+            }
+            tok => return Err(self.err(format!("expected a DECnet address, got {tok:?}"))),
+        };
+        if area > 63 || node > 1023 {
+            return Err(self.err(format!(
+                "malformed DECnet address '{area}.{node}': the area goes up to 63 and the node \
+                 up to 1023"
+            )));
+        }
+        self.advance();
+        Ok(decnet_addr(area << 10 | node, dir))
     }
 
     /// The length after the `/` of `addr/len`, which the caller just consumed;
@@ -1237,19 +1327,6 @@ impl Parser<'_> {
     /// to have that field.
     fn parse_header(&mut self) -> Result<Pending> {
         let net = |proto| (0, vec![Primitive::Proto(proto)]);
-        // The header field at `offset`, after `terms` are applied to it.
-        let header_eq = |offset, size, terms: &[ArithTerm], value| {
-            let load = ByteLoad {
-                layer: Layer::Net,
-                offset,
-                size,
-            };
-            Primitive::Relation(Relation {
-                left: Arith([&[ArithTerm::Load(load)], terms].concat()),
-                op: CmpOp::Eq,
-                right: Arith(vec![ArithTerm::Const(value)]),
-            })
-        };
         let (start, required) = match self.advance() {
             Some(Token::Ether) => return Ok(Pending::Index(Layer::Raw, 0, vec![])),
             Some(Token::Ip) => net(Proto::Ip),
@@ -1269,7 +1346,7 @@ impl Parser<'_> {
             // Right after the IPv6 header. Unlike `icmp6` on its own, this does
             // not look through a fragment header.
             Some(Token::Icmp6) => {
-                let is_icmp6 = header_eq(6, AccessSize::Byte, &[], 58);
+                let is_icmp6 = header_eq(6, AccessSize::Byte, None, 58);
                 (40, vec![Primitive::Proto(Proto::Ip6), is_icmp6])
             }
             transport => {
@@ -1286,8 +1363,7 @@ impl Parser<'_> {
                     _ => return Err(self.err("unsupported index operation")),
                 };
                 // IPv4 only, and later fragments have no transport header.
-                let offset_bits = [ArithTerm::Const(0x1fff), ArithTerm::Binary(ArithOp::And)];
-                let not_fragment = header_eq(6, AccessSize::Half, &offset_bits, 0);
+                let not_fragment = header_eq(6, AccessSize::Half, Some(0x1fff), 0);
                 let required = vec![Primitive::Proto(proto), not_fragment];
                 return Ok(Pending::Index(Layer::Trans, 0, required));
             }
@@ -1392,9 +1468,13 @@ impl Parser<'_> {
     }
 
     /// Fail if `name`, the current keyword, is followed by what only a qualifier
-    /// can be: `stp host X` is not `stp and host X`.
+    /// can be: `stp host X` is not `stp and host X`. `decnet` is one for
+    /// addresses.
     fn reject_as_qualifier(&self, name: &str) -> Result<()> {
         use Token::*;
+        if name == "decnet" && !matches!(self.peek_tok(1), Some(Proto | Protochain)) {
+            return Ok(());
+        }
         if let Some(Src | Dst | Host | Net | Port | PortRange | Proto | Protochain) =
             self.peek_tok(1)
         {
@@ -1485,6 +1565,39 @@ impl Parser<'_> {
     }
 }
 
+/// The EtherType of DECnet Phase IV.
+const DECNET: u16 = 0x6003;
+
+/// What a DECnet packet with address `addr` looks like.
+///
+/// After a 2-byte length its routing header starts, maybe with a padding byte
+/// (0x81) in front. The low 3 bits of the flags in its first byte tell the short
+/// format from the long one, which have the addresses at different offsets, in
+/// little-endian order. The order of the tests is libpcap's: it decides the
+/// verdict on a truncated packet.
+fn decnet_addr(addr: u16, dir: Dir) -> Expr {
+    let addr = addr.swap_bytes().into();
+    // Where the address is, from the flags on.
+    let at = |short: i32, long: i32| {
+        let formats = [(0x02, short), (0x06, long)];
+        any_of(formats.into_iter().flat_map(|(format, offset)| {
+            let flags = header_eq(2, AccessSize::Byte, Some(0x07), format);
+            let padded = header_eq(2, AccessSize::Half, Some(0xff07), 0x8100 | format);
+            [(flags, 2 + offset), (padded, 3 + offset)].map(|(check, offset)| {
+                let matches = header_eq(offset, AccessSize::Half, None, addr);
+                all_of(vec![check], matches)
+            })
+        }))
+    };
+    let (src, dst) = (|| at(3, 15), || at(1, 7));
+    match dir {
+        Dir::Src => src(),
+        Dir::Dst => dst(),
+        Dir::SrcOrDst => any_of([src(), dst()]),
+        Dir::SrcAndDst => Expr::And(Box::new(src()), Box::new(dst())),
+    }
+}
+
 /// The `ether proto` numbers libpcap 1.10.3 has names for: EtherTypes and, up to
 /// 1500, LLC SAPs.
 fn ethertype_by_name(name: &str) -> Option<u16> {
@@ -1495,7 +1608,7 @@ fn ethertype_by_name(name: &str) -> Option<u16> {
         "rarp" => 0x8035,
         "aarp" => 0x80f3,
         "atalk" => 0x809b,
-        "decnet" => 0x6003,
+        "decnet" => DECNET,
         "ipx" => 0xe0,
         "iso" => 0xfe,
         "lat" => 0x6004,
@@ -1514,7 +1627,44 @@ fn iso_proto_by_name(name: &str) -> Option<u8> {
     Some(match name {
         "clnp" => 0x81,
         "esis" | "es-is" => 0x82,
-        "isis" | "is-is" => 0x83,
+        "isis" | "is-is" => ISIS,
+        _ => return None,
+    })
+}
+
+/// The IS-IS PDU types that a keyword stands for. 17 is a point-to-point hello,
+/// which can be for either level.
+fn isis_types_by_name(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "l1" => &[15, 17, 18, 24, 26],
+        "l2" => &[16, 17, 20, 25, 27],
+        "iih" => &[15, 16, 17],
+        "lsp" => &[18, 20],
+        "snp" => &[24, 25, 26, 27],
+        "csnp" => &[24, 25],
+        "psnp" => &[26, 27],
+        _ => return None,
+    })
+}
+
+/// The LLC types libpcap has names for, in any case: a mask for the control byte
+/// and its value under that. The mask leaves out the poll/final bit.
+fn llc_type_by_name(name: &str) -> Option<(u32, u32)> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "i" => (0x01, 0x00),
+        "s" => (0x03, 0x01),
+        "u" => (0x03, 0x03),
+        "rr" => (0x0f, 0x01),
+        "rnr" => (0x0f, 0x05),
+        "rej" => (0x0f, 0x09),
+        "ui" => (0xef, 0x03),
+        "ua" => (0xef, 0x63),
+        "disc" => (0xef, 0x43),
+        "dm" => (0xef, 0x0f),
+        "sabme" => (0xef, 0x6f),
+        "test" => (0xef, 0xe3),
+        "xid" => (0xef, 0xaf),
+        "frmr" => (0xef, 0x87),
         _ => return None,
     })
 }
