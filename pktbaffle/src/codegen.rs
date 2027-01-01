@@ -53,7 +53,7 @@
 //! libpcap. Facts and guards hold for one state and are never used in another.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::ast::*;
 use crate::bpf::*;
@@ -562,7 +562,7 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
             g.only_ip4_addrs = true;
             g.ip4_addr_list = *dir != Dir::SrcAndDst;
         }
-        Primitive::IpBroadcast | Primitive::IpMulticast => {
+        Primitive::IpBroadcast { .. } | Primitive::IpMulticast => {
             g.ethertype = Some(0x0800);
         }
         Primitive::Host { .. } | Primitive::Net6 { .. } | Primitive::Ip6Multicast => {
@@ -1158,7 +1158,7 @@ impl Codegen {
             Primitive::IsoProto(n) => self.emit_iso_proto(*n),
             Primitive::Llc => self.emit_llc(),
             Primitive::EtherMulticast => self.emit_ether_multicast(),
-            Primitive::IpBroadcast => self.emit_ip_broadcast(),
+            Primitive::IpBroadcast { netmask } => self.emit_ip_broadcast(*netmask),
             Primitive::IpMulticast => self.emit_ip_multicast(),
             Primitive::Ip6Multicast => self.emit_ip6_multicast(),
             Primitive::Vlan { id } => self.emit_vlan(*id),
@@ -1557,10 +1557,25 @@ impl Codegen {
         }))
     }
 
-    fn emit_ip_broadcast(&mut self) -> Result<Patches> {
+    /// As in libpcap, the host bits are all zeros or all ones, and a netmask
+    /// without host bits is an error (#159).
+    fn emit_ip_broadcast(&mut self, netmask: Option<Ipv4Addr>) -> Result<Patches> {
+        let Some(netmask) = netmask else {
+            return unsupported("netmask not known, so 'ip broadcast' not supported");
+        };
+        let host_bits = !u32::from(netmask);
+        if host_bits == 0 {
+            return unsupported(
+                "netmask 255.255.255.255 has no host bits, so 'ip broadcast' not supported",
+            );
+        }
         let mut p = self.emit_ethertype(0x0800)?;
-        self.push(Insn::ldw_abs(self.net_offset() + 16));
-        p.failure.push(self.eq(u32::MAX));
+        let dst = self.net_offset() + 16;
+        self.push(Insn::ldw_abs(dst));
+        p.success
+            .push(Patch::Jf(self.push(Insn::jset_k(host_bits, 0, 0))));
+        p.failure
+            .extend(self.emit_ip4_word(dst, u32::MAX, host_bits));
         Ok(p)
     }
 
@@ -2102,7 +2117,8 @@ impl Codegen {
 /// constructs that are valid syntax but cannot be represented in classic BPF
 /// for the requested link type (e.g. `mpls` on anything but [`LinkType::Ethernet`]),
 /// for `inbound` and `outbound` unless the link type is [`LinkType::LinuxSll`]
-/// (see [`compile_linux_live`]),
+/// (see [`compile_linux_live`]), for `ip broadcast` without a netmask (see
+/// [`Expr::set_netmask`]),
 /// and when the finished program is longer than
 /// [`BPF_MAXINSNS`] (4096) instructions, the most the
 /// kernel accepts for `SO_ATTACH_FILTER`. It can refuse a shorter program too;

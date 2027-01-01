@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`compile_with_netmask` and `ast::Expr::set_netmask`** (#159) give the IPv4
+  netmask that `ip broadcast` needs, like the `netmask` argument of libpcap's
+  `pcap_compile`. The first takes a filter string, the second is for the
+  functions that take a parsed filter, such as `codegen::compile_linux_live`.
 - **`Program::matches_with_len` and `vm::run_with_len`** (#165) take the original
   length of a packet that a snaplen cut short. `len`, `less` and `greater` use
   it, as in libpcap's `pcap_offline_filter`. `matches` and `vm::run` still use
@@ -43,6 +47,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking: `ip broadcast` needs a netmask** (#159), as in libpcap, and matches
+  destinations whose host bits are all ones or all zeros. It matched only
+  255.255.255.255, for which you can write `ip dst host 255.255.255.255`.
+  Without a netmask it is now an `Err(CodegenError)`, and
+  `ast::Primitive::IpBroadcast` has a `netmask` field.
 - **Breaking: `ast::Primitive::ByteAccess` is now `Primitive::Relation`** (#169),
   which compares two `ast::Arith` expressions, held in postfix order.
   `ast::ByteAccess` and `ast::CmpRhs` are gone, and `ByteLoad` is one term of an

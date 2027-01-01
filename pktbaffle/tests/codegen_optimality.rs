@@ -15,7 +15,7 @@
 ///   12. Equivalence — logically identical filters produce similar programs.
 ///   13. NOT / logical negation correctness.
 ///   14. Complex compound expressions.
-use pktbaffle::{bpf, compile, ebpf, LinkType, Target};
+use pktbaffle::{bpf, compile, compile_with_netmask, ebpf, LinkType, Target};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -26,7 +26,8 @@ fn cbpf(filter: &str) -> Vec<bpf::Insn> {
 }
 
 fn cbpf_link(filter: &str, link: LinkType) -> Vec<bpf::Insn> {
-    compile(filter, link, Target::Classic)
+    // Only `ip broadcast` needs the netmask.
+    compile_with_netmask(filter, link, Target::Classic, [255, 255, 255, 0].into())
         .unwrap_or_else(|e| panic!("cBPF compile failed for {filter:?}: {e}"))
         .as_classic()
         .unwrap()

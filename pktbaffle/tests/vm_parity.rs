@@ -941,15 +941,68 @@ fn net_mask_syntax_rejects_outside() {
 
 // ── ip broadcast ─────────────────────────────────────────────────────────────
 
+/// The host bits of the destination are all ones or all zeros (#159). Verdicts
+/// from libpcap (`pcap_compile` + `pcap_offline_filter`), the same on all three
+/// link types.
 #[test]
-fn ip_broadcast_matches_limited_broadcast() {
-    let pkt = tcp(IP_A, [255, 255, 255, 255], 1234, 80);
-    assert!(run_filter("ip broadcast", &pkt));
-}
+fn ip_broadcast_has_libpcap_verdicts() {
+    use common::ebpf_interp::{run_ebpf, Endian, Verdict};
+    use pktbaffle::compile_with_netmask;
 
-#[test]
-fn ip_broadcast_rejects_unicast_dst() {
-    assert!(!run_filter("ip broadcast", &tcp(IP_A, IP_B, 1234, 80)));
+    let ip = |dst| tcp(IP_A, dst, 1234, 80);
+    let frames = [
+        ip([172, 16, 9, 255]),
+        ip([172, 16, 9, 0]),
+        ip([255; 4]),
+        ip([172, 16, 9, 7]),
+        ip([172, 16, 255, 255]),
+        ip([172, 16, 0, 0]),
+        ip([0; 4]),
+        // Ends inside the address, which rejects it with `not` too.
+        ip([172, 16, 9, 255])[..33].to_vec(),
+    ];
+    let table = [
+        ("ip broadcast", [255, 255, 255, 0], [1, 1, 1, 0, 1, 1, 1, 0]),
+        ("ip broadcast", [255, 255, 0, 0], [0, 0, 1, 0, 1, 1, 1, 0]),
+        ("ip broadcast", [0, 0, 0, 0], [0, 0, 1, 0, 0, 0, 1, 0]),
+        (
+            "ip broadcast",
+            [255, 255, 255, 254],
+            [1, 1, 1, 1, 1, 1, 1, 0],
+        ),
+        (
+            "not ip broadcast",
+            [255, 255, 255, 0],
+            [0, 0, 0, 1, 0, 0, 0, 0],
+        ),
+        (
+            "not ip broadcast",
+            [255, 255, 0, 0],
+            [1, 1, 0, 1, 0, 0, 0, 0],
+        ),
+        ("not ip broadcast", [0, 0, 0, 0], [1, 1, 0, 1, 1, 1, 0, 0]),
+        (
+            "ip broadcast or ip multicast",
+            [255, 255, 0, 0],
+            [0, 0, 1, 0, 1, 1, 1, 0],
+        ),
+    ];
+    for (filter, mask, want) in table {
+        for &link in ALL_LINKS {
+            let [cbpf, ebpf] = [Target::Classic, Target::Extended]
+                .map(|target| compile_with_netmask(filter, link, target, mask.into()).unwrap());
+            for (n, (frame, want)) in frames.iter().zip(want).enumerate() {
+                let frame = reframe(link, frame);
+                let got = pktbaffle::vm::run(cbpf.instructions(), &frame);
+                assert_eq!(got, want == 1, "{filter} {mask:?} {link:?} frame {n}");
+                for host in [Endian::Little, Endian::Big] {
+                    let insns = ebpf.as_extended().unwrap().instructions();
+                    let got = run_ebpf(insns, &frame, host) == Ok(Verdict::Match);
+                    assert_eq!(got, want == 1, "eBPF {filter} {mask:?} {link:?} frame {n}");
+                }
+            }
+        }
+    }
 }
 
 // ── ip multicast ─────────────────────────────────────────────────────────────

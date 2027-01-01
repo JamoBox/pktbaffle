@@ -339,6 +339,7 @@ fn elided_prologue_keeps_fragment_guard_and_msh() {
 #[cfg(feature = "vm")]
 mod semantics {
     use super::*;
+    use pktbaffle::compile_with_netmask;
 
     fn matches(filter: &str, pkt: &[u8]) -> bool {
         matches_on(filter, LinkType::Ethernet, pkt)
@@ -347,7 +348,9 @@ mod semantics {
     /// `filter` compiled for Ethernet, or `None` if no packet can match it: an
     /// error, as in libpcap 1.10.3.
     fn satisfiable(filter: &str) -> Option<pktbaffle::Program> {
-        match compile(filter, LinkType::Ethernet, Target::Classic) {
+        // Only `ip broadcast` needs the netmask.
+        let netmask = [255, 255, 255, 0].into();
+        match compile_with_netmask(filter, LinkType::Ethernet, Target::Classic, netmask) {
             Err(e) if e.to_string().contains("rejects all packets") => None,
             result => Some(result.unwrap_or_else(|e| panic!("compile({filter:?}): {e}"))),
         }
@@ -661,13 +664,7 @@ mod semantics {
             }
         }
 
-        let progs: Vec<_> = pool
-            .iter()
-            .map(|f| {
-                compile(f, LinkType::Ethernet, Target::Classic)
-                    .unwrap_or_else(|e| panic!("compile({f:?}): {e}"))
-            })
-            .collect();
+        let progs: Vec<_> = pool.iter().map(|f| satisfiable(f).unwrap()).collect();
         let truth: Vec<Vec<bool>> = progs
             .iter()
             .map(|p| {

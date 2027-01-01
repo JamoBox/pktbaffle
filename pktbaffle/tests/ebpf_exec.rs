@@ -465,7 +465,17 @@ fn faults_are_not_nomatch() {
 mod parity {
     use super::common::packets::*;
     use super::*;
-    use pktbaffle::{compile, LinkType, Target};
+    use pktbaffle::{compile_with_netmask, LinkType, Target};
+
+    /// For all of [`FILTERS`], though only `ip broadcast` needs the netmask.
+    fn compile_24(filter: &str, target: Target) -> pktbaffle::Result<pktbaffle::Program> {
+        compile_with_netmask(
+            filter,
+            LinkType::Ethernet,
+            target,
+            [255, 255, 255, 0].into(),
+        )
+    }
 
     /// The table: one string per filter. Each is run against every packet in
     /// [`corpus`] on both hosts and must agree with the cBPF VM.
@@ -758,9 +768,9 @@ mod parity {
         let corpus = corpus();
         let mut out = Vec::new();
         for &filter in FILTERS {
-            let cbpf = compile(filter, LinkType::Ethernet, Target::Classic)
+            let cbpf = compile_24(filter, Target::Classic)
                 .unwrap_or_else(|e| panic!("cBPF oracle cannot compile {filter:?}: {e}"));
-            let ebpf = compile(filter, LinkType::Ethernet, Target::Extended);
+            let ebpf = compile_24(filter, Target::Extended);
             for (name, pkt) in &corpus {
                 let want = pktbaffle::vm::run(cbpf.instructions(), pkt);
                 let got: Result<bool, String> = match &ebpf {
@@ -818,7 +828,7 @@ mod parity {
         let corpus = corpus();
         let mut vacuous = Vec::new();
         for &filter in FILTERS {
-            let cbpf = compile(filter, LinkType::Ethernet, Target::Classic).unwrap();
+            let cbpf = compile_24(filter, Target::Classic).unwrap();
             let hits = corpus
                 .iter()
                 .filter(|(_, p)| pktbaffle::vm::run(cbpf.instructions(), p))
@@ -860,8 +870,8 @@ mod parity {
         let progs: Vec<_> = FILTERS
             .iter()
             .map(|&f| {
-                let c = compile(f, LinkType::Ethernet, Target::Classic).unwrap();
-                let e = compile(f, LinkType::Ethernet, Target::Extended).unwrap();
+                let c = compile_24(f, Target::Classic).unwrap();
+                let e = compile_24(f, Target::Extended).unwrap();
                 (f, c, e)
             })
             .collect();

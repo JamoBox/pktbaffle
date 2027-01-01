@@ -201,6 +201,15 @@ let mut cap = Capture::live("eth0").filter("udp port 53").open()?;
 let mut cap = Capture::live("eth0").filter("icmp or icmp6").open()?;
 ```
 
+`ip broadcast` needs the IPv4 netmask of the network, as in libpcap; without it, `open()` returns an error:
+
+```rust
+let mut cap = Capture::live("eth0")
+    .filter("ip broadcast")
+    .netmask([255, 255, 255, 0].into())
+    .open()?;
+```
+
 If `filter()` is not called (or `None` is passed), all packets are captured.
 
 See the [filter expression language](#filter-expression-language) section for the full syntax.
