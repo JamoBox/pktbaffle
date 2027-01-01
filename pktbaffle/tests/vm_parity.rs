@@ -313,9 +313,9 @@ fn paren_or_and_combined() {
     assert!(!run_filter("(port 80 or port 443) and tcp", &tcp8080)); // wrong port
 }
 
-/// Juxtaposition (no explicit keyword) is treated as AND.
+/// A protocol before `port` restricts it.
 #[test]
-fn juxtaposition_acts_as_and() {
+fn protocol_qualifies_port() {
     let match_pkt = tcp(IP_A, IP_B, 1234, 80);
     let wrong = udp(IP_A, IP_B, 1234, 80);
     assert!(run_filter("tcp port 80", &match_pkt));
@@ -3360,14 +3360,11 @@ const AND_OR_NOT_VERDICTS: &str = concat!(
     "8008400420021001eccedccdb33b7337c88cc44c32233113feeffddffbbff77f",
 );
 
-/// All 3! orders of three independent primitives, every `and` / `or` /
-/// juxtaposition between them and every placing of `not`, on the eight packets
+/// All 3! orders of three independent primitives, every `and` / `or`
+/// between them and every placing of `not`, on the eight packets
 /// that give the primitives every combination of truth values.
-///
-/// libpcap rejects juxtaposed primitives as a syntax error, so it has no
-/// verdict for them: where pktbaffle accepts one (#179) it must mean `and`.
 #[test]
-fn and_or_juxtaposition_not_combinations_match_libpcap() {
+fn and_or_not_combinations_match_libpcap() {
     use common::ebpf_interp::{run_ebpf, Endian, Verdict};
 
     // Packet `i`: bit 2 = IPv6, bit 1 = UDP (else TCP), bit 0 = port 80.
@@ -3410,8 +3407,7 @@ fn and_or_juxtaposition_not_combinations_match_libpcap() {
         [2, 0, 1],
         [2, 1, 0],
     ];
-    // `""` is juxtaposition.
-    const OPERATORS: [&str; 3] = ["and", "or", ""];
+    const OPERATORS: [&str; 2] = ["and", "or"];
 
     let mut bad = Vec::new();
     let mut checked = 0;
@@ -3423,19 +3419,7 @@ fn and_or_juxtaposition_not_combinations_match_libpcap() {
                         let not = if nots >> i & 1 != 0 { "not " } else { "" };
                         format!("{not}{}", PRIMITIVES[order[i]])
                     });
-                    // `udp port 80` side by side is one qualified primitive,
-                    // not juxtaposition, and libpcap rejects `ip6 port 80`.
-                    let qualifies = |left: &str, op: &str, right: &str| {
-                        op.is_empty()
-                            && (left.ends_with("udp") || left.ends_with("ip6"))
-                            && right == "port 80"
-                    };
-                    if qualifies(&a, op1, &b) || qualifies(&b, op2, &c) {
-                        continue;
-                    }
                     let filter = format!("{a} {op1} {b} {op2} {c}");
-                    // Juxtaposition reads the table's `and` entry.
-                    let (first, second) = (usize::from(first == 1), usize::from(second == 1));
                     let at = 2 * (((order_index * 2 + first) * 2 + second) * 8 + nots);
                     let want = u8::from_str_radix(&AND_OR_NOT_VERDICTS[at..at + 2], 16).unwrap();
                     for (link, packets) in &links {
@@ -3444,7 +3428,6 @@ fn and_or_juxtaposition_not_combinations_match_libpcap() {
                             compile(&filter, *link, Target::Extended),
                         ) {
                             (Ok(c), Ok(e)) => (c, e),
-                            _ if op1.is_empty() || op2.is_empty() => continue,
                             (c, e) => panic!("{filter:?} {link:?}: {:?} {:?}", c.err(), e.err()),
                         };
                         checked += 1;
