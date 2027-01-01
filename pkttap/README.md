@@ -938,7 +938,7 @@ HTML reports with per-benchmark time series and violin plots are written to `tar
 
 ## Filter expression language
 
-pkttap uses [pktbaffle](../) to compile filter expressions. The same libpcap / `tcpdump` syntax applies:
+pkttap uses [pktbaffle](../) to compile filter expressions. The same libpcap / `tcpdump` syntax applies, with [a few differences](../pktbaffle/README.md#differences-from-libpcap):
 
 ```
 tcp port 443                       # HTTPS

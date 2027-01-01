@@ -1,14 +1,21 @@
-//! Every filter in the README's filter-language code blocks must compile.
+//! Every filter in the README's filter-language code blocks must compile, and
+//! those it lists as different from libpcap must be accepted or rejected as it says.
 
 use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
+/// The README's lines under `heading`, up to the next heading of its level.
+fn section(heading: &'static str) -> impl Iterator<Item = &'static str> {
+    let level = heading.split_inclusive(' ').next().unwrap();
+    include_str!("../README.md")
+        .lines()
+        .skip_while(move |l| *l != heading)
+        .skip(1)
+        .take_while(move |l| !l.starts_with(level))
+}
+
 #[test]
 fn readme_filter_examples_compile() {
-    let mut lines = include_str!("../README.md")
-        .lines()
-        .skip_while(|l| *l != "## Filter expression language")
-        .skip(1)
-        .take_while(|l| !l.starts_with("## "));
+    let mut lines = section("## Filter expression language");
     let (mut count, mut failed) = (0, Vec::new());
     // Only `ip broadcast` needs it.
     let netmask = [255, 255, 255, 0].into();
@@ -33,6 +40,26 @@ fn readme_filter_examples_compile() {
     // Guards against the extraction silently finding nothing.
     assert!(count > 100, "only {count} README filters found");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The filters listed as accepted only here, or only by libpcap, still are on
+/// our side. libpcap's side is not run.
+#[test]
+fn readme_lists_real_differences() {
+    for (heading, accepted) in [
+        ("### Accepted here, rejected by libpcap", true),
+        ("### Rejected here, accepted by libpcap", false),
+    ] {
+        let filters: Vec<_> = section(heading)
+            .filter_map(|line| line.strip_prefix("| `")?.split_once("` |"))
+            .flat_map(|(cell, _)| cell.split("`, `"))
+            .collect();
+        assert!(!filters.is_empty(), "no filters under {heading:?}");
+        for f in filters {
+            let result = compile(f, LinkType::Ethernet, Target::Classic);
+            assert_eq!(result.is_ok(), accepted, "{f:?}: {result:?}; {heading:?}");
+        }
+    }
 }
 
 /// The README's listings (`tcp port 80` and `tcp and port 80` are one program)
