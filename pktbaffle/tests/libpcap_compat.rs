@@ -182,13 +182,59 @@ fn protocol_keywords() {
     compiles(&[
         "ip", "ip6", "arp", "rarp", "tcp", "udp", "icmp", "icmp6", "ah", "esp", "pim", "igrp",
         "vrrp", "sctp", "carp", "stp", "ipx", "iso", "netbeui", "atalk", "aarp", "decnet", "lat",
-        "sca", "moprc", "mopdl", "isis", "is-is", "esis", "es-is", "clnp", "llc",
+        "sca", "moprc", "mopdl", "isis", "is-is", "esis", "es-is", "clnp", "llc", "l1", "l2",
+        "iih", "lsp", "snp", "csnp", "psnp",
     ]);
 }
 
-/// All but the DECnet, IS-IS, Geneve and LLC type ones, and `mpls and llc`, which
-/// compiles but never matches, are errors in libpcap
-/// 1.10.3 too; the README lists those differences (#176).
+#[test]
+fn llc_types_decnet_addresses_and_isis_pdu_types() {
+    compiles(&[
+        "llc i",
+        "llc s",
+        "llc u",
+        "llc rr",
+        "llc rnr",
+        "llc rej",
+        "llc ui",
+        "llc ua",
+        "llc disc",
+        "llc dm",
+        "llc sabme",
+        "llc test",
+        "llc xid",
+        "llc frmr",
+        "decnet host 10.1",
+        "decnet src 63.1023",
+        "decnet dst host 0.1",
+        "decnet src and dst 10.1",
+        "decnet net 10.1",
+        "isis proto 15",
+        "is-is proto (15 or 16)",
+    ]);
+}
+
+/// The program lengths of libpcap 1.10.3: the arms of an `or` share the check
+/// for IS-IS.
+#[test]
+fn llc_and_isis_type_program_lengths() {
+    for (filter, want) in [
+        ("llc i", 8),
+        ("llc rr", 9),
+        ("isis proto 24", 10),
+        ("csnp", 11),
+        ("iih", 12),
+        ("snp", 13),
+        ("l1", 14),
+        ("not l2", 14),
+    ] {
+        assert_eq!(eth(filter).instructions().len(), want, "{filter}");
+    }
+}
+
+/// All but the Geneve ones, DECnet addresses out of range, and `mpls and llc`,
+/// which compiles but never matches, are errors in libpcap 1.10.3 too; the
+/// README lists those differences (#176).
 #[test]
 fn link_protocol_keywords_rejected() {
     for (filter, why) in [
@@ -197,27 +243,45 @@ fn link_protocol_keywords_rejected() {
         ("llc host 1.2.3.4", "'llc' cannot qualify an address"),
         ("llc proto 6", "'llc' cannot qualify a protocol"),
         ("proto isis", r"write '\isis'"),
-        ("decnet host 10.1", "'decnet' cannot qualify an address"),
-        ("isis proto 1", "'isis' cannot qualify a protocol"),
+        ("isis host 1.2.3.4", "'isis' cannot qualify an address"),
+        ("l1 host 1.2.3.4", "expected 'and' or 'or'"),
+        ("csnp proto 1", "'csnp' cannot qualify a protocol"),
+        ("isis proto lsp", "expected IS-IS PDU type"),
+        ("decnet proto 1", "'decnet' cannot qualify a protocol"),
+        ("decnet port 80", "'decnet' cannot qualify a port"),
+        ("decnet src port 80", "'decnet' cannot qualify a port"),
+        ("decnet 10.1", ""),
+        ("decnet host foo", "expected a DECnet address"),
+        ("decnet host ::1", "expected a DECnet address"),
+        ("decnet host 10.1.2", "expected a DECnet address"),
+        ("decnet host 64.1", "malformed DECnet address '64.1'"),
+        ("decnet host 10.1024", "malformed DECnet address '10.1024'"),
+        ("decnet net 10.1/16", ""),
+        ("host 10.1023", "invalid IPv4 address '10.1023'"),
+        ("ppp", ""),
         ("port lat", ""),
         ("isis and esis", "rejects all packets"),
         ("mpls and stp", "over mpls"),
         ("mpls and llc", "over mpls"),
         ("pppoes and llc", "after pppoes"),
-        ("llc rr", "LLC types are not supported"),
+        ("llc foo", "unknown LLC type name 'foo'"),
+        ("llc rr or ui", ""),
         ("geneve", "'geneve' is not supported"),
         ("udp and geneve", "'geneve' is not supported"),
-        ("l1", "not a supported keyword"),
+        ("mpls and l1", "over mpls"),
     ] {
         let err = try_eth(filter).expect_err(filter).to_string();
         assert!(err.contains(why), "{filter:?}: {err}");
     }
     for link in [LinkType::LinuxSll, LinkType::RawIp] {
-        assert!(compile("llc", link, Target::Classic).is_err());
+        for filter in ["llc", "llc rr", "llc u"] {
+            assert!(compile(filter, link, Target::Classic).is_err());
+        }
     }
     // There is no link-layer header to match.
-    assert!(compile("stp", LinkType::RawIp, Target::Classic).is_err());
-    assert!(compile("isis", LinkType::RawIp, Target::Classic).is_err());
+    for filter in ["stp", "isis", "l1", "decnet host 10.1"] {
+        assert!(compile(filter, LinkType::RawIp, Target::Classic).is_err());
+    }
 }
 
 // ── Syntax parity: ip proto / ip6 proto / ip6 protochain ─────────────────────
@@ -545,6 +609,7 @@ fn unsupported_index_operations_rejected() {
         "stp[0] = 0",
         "aarp[0] = 0",
         "isis[0] = 0",
+        "l1[0] = 0",
         "llc[0] = 0",
         "[0] = 1",
         "tcp and [0] = 1",

@@ -3148,8 +3148,8 @@ const MAX_LINK_VERDICTS: &[(&str, [u8; 6])] = &[
     ("ether proto 0x800", [0, 0, 0, 0, 0, 1]),
 ];
 
-fn frame(ethertype: u16, payload: Vec<u8>) -> Vec<u8> {
-    [vec![0; 12], ethertype.to_be_bytes().to_vec(), payload].concat()
+fn frame(ethertype: u16, payload: impl AsRef<[u8]>) -> Vec<u8> {
+    [&[0; 12], &ethertype.to_be_bytes()[..], payload.as_ref()].concat()
 }
 
 #[test]
@@ -3586,10 +3586,8 @@ fn ether_proto_looks_into_llc() {
         // number for each kind of frame.
         let sll = link == LinkType::LinuxSll;
         let llc = |len: u16| if sll { 4 } else { len };
-        let frame = |field: u16, payload: &[u8]| {
-            [&[0; 12][..], &field.to_be_bytes(), payload, &[0; 12]].concat()
-        };
-        let cut = |payload: &[u8]| [&[0; 12][..], &llc(5).to_be_bytes(), payload].concat();
+        let frame = |field: u16, payload: &[u8]| frame(field, [payload, &[0; 12]].concat());
+        let cut = |payload: &[u8]| self::frame(llc(5), payload);
         let frames = [
             frame(llc(5), &[0x42, 0x42, 3]),
             frame(llc(0x42), &[0x43, 0x43, 3]),
@@ -3684,9 +3682,7 @@ const LINK_PROTO_VERDICTS: &[(&str, [u8; 15])] = &[
 
 #[test]
 fn link_protocol_keywords_match_like_libpcap() {
-    let frame = |field: u16, payload: &[u8]| {
-        [&[0; 12][..], &field.to_be_bytes(), payload, &[0; 12]].concat()
-    };
+    let frame = |field: u16, payload: &[u8]| frame(field, [payload, &[0; 12]].concat());
     // IP protocol 112 is CARP and VRRP, over IPv4 only.
     let mut ip4 = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 255, 112, 0, 0];
     ip4.extend([IP_A, IP_B].concat());
@@ -3707,7 +3703,7 @@ fn link_protocol_keywords_match_like_libpcap() {
         frame(0x6004, &[1]),
         frame(0x6007, &[1]),
         frame(0x0800, &[0xfe, 0xfe, 3, 0x83]),
-        [&[0; 12][..], &[0, 5, 0xfe, 0xfe, 3]].concat(), // cut before the NLPID
+        self::frame(5, [0xfe, 0xfe, 3]), // cut before the NLPID
     ];
     check_verdicts(&[LinkType::Ethernet], LINK_PROTO_VERDICTS, &frames);
 }
@@ -3718,8 +3714,7 @@ fn link_protocol_keywords_match_like_libpcap() {
 #[test]
 fn osi_protocols_outside_ethernet() {
     let sll = [&[0; 14][..], &[0, 4, 0xfe, 0xfe, 3, 0x83]].concat();
-    let session = [0x88, 0x64, 0x11, 0, 0, 1, 0, 3, 0, 0x23, 0x83];
-    let ppp = [&[0; 12][..], &session].concat();
+    let ppp = frame(0x8864, [0x11, 0, 0, 1, 0, 3, 0, 0x23, 0x83]);
     for (link, filter, frame, want) in [
         (LinkType::LinuxSll, "isis", &sll, true),
         (LinkType::LinuxSll, "esis", &sll, false),
@@ -3729,6 +3724,175 @@ fn osi_protocols_outside_ethernet() {
         let prog = compile(filter, link, Target::Classic).unwrap();
         let got = prog.as_classic().unwrap().matches(frame);
         assert_eq!(got, want, "{filter} {link:?}");
+    }
+}
+
+// ── LLC types, DECnet addresses and IS-IS PDU types (#297) ───────────────────
+
+/// Verdicts of libpcap 1.10.3 (`pcap_compile` + `bpf_filter`) on DLT_EN10MB for
+/// the frames of [`llc_types_match_like_libpcap`].
+#[rustfmt::skip]
+const LLC_TYPE_VERDICTS: &[(&str, [u8; 16])] = &[
+    ("llc i", [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc s", [0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc u", [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]),
+    ("llc rr", [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc rnr", [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc rej", [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc ui", [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc ua", [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc disc", [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc dm", [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
+    ("llc sabme", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+    ("llc test", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("llc xid", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+    ("llc frmr", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ("llc UI", [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("not llc ui", [1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1]),
+    ("llc rr or llc rnr", [0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("llc s and not llc rr", [0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+];
+
+#[test]
+fn llc_types_match_like_libpcap() {
+    let control = |byte| frame(5, [&[0x42, 0x42, byte][..], &[0; 12]].concat());
+    let frames = [
+        control(0x10),
+        control(0x01),
+        control(0x11), // poll/final
+        control(0x05),
+        control(0x09),
+        control(0x03),
+        control(0x13), // poll/final
+        control(0x63),
+        control(0x43),
+        control(0x0f),
+        control(0x6f),
+        control(0xe3),
+        control(0xaf),
+        control(0x87),
+        frame(5, [0x42, 0x42]),    // cut before the control byte
+        frame(5, [0xff, 0xff, 3]), // IPX without LLC
+    ];
+    check_verdicts(&[LinkType::Ethernet], LLC_TYPE_VERDICTS, &frames);
+}
+
+/// Likewise, on DLT_EN10MB and DLT_LINUX_SLL, for the frames of
+/// [`decnet_addresses_match_like_libpcap`].
+#[rustfmt::skip]
+const DECNET_VERDICTS: &[(&str, [u8; 9])] = &[
+    ("decnet host 10.1", [1, 1, 1, 1, 1, 1, 0, 0, 0]),
+    ("decnet src 10.1", [1, 1, 1, 1, 0, 1, 0, 0, 0]),
+    ("decnet dst 10.1", [0, 0, 0, 0, 1, 1, 0, 0, 0]),
+    ("decnet src and dst 10.1", [0, 0, 0, 0, 0, 1, 0, 0, 0]),
+    ("decnet src host 10.1023", [0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("decnet dst 10.1023", [1, 1, 1, 1, 0, 0, 0, 0, 1]),
+    ("decnet net 10.1", [1, 1, 1, 1, 1, 1, 0, 0, 0]),
+    ("decnet host 10241", [1, 1, 1, 1, 1, 1, 0, 0, 0]),
+    ("not decnet src 10.1", [0, 0, 0, 0, 1, 0, 1, 1, 0]),
+    ("decnet src (10.1 or 10.1023)", [1, 1, 1, 1, 1, 1, 0, 0, 0]),
+    ("decnet dst 10.1 or 10.1023", [1, 1, 1, 1, 1, 1, 0, 0, 1]),
+    ("decnet host 10.2", [0, 0, 0, 0, 0, 0, 0, 0, 0]),
+];
+
+#[test]
+fn decnet_addresses_match_like_libpcap() {
+    // 10.1 and 10.1023, in little-endian order.
+    let [a, b] = [10 << 10 | 1, 10 << 10 | 1023].map(u16::to_le_bytes);
+    let frame =
+        |field: u16, payload: &[&[u8]]| frame(field, [&[20, 0], &payload.concat()[..]].concat());
+    let short = |dst: [u8; 2], src: [u8; 2]| [&[2][..], &dst, &src, &[0; 13]].concat();
+    let long = |dst: [u8; 2], src: [u8; 2]| {
+        let hiord = [0, 0, 0xaa, 0, 4, 0];
+        [&[6][..], &hiord, &dst, &hiord, &src, &[0; 16]].concat()
+    };
+    let frames = [
+        frame(0x6003, &[&short(b, a)]),
+        frame(0x6003, &[&[0x81], &short(b, a)]), // with a padding byte
+        frame(0x6003, &[&long(b, a)]),
+        frame(0x6003, &[&[0x81], &long(b, a)]),
+        frame(0x6003, &[&short(a, b)]),
+        frame(0x6003, &[&long(a, a)]),
+        frame(0x6003, &[&[0], &short(b, a)]), // no such padding
+        frame(0x0800, &[&short(b, a)]),
+        frame(0x6003, &[&[2], &b]), // cut before the source
+    ];
+    let links = [LinkType::Ethernet, LinkType::LinuxSll];
+    check_verdicts(&links, DECNET_VERDICTS, &frames);
+}
+
+/// Likewise, on DLT_EN10MB, for the frames of
+/// [`isis_pdu_types_match_like_libpcap`].
+#[rustfmt::skip]
+const ISIS_TYPE_VERDICTS: &[(&str, [u8; 13])] = &[
+    ("l1", [1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0]),
+    ("l2", [0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0]),
+    ("iih", [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("lsp", [0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("snp", [0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0]),
+    ("csnp", [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]),
+    ("psnp", [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0]),
+    ("isis proto 15", [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("isis proto 0", [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+    ("is-is proto (18 or 20)", [0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("isis proto 24 or 25", [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]),
+    ("not l1", [0, 1, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0]),
+    ("l1 and l2", [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("isis and not iih", [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]),
+    ("esis or csnp", [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0]),
+];
+
+/// A cooked capture gives the same. There libpcap 1.10.3 never matches, as for
+/// `isis` itself: see [`osi_protocols_outside_ethernet`].
+#[test]
+fn isis_pdu_types_match_like_libpcap() {
+    for link in [LinkType::Ethernet, LinkType::LinuxSll] {
+        // `LINUX_SLL_P_802_2` is also a length on Ethernet.
+        let osi = |proto, rest: &[u8]| frame(4, [&[0xfe, 0xfe, 3, proto, 27, 1, 0], rest].concat());
+        let isis = |pdu_type| osi(0x83, &[pdu_type, 0, 0]);
+        let mut ip = isis(15);
+        ip[12] = 8;
+        ip[13] = 0;
+        let frames = [
+            isis(15),
+            isis(16),
+            isis(17),
+            isis(18),
+            isis(20),
+            isis(24),
+            isis(25),
+            isis(26),
+            isis(27),
+            isis(0),
+            osi(0x82, &[15, 0, 0]),
+            ip,
+            osi(0x83, &[]), // cut before the PDU type
+        ];
+        check_verdicts(&[link], ISIS_TYPE_VERDICTS, &frames);
+    }
+}
+
+/// Both follow the headers, and PPP has no LLC header before IS-IS.
+#[test]
+fn isis_and_decnet_after_encapsulation() {
+    let session = |rest: &[u8]| frame(0x8864, [&[0x11, 0, 0, 1, 0, 9], rest].concat());
+    let tagged = |rest: &[u8]| frame(0x8100, [&[0, 5], rest].concat());
+    let ppp_isis = session(&[0, 0x23, 0x83, 27, 1, 0, 24]);
+    let ppp_decnet = session(&[0, 0x27, 20, 0, 2, 1, 0x28, 2, 0x28, 0]);
+    let vlan_isis = tagged(&[0, 30, 0xfe, 0xfe, 3, 0x83, 27, 1, 0, 24]);
+    let vlan_llc = tagged(&[0, 5, 0x42, 0x42, 3]);
+    // libpcap 1.10.3 gives the same verdicts.
+    for (filter, frame, want) in [
+        ("pppoes and csnp", &ppp_isis, true),
+        ("pppoes and lsp", &ppp_isis, false),
+        ("pppoes and decnet dst 10.1", &ppp_decnet, true),
+        ("pppoes and decnet src 10.1", &ppp_decnet, false),
+        ("vlan and l1", &vlan_isis, true),
+        ("vlan and l2", &vlan_isis, false),
+        ("vlan and llc ui", &vlan_llc, true),
+        ("vlan and llc xid", &vlan_llc, false),
+    ] {
+        assert_eq!(run_filter(filter, frame), want, "{filter}");
     }
 }
 
