@@ -198,7 +198,7 @@ As in libpcap, a name that is also a keyword (`tcp`, `udp`, `icmp`, `ip`, ...) n
 
 `tcp`, `udp`, `sctp`, `ah`, `esp`, `pim` and `proto N` match IPv4 and IPv6, as in libpcap; `icmp`, `igmp` and `vrrp` are IPv4-only. On IPv6 the protocol is the header's next-header field or, if that is a fragment header, the next header inside it.
 
-`protochain N` compares N with the protocol in the IP header and then in each header after it, as far as it can follow them: authentication headers (AH) and, on IPv6, the hop-by-hop, routing, fragment and destination options headers. So `ip6 protochain 6` matches TCP behind any of these, and `ip6 protochain 44` any packet with a fragment header. It looks past up to 8 headers; with more, a later protocol is not found. libpcap has no such limit, but it uses a loop, which the Linux kernel does not accept in a socket filter. Each walk adds about 75 instructions for IPv4 and 140 for IPv6 to a classic program.
+`protochain N` compares N with the protocol in the IP header and then in each header after it, as far as it can follow them: authentication headers (AH) and, on IPv6, the hop-by-hop, routing, fragment and destination options headers. So `ip6 protochain 6` matches TCP behind any of these, and `ip6 protochain 44` any packet with a fragment header. It looks past up to 8 headers; with more, a later protocol is not found, so `not protochain 6` accepts TCP behind 9 headers. libpcap has no such limit, but it uses a loop, which the Linux kernel does not accept in a socket filter. Each walk adds about 75 instructions for IPv4 and 165 for IPv6 to a classic program.
 
 ### Direction qualifiers
 

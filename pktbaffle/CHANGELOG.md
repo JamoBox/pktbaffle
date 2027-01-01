@@ -66,7 +66,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   both targets. They were the same as `ip proto N` and `ip6 proto N`, so they
   missed a protocol behind an authentication header (AH) or an IPv6 hop-by-hop,
   routing or destination options header. They look past up to 8 headers. Unlike
-  libpcap 1.10.3, they also find what comes later than the header after an AH.
+  libpcap 1.10.3, they also find what comes later than the header after an AH,
+  or after a fragment header whose reserved byte is not 0.
 - **`ether[...]` compiles on `LinkType::RawIp` for classic BPF** (#177), counting
   from the start of the IP header, as in libpcap and the eBPF target.
 - **A named offset can be followed directly by a size** (#166).

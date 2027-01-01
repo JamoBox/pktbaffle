@@ -3722,19 +3722,27 @@ fn protochain_walks_headers_like_libpcap() {
 }
 
 /// Where this differs from libpcap 1.10.3 (`pcap_compile` + `bpf_filter`):
-/// that misses the first two, as it loses the offset after an AH, and matches
-/// the last, as it has no limit on the number of headers.
+/// that misses the first two, as it loses the offset after an AH, and the
+/// third, as it takes the reserved byte of a fragment header for a length. It
+/// matches the last, as it has no limit on the number of headers.
 #[test]
-fn protochain_continues_after_ah_and_stops_after_8_headers() {
+fn protochain_differs_from_libpcap() {
     let up_to_8 = [[60; 8].as_slice(), &[6]].concat();
     let past_8 = [[60; 9].as_slice(), &[6]].concat();
+    let mut reserved = chained(true, &[44, 60, 6]);
+    reserved[14 + 40 + 1] = 1;
     let frames = [
         chained(false, &[51, 51, 6]),
         chained(true, &[0, 51, 60, 6]),
+        reserved,
         chained(true, &up_to_8),
         chained(true, &past_8),
     ];
-    check_verdicts(ALL_LINKS, &[("protochain 6", [1, 1, 1, 0])], &frames);
+    let table = [
+        ("protochain 6", [1, 1, 1, 1, 0]),
+        ("not protochain 6", [0, 0, 0, 0, 1]),
+    ];
+    check_verdicts(ALL_LINKS, &table, &frames);
 }
 
 /// A header that is cut off drops the packet, whatever `not` is around it.
@@ -3744,6 +3752,12 @@ fn protochain_drops_truncated_chains() {
     let mut whole = chained(true, &[0, 17]);
     whole.truncate(14 + 40 + 2);
     let cut = whole[..14 + 40 + 1].to_vec();
-    let table = [("not protochain 6", [1, 0]), ("protochain 0", [1, 1])];
-    check_verdicts(ALL_LINKS, &table, &[whole, cut]);
+    let mut cut_fragment = chained(true, &[44, 6]);
+    cut_fragment.truncate(14 + 40 + 1);
+    let table = [
+        ("not protochain 6", [1, 0, 0]),
+        ("protochain 0", [1, 1, 0]),
+        ("protochain 6", [0, 0, 0]),
+    ];
+    check_verdicts(ALL_LINKS, &table, &[whole, cut, cut_fragment]);
 }

@@ -1424,8 +1424,9 @@ impl Codegen {
     ///
     /// libpcap loops, which Linux refuses in a socket filter, so this is
     /// unrolled [`MAX_CHAIN`] times. After an AH, libpcap 1.10.3 loses the
-    /// offset (it sets X to the length of the AH instead of adding it); this
-    /// does not.
+    /// offset (it sets X to the length of the AH instead of adding it), and it
+    /// takes the reserved byte of a fragment header for a length. This does
+    /// neither.
     fn emit_protochain(&mut self, et: u32, n: u8) -> Result<Patches> {
         let mut p = self.emit_ethertype(et)?;
         let net = self.net_offset();
@@ -1433,7 +1434,7 @@ impl Codegen {
         let options: &[u32] = if et == 0x86dd {
             self.push(Insn::ldb_abs(net + 6));
             self.push(Insn::ldx_imm(40));
-            &[0, 60, 43, 44]
+            &[0, 60, 43]
         } else {
             self.push(Insn::ldb_abs(net + 9));
             self.push(Insn::ldx_msh(net));
@@ -1442,19 +1443,25 @@ impl Codegen {
         for _ in 0..MAX_CHAIN {
             p.success.push(self.is(n as u32));
             let is_option = options.iter().map(|&h| self.is(h)).collect();
+            let is_fragment = (et == 0x86dd).then(|| self.is(44));
             p.failure.push(self.eq(51));
             // The second byte is the length: of an AH in words, less 2, and of
-            // the others in 8 bytes, less 1. It is 0 in a fragment header.
+            // the others in 8 bytes, less 1. A fragment header is 8 bytes long.
             self.push(Insn::ldb_ind(net + 1));
             self.push(Insn::add_k(2));
             self.push(Insn::lsh_k(2));
-            if !options.is_empty() {
-                let done = Patch::Ja(self.push(Insn::ja(0)));
+            if let Some(is_fragment) = is_fragment {
+                let mut done = vec![Patch::Ja(self.push(Insn::ja(0)))];
                 self.resolve_all(is_option, self.insns.len());
                 self.push(Insn::ldb_ind(net + 1));
                 self.push(Insn::add_k(1));
                 self.push(Insn::lsh_k(3));
-                self.resolve(done, self.insns.len());
+                done.push(Patch::Ja(self.push(Insn::ja(0))));
+                self.resolve(is_fragment, self.insns.len());
+                // Only loaded to drop a header that is cut off here, as libpcap does.
+                self.push(Insn::ldb_ind(net + 1));
+                self.push(Insn::ld_imm(8));
+                self.resolve_all(done, self.insns.len());
             }
             self.push(Insn::stmt(BPF_ALU | BPF_ADD | BPF_X, 0));
             self.push(Insn::st(0));
