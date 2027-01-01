@@ -50,6 +50,13 @@ jobs:
       - name: Test all features
         run: cargo test --workspace --all-features
 
+      # Capturing needs root. Only the test itself runs as root, not the build.
+      - name: Test live loopback capture (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test -p pkttap --test loopback
+        env:
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: sudo env PKTTAP_REQUIRE_LIVE=1
+
   # ── Cross-compilation: verify pktbaffle compiles for multiple architectures ──
   # Execution is not possible in CI for foreign ABIs; compile-check is sufficient.
   cross-compile:

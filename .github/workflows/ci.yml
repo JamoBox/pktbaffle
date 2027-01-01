@@ -60,13 +60,6 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      # Capturing needs root. Only the test itself runs as root, not the build.
-      - name: Test live loopback capture (macOS)
-        if: runner.os == 'macOS'
-        run: cargo test -p pkttap --test loopback
-        env:
-          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER: sudo env PKTTAP_REQUIRE_LIVE=1
-
       # A 32-bit run: `vm::run` used to wrap its pc on 32-bit targets (#188).
       - name: Test pktbaffle (32-bit)
         if: runner.os == 'Windows'

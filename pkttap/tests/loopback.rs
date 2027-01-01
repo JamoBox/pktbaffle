@@ -2,7 +2,8 @@
 //!
 //! macOS and Windows capture it with BSD loopback framing, and Linux with an
 //! Ethernet header. The tests skip themselves, with a note, where loopback can't
-//! be captured. With `PKTTAP_REQUIRE_LIVE` set, as in CI on macOS, they fail.
+//! be captured. With `PKTTAP_REQUIRE_LIVE` set, as in the nightly macOS run,
+//! they fail.
 
 mod common;
 
