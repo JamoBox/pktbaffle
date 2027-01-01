@@ -907,7 +907,7 @@ Do not use these in filters you share with `tcpdump`.
 | `tcp broadcast` | `tcp and ether broadcast` | Deliberate |
 | `portrange 0x50-0x60` | `portrange 80-96`. libpcap takes only decimal numbers and names in a range | Deliberate |
 | `portrange 80 - 90` | `portrange 80-90`. libpcap needs a range to be one word | Deliberate |
-| `ip[10-2] = 0`, `len-14 > 100` | Subtraction. libpcap needs spaces around the `-` | Deliberate |
+| `ip[10-2] = 0`, `len-14 > 100`, `64-ip[8] = 3` | Subtraction. libpcap needs spaces around the `-` | Deliberate |
 
 ### Rejected here, accepted by libpcap
 
