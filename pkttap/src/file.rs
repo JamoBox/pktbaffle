@@ -24,7 +24,7 @@ use pcap_file::pcapng::blocks::interface_description::{
 };
 use pcap_file::pcapng::Block;
 use pcap_file::pcapng::PcapNgReader;
-use pcap_file::{DataLink, Endianness};
+use pcap_file::{DataLink, Endianness, PcapError};
 use pktbaffle::ast::Expr;
 use pktbaffle::bpf::Program;
 
@@ -96,8 +96,8 @@ pub struct FileCapture {
     link_type: LinkType,
     /// Reusable per-packet byte buffer that yielded `PacketRef`s borrow from.
     scratch: Vec<u8>,
-    /// Set when the reader fails. It does not move past data it can't read, so
-    /// another read would fail in the same way (#317).
+    /// Set when the reader fails and can't be moved past the data it failed on.
+    /// Another read would fail in the same way (#317).
     failed: bool,
 }
 
@@ -246,6 +246,16 @@ fn fill_scratch(scratch: &mut Vec<u8>, src: &[u8]) -> usize {
     scratch.len()
 }
 
+/// Unwrap what the reader returned, and set `failed` if that is an error.
+fn read<T>(
+    next: Option<std::result::Result<T, PcapError>>,
+    failed: &mut bool,
+) -> Result<Option<T>> {
+    let next = next.transpose();
+    *failed = next.is_err();
+    Ok(next?)
+}
+
 /// Sets `failed` if the reader can't go on, but not for an error in a packet that
 /// it has moved past.
 fn fetch_pcap(
@@ -256,9 +266,7 @@ fn fetch_pcap(
     let header = r.header();
     // `next_packet` rejects packets that were longer than the snaplen on the
     // wire, and does not move past a packet that it rejects (#313).
-    let raw = r.next_raw_packet().transpose();
-    *failed = raw.is_err();
-    let Some(raw) = raw? else {
+    let Some(raw) = read(r.next_raw_packet(), failed)? else {
         return Ok(None);
     };
     // `u32::MAX` turns off the crate's own snaplen checks.
@@ -284,10 +292,17 @@ fn fetch_pcapng(
 ) -> Result<Option<PktMeta>> {
     loop {
         let endianness = r.section().endianness;
-        let block = r.next_block().transpose();
-        *failed = block.is_err();
-        let Some(block) = block? else {
-            return Ok(None);
+        let block = match read(r.next_block(), failed) {
+            Ok(Some(block)) => block,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                // If only the contents of the block are bad, step over it. Not
+                // after an I/O error: the block may not be damaged.
+                if !matches!(e, Error::Pcap(PcapError::IoError(_))) {
+                    *failed = !matches!(r.next_raw_block(), Some(Ok(_)));
+                }
+                return Err(e);
+            }
         };
         let (data, interface, raw_ts, orig_len) = match block {
             // `pcap-file` ignores the resolution and takes the field for nanoseconds.

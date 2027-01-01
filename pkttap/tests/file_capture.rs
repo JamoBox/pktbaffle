@@ -497,19 +497,23 @@ fn damaged_files_end_after_one_error() {
     let pcapng = common::pcapng_bytes(&[ETHERNET], &[(0, &pkt), (0, &pkt)]);
     // Where the captured length of the second packet is.
     let pcap_len = 24 + (16 + pkt.len()) + 8;
-    let pcapng_len = 48 + (pcapng.len() - 48) / 2 + 20;
-    let corrupt = |bytes: &[u8], at: usize| {
+    // Where the total length of the second block is.
+    let pcapng_len = 48 + (pcapng.len() - 48) / 2 + 4;
+    let corrupt = |bytes: &[u8], at: usize, len: usize| {
         let mut bytes = bytes.to_vec();
-        assert_eq!(bytes[at..at + 4], (pkt.len() as u32).to_le_bytes());
+        assert_eq!(bytes[at..at + 4], (len as u32).to_le_bytes());
         bytes[at..at + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
         bytes
     };
     for (name, bytes) in [
         ("pcap, cut", pcap[..pcap.len() - 1].to_vec()),
         ("pcap, cut in a header", pcap[..pcap_len].to_vec()),
-        ("pcap, captured length", corrupt(&pcap, pcap_len)),
+        ("pcap, captured length", corrupt(&pcap, pcap_len, pkt.len())),
         ("pcapng, cut", pcapng[..pcapng.len() - 1].to_vec()),
-        ("pcapng, captured length", corrupt(&pcapng, pcapng_len)),
+        (
+            "pcapng, block length",
+            corrupt(&pcapng, pcapng_len, (pcapng.len() - 48) / 2),
+        ),
     ] {
         let tmp = common::temp_file(&bytes);
         let mut cap = Capture::from_file(tmp.path()).open().unwrap();
@@ -518,6 +522,39 @@ fn damaged_files_end_after_one_error() {
         for _ in 0..2 {
             assert!(matches!(cap.next(), Ok(None)), "{name}");
         }
+    }
+}
+
+/// A pcapng block with bad contents but a good length is an error once, and
+/// reading goes on with the next block.
+#[test]
+fn bad_pcapng_blocks_are_stepped_over() {
+    let (a, b) = ([1u8; 20], [2u8; 24]);
+    let good = common::pcapng_bytes(&[ETHERNET], &[(0, &a), (0, &b)]);
+    let second = 48 + 32 + a.len();
+    let block = |kind: u32, body: &[u8]| {
+        let len = (12 + body.len() as u32).to_le_bytes();
+        [&kind.to_le_bytes()[..], &len, body, &len].concat()
+    };
+    let packet = |captured: u32, rest: &[u8]| {
+        let fields = [0, 0, 0, captured, 20].map(u32::to_le_bytes).concat();
+        block(6, &[&fields, &a[..], rest].concat())
+    };
+    for (name, bad) in [
+        ("captured length", packet(0x7fff_ffff, &[])),
+        // `epb_flags` with a length of 200.
+        ("option", packet(20, &[2, 0, 200, 0])),
+        // An IPv4 record of 2 bytes.
+        ("name resolution", block(4, &[1, 0, 2, 0, 9, 9, 0, 0])),
+    ] {
+        let mut bytes = good.clone();
+        bytes.splice(second..second, bad);
+        let tmp = common::temp_file(&bytes);
+        let mut cap = Capture::from_file(tmp.path()).open().unwrap();
+        assert_eq!(cap.next().unwrap().unwrap().data(), a, "{name}");
+        assert!(cap.next().is_err(), "{name}");
+        assert_eq!(cap.next().unwrap().unwrap().data(), b, "{name}");
+        assert!(cap.next().unwrap().is_none(), "{name}");
     }
 }
 
