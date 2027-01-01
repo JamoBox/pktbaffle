@@ -144,8 +144,9 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
             (bpf::BPF_MISC, bpf::BPF_TAX) => out.push(Insn::mov64_reg(R6, R4)),
             (bpf::BPF_ALU, _) if src == R6 => {
                 match insn.code & 0xf0 {
-                    // Classic BPF drops the packet; eBPF makes the result 0.
-                    bpf::BPF_DIV => {
+                    // Classic BPF drops the packet; eBPF makes a quotient 0
+                    // and a remainder the dividend.
+                    bpf::BPF_DIV | bpf::BPF_MOD => {
                         jumps.push((out.len(), drop));
                         out.push(Insn::jeq_imm(R6, 0, 0));
                     }

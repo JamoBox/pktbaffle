@@ -670,8 +670,8 @@ fn size_bits(size: AccessSize) -> u16 {
     }
 }
 
-fn alu_op(op: ArithOp) -> Result<u16> {
-    Ok(match op {
+fn alu_op(op: ArithOp) -> u16 {
+    match op {
         ArithOp::And => BPF_AND,
         ArithOp::Or => BPF_OR,
         ArithOp::Xor => BPF_XOR,
@@ -679,12 +679,10 @@ fn alu_op(op: ArithOp) -> Result<u16> {
         ArithOp::Sub => BPF_SUB,
         ArithOp::Mul => BPF_MUL,
         ArithOp::Div => BPF_DIV,
-        ArithOp::Mod => {
-            return unsupported("modulo (%) is not supported in byte-access expressions")
-        }
+        ArithOp::Mod => BPF_MOD,
         ArithOp::Shl => BPF_LSH,
         ArithOp::Shr => BPF_RSH,
-    })
+    }
 }
 
 fn commutes(op: ArithOp) -> bool {
@@ -2054,7 +2052,7 @@ impl Codegen {
                 }
                 ArithTerm::Binary(op) => {
                     let (l, r) = (shape.left[i], i - 1);
-                    let code = BPF_ALU | alu_op(op)?;
+                    let code = BPF_ALU | alu_op(op);
                     match (terms[l], terms[r]) {
                         (_, ArithTerm::Const(k)) => steps
                             .extend([Step::Emit(Insn::stmt(code | BPF_K, k)), Step::Eval(l, slot)]),

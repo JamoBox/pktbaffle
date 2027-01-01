@@ -37,6 +37,7 @@ pub const BPF_AND: u16 = 0x50;
 pub const BPF_LSH: u16 = 0x60;
 pub const BPF_RSH: u16 = 0x70;
 pub const BPF_NEG: u16 = 0x80;
+pub const BPF_MOD: u16 = 0x90;
 pub const BPF_XOR: u16 = 0xa0;
 
 // ── Jump operations ──────────────────────────────────────────────────────────
@@ -206,6 +207,12 @@ impl Insn {
         Self::stmt(BPF_ALU | BPF_DIV | BPF_K, k)
     }
 
+    /// MOD accumulator by constant `k`.
+    #[inline]
+    pub fn mod_k(k: u32) -> Self {
+        Self::stmt(BPF_ALU | BPF_MOD | BPF_K, k)
+    }
+
     /// LSH accumulator by `k` bits.
     #[inline]
     pub fn lsh_k(k: u32) -> Self {
@@ -334,7 +341,7 @@ pub(crate) fn is_valid_opcode(code: u16) -> bool {
             BPF_ALU => match op {
                 BPF_NEG => src == BPF_K,
                 BPF_ADD | BPF_SUB | BPF_MUL | BPF_DIV | BPF_OR | BPF_AND | BPF_LSH | BPF_RSH
-                | BPF_XOR => true,
+                | BPF_MOD | BPF_XOR => true,
                 _ => false,
             },
             BPF_JMP => match op {
@@ -406,6 +413,7 @@ fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> 
                 BPF_AND => "and",
                 BPF_LSH => "lsh",
                 BPF_RSH => "rsh",
+                BPF_MOD => "mod",
                 BPF_XOR => "xor",
                 _ => "alu?",
             };
@@ -566,6 +574,13 @@ mod tests {
     #[test]
     fn display_and_k() {
         assert_eq!(Insn::and_k(0xff).to_string(), "and      #0xff");
+    }
+
+    #[test]
+    fn display_mod() {
+        assert_eq!(Insn::mod_k(16).to_string(), "mod      #0x10");
+        let mod_x = Insn::stmt(BPF_ALU | BPF_MOD | BPF_X, 0);
+        assert_eq!(mod_x.to_string(), "mod      x");
     }
 
     #[test]

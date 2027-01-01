@@ -41,8 +41,8 @@ use common::ebpf_interp::*;
 use pktbaffle::ebpf::{
     Insn, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_AND, BPF_B, BPF_DIV, BPF_DW, BPF_H, BPF_JEQ, BPF_JGE,
     BPF_JGT, BPF_JLE, BPF_JLT, BPF_JMP, BPF_JMP32, BPF_JNE, BPF_JSET, BPF_K, BPF_LDX, BPF_LSH,
-    BPF_MEM, BPF_MOV, BPF_MUL, BPF_OR, BPF_RSH, BPF_SUB, BPF_W, BPF_X, BPF_XOR, R0, R1, R10, R2,
-    R3, R4, R5, XDP_DROP, XDP_PASS,
+    BPF_MEM, BPF_MOD, BPF_MOV, BPF_MUL, BPF_OR, BPF_RSH, BPF_SUB, BPF_W, BPF_X, BPF_XOR, R0, R1,
+    R10, R2, R3, R4, R5, XDP_DROP, XDP_PASS,
 };
 
 use Endian::{Big, Little};
@@ -606,6 +606,10 @@ mod parity {
         "len - 14 = ip[2:2]",
         "ip[2:2] - ((ip[0] & 0xf) << 2) - ((tcp[12] & 0xf0) >> 2) = 0",
         "not ip[2:2] / ip[1] = 0", // divides by zero
+        "ip[0] % 16 = 5",
+        "ip[2:2] % ip[8] = 40",
+        "ip[16:4] % -16 = 0xc0a80101",
+        "not ip[2:2] % ip[1] = 1", // divides by zero
         "100 - ip[8] = 36",
         "1 << ip[8] = 0", // by more than 31
         "0xffffffff >> tcp[13] = 0x3fffffff",

@@ -928,6 +928,7 @@ fn byte_access_arithmetic() {
         "tcp[0]>>2 = 2",
         "ip[4:2]*2 < 100",
         "ip[4:2]/2 < 50",
+        "ip[4:2]%7 < 5",
         // The original & mask form must still work exactly as before.
         "tcp[13] & 0x02 != 0",
         // Multiple ALU ops chained: tcp[13]&0x17|0x02 = 0x02
@@ -940,6 +941,20 @@ fn byte_access_divide_by_zero_is_error() {
     // Division by zero constant must return a codegen error, not panic.
     let result = compile("ip[8]/0 < 64", LinkType::Ethernet, Target::Classic);
     assert!(result.is_err(), "ip[8]/0 should fail with a codegen error");
+}
+
+#[test]
+fn modulus_by_zero_is_error() {
+    // libpcap 1.10.4: "modulus by zero".
+    for filter in ["ip[1] % 0 = 1", "ip[8] % (1 - 1) = 1"] {
+        for target in [Target::Classic, Target::Extended] {
+            let err = compile(filter, LinkType::Ethernet, target).unwrap_err();
+            assert!(
+                err.to_string().contains("modulus by zero"),
+                "{filter}: {err}"
+            );
+        }
+    }
 }
 
 // ── Codegen robustness: jumps longer than 255 instructions ────────────────────
@@ -1135,6 +1150,21 @@ fn byte_access_arithmetic_folds_like_libpcap() {
     }
 }
 
+/// A divisor or shift count is checked by its value. libpcap rejects the left
+/// filters, because of the first number in it.
+#[test]
+fn divisors_and_shift_counts_go_by_their_value() {
+    for (filter, plain) in [
+        ("ip[0] / (0 + 2) = 1", "ip[0] / 2 = 1"),
+        ("ip[0] % (0 + 2) = 1", "ip[0] % 2 = 1"),
+        ("ip[0] >> (32 - 4) = 0", "ip[0] >> 28 = 0"),
+        ("ip[1 << (33 - 32)] = 0", "ip[2] = 0"),
+    ] {
+        let parse = |f| pktbaffle::parse(f).unwrap_or_else(|e| panic!("{f}: {e}"));
+        assert_eq!(parse(filter), parse(plain), "{filter} vs {plain}");
+    }
+}
+
 #[test]
 fn malformed_relations_are_parse_errors() {
     for filter in [
@@ -1155,14 +1185,9 @@ fn malformed_relations_are_parse_errors() {
         "ip[0] + = 1",
         "ip[(1] = 1",
         "ip[] = 1",
-        // ... and a divisor or shift count, going by its first literal alone.
+        // ... and a divisor of 0 or a shift count over 31.
         "ip[0] / (1 - 1) = 1",
-        "ip[0] / (0 + 2) = 1",
         "ip[0] >> (16 + 16) = 0",
-        "ip[0] >> (32 - 4) = 0",
-        // For a field that literal is in its offset.
-        "ip[8] / ip[0] = 1",
-        "ip[8] << ip[32] = 1",
         // No comparison (#169, #206).
         "len & 1",
         "tcp[13] & 2",
