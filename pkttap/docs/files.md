@@ -29,7 +29,9 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
-`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors.
+`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors. If the header of a packet is invalid, `next()` returns an error and the next call goes on with the next packet.
+
+A packet that the snaplen cut short, as in files from `tcpdump -s`, has `is_truncated()` set, and `orig_len()` is its length on the wire.
 
 ### Reading a pcapng file
 
@@ -45,7 +47,6 @@ while let Some(pkt) = cap.next()? {
 
 #### Limitations
 
-- In a pcap file, a packet that was longer on the wire than the snaplen of the file is an error, so files written with `tcpdump -s` may not be readable.
 - pcapng timestamps are taken for nanoseconds. Most tools write microseconds, and `timestamp()` is wrong for their files.
 
 ### Filtering while reading

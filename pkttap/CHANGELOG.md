@@ -53,6 +53,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   concatenated files. Packets of later sections got the link types of the first.
 - **A pcapng packet from an interface that the file does not describe is an
   error**, as in libpcap. It was read as Ethernet.
+- **pcap files with packets cut short by the snaplen can be read** (#313), e.g.
+  from `tcpdump -s`. A packet longer than the snaplen on the wire was an error,
+  and so was every read after it. After a packet with an invalid header, `next()`
+  now goes on with the next packet.
 - **`CaptureBuilder::buffer_timeout` takes effect.** It was ignored. It now sets
   Npcap's read timeout on Windows, `BIOCSRTIMEOUT` on macOS and the ring's
   `retire_timeout` on Linux. Without a ring, Linux delivers each packet at once,

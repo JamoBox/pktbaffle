@@ -21,7 +21,7 @@ use std::time::Duration;
 use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::Block;
 use pcap_file::pcapng::PcapNgReader;
-use pcap_file::DataLink;
+use pcap_file::{DataLink, PcapError};
 use pktbaffle::ast::Expr;
 use pktbaffle::bpf::Program;
 
@@ -220,15 +220,22 @@ fn fetch_pcap(
     r: &mut PcapReader<BufReader<File>>,
     scratch: &mut Vec<u8>,
 ) -> Result<Option<PktMeta>> {
-    let datalink = r.header().datalink;
-    let Some(pkt) = r.next_packet().transpose()? else {
+    let header = r.header();
+    // `next_packet` rejects packets that were longer than the snaplen on the
+    // wire, and does not move past a packet that it rejects (#313).
+    let Some(raw) = r.next_raw_packet().transpose()? else {
         return Ok(None);
     };
+    if raw.incl_len > header.snaplen {
+        return Err(PcapError::InvalidField("PacketHeader incl_len > snap_len").into());
+    }
+    // `u32::MAX` turns off the crate's own snaplen checks.
+    let pkt = raw.try_into_pcap_packet(header.ts_resolution, u32::MAX)?;
     Ok(Some(PktMeta {
         len: fill_scratch(scratch, &pkt.data),
         ts: pkt.timestamp,
         orig_len: pkt.orig_len,
-        datalink,
+        datalink: header.datalink,
     }))
 }
 
