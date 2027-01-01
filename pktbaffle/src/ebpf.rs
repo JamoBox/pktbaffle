@@ -88,7 +88,10 @@ pub const XDP_DROP: i32 = 1;
 /// XDP return code: pass the packet up the networking stack.
 pub const XDP_PASS: i32 = 2;
 
-/// A single eBPF instruction (8 bytes, little-endian on the wire).
+/// A single eBPF instruction (8 bytes).
+///
+/// This is the layout of the kernel's `struct bpf_insn` on little-endian hosts.
+/// On big-endian hosts the kernel has `dst` in the high half of `regs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Insn {
@@ -287,7 +290,8 @@ impl Insn {
         Self::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
     }
 
-    /// Encode as 8 raw bytes (little-endian, matching Linux bpf_insn layout).
+    /// Encode as 8 raw bytes (little-endian). This matches the kernel's
+    /// `struct bpf_insn` on little-endian hosts only.
     pub fn to_le_bytes(self) -> [u8; 8] {
         let mut b = [0u8; 8];
         b[0] = self.code;
@@ -324,7 +328,8 @@ impl Program {
         self.insns.is_empty()
     }
 
-    /// Encode as raw bytes (8 bytes per instruction, little-endian).
+    /// Encode as raw bytes (8 bytes per instruction, little-endian). `bpf(2)`
+    /// takes them as they are on little-endian hosts only; see [`Insn`].
     pub fn to_le_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.insns.len() * 8);
         for insn in &self.insns {

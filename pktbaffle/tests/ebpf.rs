@@ -8,7 +8,7 @@
 
 use pktbaffle::ebpf::{
     Insn, BPF_ALU, BPF_ALU64, BPF_END, BPF_EXIT, BPF_H, BPF_JGT, BPF_JMP, BPF_JNE, BPF_K, BPF_LDX,
-    BPF_MEM, BPF_MOV, BPF_TO_BE, BPF_W, BPF_X, R1, R2, R3, R4, XDP_DROP, XDP_PASS,
+    BPF_MEM, BPF_MOV, BPF_SUB, BPF_TO_BE, BPF_W, BPF_X, R1, R2, R3, R4, R5, R6, XDP_DROP, XDP_PASS,
 };
 use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
@@ -173,6 +173,48 @@ fn rawip_ether_host_is_error() {
 fn to_le_bytes_length_matches_instruction_count() {
     let prog = compile("tcp port 80", LinkType::Ethernet, Target::Extended).unwrap();
     assert_eq!(prog.to_le_bytes().len(), prog.len() * 8);
+}
+
+// ── Capabilities ──────────────────────────────────────────────────────────────
+
+/// The README and `Target::Extended` say which filters need CAP_PERFMON (#216).
+/// The verifier (checked on Linux 6.18) wants it for two instructions: adding a
+/// register to a packet pointer, and subtracting one packet pointer from another.
+#[test]
+fn filters_documented_as_needing_cap_perfmon() {
+    let needs_perfmon = |filter: &str| {
+        ebpf_eth(filter).iter().any(|i| {
+            *i == Insn::add64_reg(R5, R6)
+                || *i == Insn::new(BPF_ALU64 | BPF_SUB | BPF_X, R4, R2, 0, 0)
+        })
+    };
+    for filter in [
+        "port 80",
+        "tcp port 443",
+        "portrange 1-1024",
+        "tcp[13] & 2 != 0",
+        "udp[0] = 1",
+        "icmp[0] = 8",
+        "len > 100",
+        "less 64",
+        "greater 64",
+        "ip protochain 6",
+        "ether[ether[0]] = 1",
+    ] {
+        assert!(needs_perfmon(filter), "{filter}");
+    }
+    for filter in [
+        "tcp",
+        "ip",
+        "host 1.2.3.4",
+        "net 10.0.0.0/8",
+        "ether host aa:bb:cc:dd:ee:ff",
+        "vlan 100",
+        "ip[8] = 64",
+        "icmp6[0] = 128",
+    ] {
+        assert!(!needs_perfmon(filter), "{filter}");
+    }
 }
 
 // ── Target enum distinguishes programs ────────────────────────────────────────

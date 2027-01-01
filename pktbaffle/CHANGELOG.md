@@ -74,6 +74,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without `ether`), `vlan` and `mpls`. They read other fields of the cooked
   header, so they missed what they should match and `ether dst` could match
   anything. They are now an `Err(CodegenError)`; `pppoes and mpls` still works.
+- **Documentation of what the kernel accepts.** Extended programs for filters on
+  ports, transport-header fields or `len` need `CAP_PERFMON` to load (#216), and
+  their length is not checked against the kernel's limits (#237).
+  `to_le_bytes()` gives the kernel's layout on little-endian hosts only (#217).
+- The entry for 0.2.0 no longer claims that `codegen` is private and that every
+  `ast` type is `#[non_exhaustive]` (#218).
 
 ### Fixed
 
@@ -487,11 +493,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking)
 
-- Internal modules (`lexer`, `parser`, `codegen`) are now sealed — they are no
-  longer accessible from outside the crate. Only the public API surface
-  (`compile`, `ast`, `vm`, error types) remains stable.
-- `ast` types are now marked `#[non_exhaustive]`. Match arms must include a
-  wildcard to remain forward-compatible.
+- The internal modules `lexer` and `parser` are now sealed — they are no longer
+  accessible from outside the crate. `codegen`, `ebpf_codegen` and `optimizer`
+  are still public.
+- The `ast` types `Primitive`, `Expr`, `ArithOp`, `CmpOp`, `CmpRhs` and
+  `ByteAccess` are now marked `#[non_exhaustive]`. Match arms must include a
+  wildcard to remain forward-compatible. The other `ast` types are not marked.
 
 ### Added
 
