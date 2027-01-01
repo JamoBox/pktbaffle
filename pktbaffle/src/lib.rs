@@ -20,7 +20,7 @@
 //! assert!(prog.len() > 0);
 //! let bytes = prog.to_le_bytes(); // 8 bytes per instruction, little-endian
 //!
-//! // eBPF — load as an XDP program
+//! // eBPF — load as an XDP program (this one needs CAP_PERFMON, see `Target::Extended`)
 //! let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended).unwrap();
 //! let bytes = prog.to_le_bytes();
 //! ```
@@ -127,6 +127,29 @@ pub enum Target {
     ///
     /// The program reads `struct xdp_md` and returns `XDP_PASS` for a match
     /// and `XDP_DROP` otherwise; it cannot be used with other program types.
+    ///
+    /// # Loading
+    ///
+    /// Loading an XDP program takes `CAP_BPF` and `CAP_NET_ADMIN`. The verifier
+    /// also wants `CAP_PERFMON` (or `CAP_SYS_ADMIN`, which root has) for filters
+    /// that use the packet length or an offset known only at run time:
+    ///
+    /// - `port` and `portrange`, and `tcp[...]`, `udp[...]` and other fields
+    ///   after the IPv4 header, whose length varies
+    /// - `len`, `less` and `greater`
+    /// - `protochain`, and offsets computed from the packet, such as
+    ///   `ether[ether[0]]`
+    ///
+    /// Without it `bpf(2)` fails with `EACCES`. `tcp`, `host`, `net`, `ip[8] = 64`
+    /// and the like do not need it.
+    ///
+    /// # Program size
+    ///
+    /// [`compile`] does not check the program against the kernel's limits, so
+    /// `bpf(2)` can still refuse a long one with `E2BIG`. The kernel takes at most
+    /// 1,000,000 instructions, but the verifier usually gives up long before that,
+    /// at 8192 branches left to follow: about 4100 IPv4 hosts joined by `or` on
+    /// Linux 6.18.
     Extended,
 }
 
@@ -153,9 +176,12 @@ impl Program {
 
     /// Encode the program as raw bytes (8 bytes per instruction, little-endian).
     ///
-    /// The layout matches the kernel's `struct sock_filter` (cBPF) or
-    /// `struct bpf_insn` (eBPF), making the output ready for direct use
-    /// with kernel APIs such as `SO_ATTACH_FILTER` or `bpf(2)`.
+    /// On a little-endian host (x86_64, arm64) this is the layout of the kernel's
+    /// `struct sock_filter` (cBPF) or `struct bpf_insn` (eBPF), as used by
+    /// `SO_ATTACH_FILTER` and `bpf(2)`. Those structs are in host byte order, so
+    /// on a big-endian host the bytes are not a valid program. Use the
+    /// instructions themselves there: [`bpf::Insn`] has the kernel's layout on
+    /// every host, and [`ebpf::Insn`] needs the two halves of `regs` swapped.
     ///
     /// # Example
     ///
@@ -235,6 +261,7 @@ impl Program {
 /// [`bpf::BPF_MAXINSNS`] (4096) instructions, which the kernel would reject at
 /// `SO_ATTACH_FILTER`. A program under that length can
 /// still be refused there with `ENOMEM`; see [`bpf::BPF_MAXINSNS`].
+/// The length of a [`Target::Extended`] program is not checked; see there.
 pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> {
     compile_expr(&parse(filter)?, link, target)
 }

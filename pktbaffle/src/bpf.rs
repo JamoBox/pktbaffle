@@ -1,8 +1,8 @@
 //! Classic BPF (cBPF) instruction encoding.
 //!
 //! Each instruction is a 64-bit struct: opcode (16), jump-true (8),
-//! jump-false (8), constant (32).  This matches the kernel `struct bpf_insn`
-//! / `struct sock_filter` layout.
+//! jump-false (8), constant (32).  [`Insn`] has the layout of the kernel's
+//! `struct bpf_insn` / `struct sock_filter`, in host byte order like them.
 
 // ── Instruction classes ──────────────────────────────────────────────────────
 pub const BPF_LD: u16 = 0x00;
@@ -303,7 +303,8 @@ impl Insn {
         Self::stmt(BPF_RET | BPF_K, k)
     }
 
-    /// Encode as 8 raw bytes (little-endian, matching Linux sock_filter).
+    /// Encode as 8 raw bytes (little-endian). This matches the kernel's
+    /// `struct sock_filter` on little-endian hosts only.
     pub fn to_le_bytes(self) -> [u8; 8] {
         let mut b = [0u8; 8];
         b[0..2].copy_from_slice(&self.code.to_le_bytes());
@@ -483,7 +484,9 @@ impl Program {
     }
 
     /// Encode the entire program as raw bytes (8 bytes per instruction,
-    /// little-endian), suitable for writing to `/dev/bpf` or a raw socket.
+    /// little-endian). This is what `SO_ATTACH_FILTER` and `BIOCSETF` take on
+    /// little-endian hosts only; [`instructions`](Self::instructions) has the
+    /// kernel's layout on every host.
     pub fn to_le_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.insns.len() * 8);
         for insn in &self.insns {
