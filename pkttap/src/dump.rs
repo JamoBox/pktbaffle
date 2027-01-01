@@ -168,9 +168,8 @@ impl DumpBuilder {
     /// # Errors
     ///
     /// - [`Error::Platform`] if [`link_type`](Self::link_type) was not set, or if
-    ///   the extension is not `.pcap` or `.pcapng` in any case. The extension is
-    ///   checked last, so even then the file has been created, or emptied if it
-    ///   existed.
+    ///   the extension is not `.pcap` or `.pcapng` in any case. No file is
+    ///   created or overwritten then.
     /// - [`Error::Io`] or [`Error::PermissionDenied`] if the file can't be created.
     /// - [`Error::Pcap`] if the header can't be written.
     pub fn open(self) -> Result<Dump> {
@@ -187,19 +186,19 @@ impl DumpBuilder {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let file = File::create(&self.path)?;
-
+        // Each arm creates the file itself, so that an unknown extension leaves an
+        // existing file alone.
         let inner = match ext.as_str() {
             "pcap" => {
                 let header = PcapHeader {
                     datalink: link_type_to_datalink(lt),
                     ..Default::default()
                 };
-                let w = PcapWriter::with_header(file, header)?;
+                let w = PcapWriter::with_header(File::create(&self.path)?, header)?;
                 Inner::Pcap(w)
             }
             "pcapng" => {
-                let mut w = PcapNgWriter::new(file)?;
+                let mut w = PcapNgWriter::new(File::create(&self.path)?)?;
                 w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
                     linktype: link_type_to_datalink(lt),
                     snaplen: 65535,
