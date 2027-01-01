@@ -22,8 +22,8 @@
 //!
 //! A `name` is a word that is no keyword, or any word after a `\`. `port` and
 //! `portrange` take service names, `proto` and `protochain` protocol names.
-//! `ether proto`, `ip proto`, `ip6 proto` and the `protochain`s also take a
-//! keyword without the `\`, which libpcap does not.
+//! `ether proto`, `ip proto`, `ip6 proto`, `ip protochain` and `ip6 protochain`
+//! also take a keyword without the `\`, which libpcap does not.
 
 use std::net::IpAddr;
 
@@ -227,6 +227,8 @@ enum IdKind {
     EtherHost,
     EtherProto,
     AnyIpProto,
+    /// `protochain`, for IPv4 and IPv6.
+    AnyIpProtoChain,
     /// `ip proto`, `ip6 protochain`, ...: what the number builds.
     IpProto(fn(u8) -> Primitive),
 }
@@ -481,6 +483,7 @@ impl Parser<'_> {
                     | Token::Igmp
                     | Token::Sctp
                     | Token::Proto
+                    | Token::Protochain
                     | Token::Ah
                     | Token::Esp
                     | Token::Pim
@@ -541,6 +544,7 @@ impl Parser<'_> {
         let number = match (self.cur_tok(), self.peek_tok(1)) {
             _ if ether => None,
             (Some(Token::Proto), _) => Some((1, IdKind::AnyIpProto)),
+            (Some(Token::Protochain), _) => Some((1, IdKind::AnyIpProtoChain)),
             (Some(Token::Ip), Some(Token::Proto)) => {
                 Some((2, IdKind::IpProto(|n| Primitive::Proto(Proto::Num(n)))))
             }
@@ -651,6 +655,12 @@ impl Parser<'_> {
             IdKind::EtherProto => Primitive::EtherProto(self.parse_ethertype()?),
             // No keywords: libpcap rejects `proto tcp`.
             IdKind::AnyIpProto => Primitive::AnyIpProto(self.parse_proto_id()?),
+            IdKind::AnyIpProtoChain => {
+                let n = self.parse_proto_id()?;
+                let [v4, v6] = [Primitive::IpProtoChain(n), Primitive::Ip6ProtoChain(n)]
+                    .map(|p| Box::new(Expr::Primitive(p)));
+                return Ok(Expr::Or(v4, v6));
+            }
             IdKind::IpProto(primitive) => primitive(self.parse_proto_num()?),
         };
         let v6 = match prim {
