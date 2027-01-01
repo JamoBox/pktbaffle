@@ -242,7 +242,8 @@ pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> 
 /// `ip broadcast` needs to tell a broadcast address. Nothing else uses it.
 ///
 /// This is the `netmask` argument of libpcap's `pcap_compile`. As there,
-/// 255.255.255.255 means that it is not known.
+/// `ip broadcast` is an error with 255.255.255.255, which has no host bits, and
+/// matches every IPv4 packet with 255.255.255.254.
 ///
 /// # Example
 ///
@@ -258,7 +259,8 @@ pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> 
 ///
 /// # Errors
 ///
-/// As [`compile`], but `ip broadcast` compiles.
+/// As [`compile`], but `ip broadcast` compiles unless `netmask` is
+/// 255.255.255.255.
 pub fn compile_with_netmask(
     filter: &str,
     link: LinkType,

@@ -370,7 +370,7 @@ let netmask = [255, 255, 255, 0].into(); // a std::net::Ipv4Addr
 let prog = compile_with_netmask("ip broadcast", LinkType::Ethernet, Target::Classic, netmask)?;
 ```
 
-With `compile`, or the netmask 255.255.255.255, `ip broadcast` is a `CodegenError`. To match only the limited broadcast address, write `ip dst host 255.255.255.255`. For `codegen::compile_linux_live` and the other functions that take a parsed filter, call `Expr::set_netmask` on it first.
+With `compile`, or the netmask 255.255.255.255, `ip broadcast` is a `CodegenError`. With 255.255.255.254 it matches every IPv4 packet, as in libpcap, because the one host bit is always all ones or all zeros. To match only the limited broadcast address, write `ip dst host 255.255.255.255`. For `codegen::compile_linux_live` and the other functions that take a parsed filter, call `Expr::set_netmask` on it first.
 
 `ip multicast` includes 240.0.0.0/4, which is not multicast, because libpcap does. The `ether` ones, and `broadcast` and `multicast` alone, which mean the same, need `LinkType::Ethernet`.
 

@@ -1467,12 +1467,17 @@ impl Codegen {
     }
 
     /// As in libpcap, the host bits are all zeros or all ones, and a netmask
-    /// without host bits counts as unknown (#159).
+    /// without host bits is an error (#159).
     fn emit_ip_broadcast(&mut self, netmask: Option<Ipv4Addr>) -> Result<Patches> {
-        let Some(netmask) = netmask.filter(|m| *m != Ipv4Addr::BROADCAST) else {
+        let Some(netmask) = netmask else {
             return unsupported("netmask not known, so 'ip broadcast' not supported");
         };
         let host_bits = !u32::from(netmask);
+        if host_bits == 0 {
+            return unsupported(
+                "netmask 255.255.255.255 has no host bits, so 'ip broadcast' not supported",
+            );
+        }
         let mut p = self.emit_ethertype(0x0800)?;
         let dst = self.net_offset() + 16;
         self.push(Insn::ldw_abs(dst));

@@ -10,9 +10,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`CaptureBuilder::netmask` and `FanoutGroup::netmask`**
   ([#159](https://github.com/JamoBox/pktbaffle/issues/159)) give the IPv4 netmask
-  that `ip broadcast` in a filter string needs, as in libpcap. Without one,
-  opening a capture with such a filter is now an error; it matched only
-  255.255.255.255.
+  that `ip broadcast` in a filter string needs, as in libpcap.
+
+### Changed
+
+- **Breaking: `ip broadcast` in a filter string needs a netmask**
+  ([#159](https://github.com/JamoBox/pktbaffle/issues/159)), and matches
+  destinations whose host bits are all ones or all zeros. Without a netmask,
+  opening the capture is now an error. It matched only 255.255.255.255, for which
+  you can write `ip dst host 255.255.255.255`.
 
 ### Fixed
 

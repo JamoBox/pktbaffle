@@ -302,7 +302,7 @@ fn broadcast_and_multicast() {
 }
 
 /// As in libpcap 1.10.3, `ip broadcast` needs a netmask, and 255.255.255.255
-/// (`PCAP_NETMASK_UNKNOWN`) is none (#159).
+/// (`PCAP_NETMASK_UNKNOWN`) is an error too (#159).
 #[test]
 fn ip_broadcast_needs_a_netmask() {
     use pktbaffle::{codegen::compile_linux_live, compile_with_netmask, parse};
@@ -311,15 +311,17 @@ fn ip_broadcast_needs_a_netmask() {
     for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
         for f in ["ip broadcast", "tcp or not ip broadcast"] {
             let mut expr = parse(f).unwrap();
-            let mut errors = vec![live(&expr, link)];
+            let unknown = "netmask not known";
+            let mut errors = vec![(live(&expr, link), unknown)];
             for target in [Target::Classic, Target::Extended] {
                 compile_with_netmask(f, link, target, [255, 255, 255, 0].into()).unwrap();
-                errors.push(compile(f, link, target));
-                errors.push(compile_with_netmask(f, link, target, [255; 4].into()));
+                errors.push((compile(f, link, target), unknown));
+                let slash_32 = compile_with_netmask(f, link, target, [255; 4].into());
+                errors.push((slash_32, "no host bits"));
             }
-            for e in errors {
+            for (e, want) in errors {
                 let e = e.unwrap_err().to_string();
-                assert!(e.contains("netmask not known"), "{f} {link:?}: {e}");
+                assert!(e.contains(want), "{f} {link:?}: {e}");
             }
             expr.set_netmask([255, 255, 255, 0].into());
             live(&expr, link).unwrap();
