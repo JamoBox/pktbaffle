@@ -86,7 +86,7 @@ $ cargo run --example dump_filter -- --ebpf "tcp port 80"
 
 The filter language is identical to the one accepted by `tcpdump` and `pcap_compile(3)`. A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
 
-Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
+Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. Twelve digits in a row are always a [MAC address](#ethernet-and-link-layer), so `len = 000000000012` is an error, as in libpcap. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
 
 ### IP hosts and networks
 
@@ -158,7 +158,7 @@ Service names come from a built-in copy of Debian 12's `/etc/services`, aliases 
 - A service listed for only one of TCP and UDP matches only that protocol: `port http` is `tcp port 80`, and `udp port http` is an error. One listed for both matches SCTP as well.
 - A `portrange` splits at its first `-` and needs a name or number on both sides. It is limited to one protocol only if both ends are services of that protocol. `portrange ftp-data` is therefore an error, but `port ftp-data` and `portrange 20-ftp-data` work.
 - Numbers in a `portrange` are decimal, so `010-020` is ports 10 to 20, while `port 010` is port 8 as a leading `0` means octal everywhere else.
-- Hex numbers (`portrange 0x50-0x5a`) and spaces around the `-` (`portrange 80 - 90`) work in a range, unlike in libpcap.
+- Hex numbers (`portrange 0x50-0x5a`) and spaces around the `-` (`portrange 80 - 90`) work in a range, unlike in libpcap. With spaces, `08` and `09` are still errors: write `portrange 08-09` or `portrange 8 - 9`.
 
 ### Protocols
 
@@ -472,7 +472,7 @@ tcp[((tcp[12] & 0xf0) >> 2):4] == 0x47455420  # TCP payload starts with "GET "
 tcp and ip[2:2] - ((ip[0] & 0xf) << 2) - ((tcp[12] & 0xf0) >> 2) != 0  # has payload
 ```
 
-A `-` between numbers, named constants or `len` subtracts with or without spaces: `ip[10-2]` and `len-14 > 100` work, while libpcap needs `ip[10 - 2]` and `len - 14 > 100`. After a field, `ip[8]-1` works in both.
+A `-` between numbers, named constants, `len` or fields subtracts with or without spaces: `ip[10-2]`, `len-14 > 100` and `64-ip[8] = 3` work, while libpcap needs `ip[10 - 2]`, `len - 14 > 100` and `64 - ip[8] = 3`. After a field, `ip[8]-1` works in both.
 
 Arithmetic is unsigned and 32-bit, with libpcap's operators and precedence, from the tightest: unary `-`, then `*` `/`, `+` `-`, `<<` `>>`, `&`, `|`. So `ip[0] & 0xf << 2` is `ip[0] & (0xf << 2)`; use parentheses to group. `^` and `%` have no precedence in libpcap: everything after them is their right operand, so `1 ^ 2 | 4` is `1 ^ (2 | 4)`. Dividing by zero and shifting a field by more than 31 bits are errors. As in libpcap, so is a divisor written starting with `0` or a shift count starting with a number over 31, whatever it adds up to: `ip[0] >> (32 - 4)`. The number a field starts with is the one in its offset, so `ip[8] / ip[0]` is an error too; write `ip[8] / (1 * ip[0])`. When a filter runs, dividing by a zero from the packet is no match, and shifting by more than 31 gives 0 (the Linux kernel instead uses the low 5 bits of the count in classic programs).
 

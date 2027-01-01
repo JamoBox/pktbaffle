@@ -30,7 +30,7 @@ use std::net::IpAddr;
 
 use crate::ast::*;
 use crate::error::{Error, Result};
-use crate::lexer::{Spanned, Token};
+use crate::lexer::{parse_int, Spanned, Token};
 use crate::services;
 
 /// Parse a slice of [`Spanned`] tokens into a filter expression tree. No tokens
@@ -50,7 +50,7 @@ use crate::services;
 /// // Internal modules (private since 0.2.0); illustrative only.
 /// let src = "tcp port 80";
 /// let tokens = lexer::lex(src).unwrap();
-/// let expr = parser::parse(&tokens).unwrap();
+/// let expr = parser::parse(src, &tokens).unwrap();
 /// println!("{expr:#?}");
 /// ```
 pub fn parse(src: &str, tokens: &[Spanned]) -> Result<Expr> {
@@ -1504,11 +1504,8 @@ impl Parser<'_> {
         if !word.starts_with(|c: char| c.is_ascii_digit()) {
             return self.service(word);
         }
-        let n = match word.strip_prefix("0x").or(word.strip_prefix("0X")) {
-            Some(hex) => u64::from_str_radix(hex, 16),
-            None => word.parse(),
-        };
-        let n = n.map_err(|_| self.err(format!("invalid port number '{word}'")))?;
+        let n = parse_int(word, 10, 0)
+            .map_err(|_| self.err(format!("invalid port number '{word}'")))?;
         Ok((self.bounded("port number", n, u16::MAX)?, None))
     }
 

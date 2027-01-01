@@ -344,7 +344,9 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>> {
             };
             // Unlike in libpcap, `10-2` is a subtraction, or a range of ports.
             if matches!(token, Token::Ident(_)) {
-                if let Some(operands) = split_operands(word, pos) {
+                if let Some(operands) =
+                    split_operands(word, pos, bytes.get(pos + word.len()) == Some(&b'['))
+                {
                     tokens.extend(operands);
                     pos += word.len();
                     continue;
@@ -382,9 +384,10 @@ fn take_while(s: &str, wanted: impl Fn(char) -> bool) -> &str {
 }
 
 /// The tokens of a word like `10-2`, `len-14` or `tcp-syn-1`, or `None` if
-/// anything in it is not a number, a named constant or `len`.
-fn split_operands(word: &str, offset: usize) -> Option<Vec<Spanned>> {
-    let operand = |s: &str| match parse_int(s, 0) {
+/// anything in it is not a number, a named constant or `len`. If the word is
+/// `indexed`, as in `64-ip[8]`, its last operand is the protocol of a field.
+fn split_operands(word: &str, offset: usize, indexed: bool) -> Option<Vec<Spanned>> {
+    let operand = |s: &str| match parse_int(s, 8, 0) {
         Ok(n) => Some(Token::Num(n)),
         Err(_) => Some(keyword_or_ident(s)).filter(|t| matches!(t, Token::Num(_) | Token::Len)),
     };
@@ -400,7 +403,10 @@ fn split_operands(word: &str, offset: usize) -> Option<Vec<Spanned>> {
             let second = hyphens.next().unwrap_or(rest.len());
             [second, first]
                 .into_iter()
-                .find_map(|end| Some((operand(&rest[..end])?, end)))?
+                .find_map(|end| Some((operand(&rest[..end])?, end)))
+                .or_else(|| {
+                    (indexed && !rest.contains('-')).then(|| (keyword_or_ident(rest), rest.len()))
+                })?
         };
         tokens.push(Spanned {
             token,
@@ -433,16 +439,17 @@ fn parse_numlike(raw: &str, offset: usize) -> Result<Token> {
         }
         return Ok(Token::Ipv4(octets, parts));
     }
-    parse_int(raw, offset).map(Token::Num)
+    parse_int(raw, 8, offset).map(Token::Num)
 }
 
-/// Parse an integer literal the way libpcap's scanner does: `0x`/`0X` hex, a
-/// leading `0` octal (so `08` is an error), otherwise decimal, at most 32 bits.
-fn parse_int(raw: &str, offset: usize) -> Result<u64> {
+/// Parse an integer literal of at most 32 bits: `0x`/`0X` hex, otherwise decimal
+/// unless it has a leading `0`. That makes it `zero_radix`, which is 8 in
+/// libpcap's scanner (so `08` is an error) and 10 in a `portrange`.
+pub(crate) fn parse_int(raw: &str, zero_radix: u32, offset: usize) -> Result<u64> {
     let (digits, radix) = if let Some(hex) = raw.strip_prefix("0x").or(raw.strip_prefix("0X")) {
         (hex, 16)
     } else if let Some(oct) = raw.strip_prefix('0').filter(|o| !o.is_empty()) {
-        (oct, 8)
+        (oct, zero_radix)
     } else {
         (raw, 10)
     };
@@ -868,6 +875,8 @@ mod tests {
         assert_eq!(toks("tcp-syn-1"), [Num(2), Minus, Num(1)]);
         assert_eq!(toks("1-tcp-syn"), [Num(1), Minus, Num(2)]);
         assert_eq!(toks("len-14"), [Len, Minus, Num(14)]);
+        assert_eq!(toks("64-ip[")[..3], [Num(64), Minus, Token::Ip]);
+        assert_eq!(toks("64-ip"), [Token::Ident("64-ip".into())]);
         let offsets: Vec<_> = lex("ip tcp-syn-1")
             .unwrap()
             .iter()
