@@ -41,7 +41,9 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
 
-  # ── Tests (all three platforms, only runs if check passes) ──────────────────
+  # ── Tests (only runs if check passes) ───────────────────────────────────────
+  # macOS is tested in nightly.yml only: its hosted runners are scarce, and jobs
+  # that wait for one time out.
   test:
     name: test (${{ matrix.os }})
     needs: check
@@ -49,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
