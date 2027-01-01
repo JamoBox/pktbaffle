@@ -58,8 +58,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   error**, as in libpcap. It was read as Ethernet.
 - **pcap files with packets cut short by the snaplen can be read** (#313), e.g.
   from `tcpdump -s`. A packet longer than the snaplen on the wire was an error,
-  and so was every read after it. After a packet with an invalid header, `next()`
-  now goes on with the next packet.
+  and so was every read after it. As in libpcap, a packet with more captured
+  bytes than the snaplen is cut to it, and a snaplen of 0 means no limit; both
+  were errors. After a packet with an invalid timestamp, `next()` now goes on
+  with the next packet.
 - **pcapng timestamps use the resolution and offset of their interface**
   (#312). They were always taken for nanoseconds, so packets from files in
   microseconds, the default of the format, were dated January 1970. A timestamp

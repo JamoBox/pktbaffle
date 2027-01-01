@@ -453,8 +453,17 @@ fn pcap_packets_longer_than_the_snaplen() {
     assert_eq!((got[1].data(), got[1].orig_len()), (&whole[..], 20));
     assert_eq!(matching(tmp.path(), "greater 1000"), [&cut[..]]);
 
-    // More captured bytes than the snaplen allows is an error, for that packet only.
-    bytes[16..20].copy_from_slice(&39u32.to_le_bytes());
+    // As in libpcap, more captured bytes than the snaplen are cut, and 0 is no limit.
+    for (snaplen, len) in [(39u32, 39), (0, 40)] {
+        bytes[16..20].copy_from_slice(&snaplen.to_le_bytes());
+        let got = common::read_all(common::temp_file(&bytes).path());
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].data(), got[0].orig_len()), (&cut[..len], 1500));
+        assert_eq!(got[1].data(), whole);
+    }
+
+    // An invalid timestamp is an error for that packet only.
+    bytes[28..32].copy_from_slice(&1_000_000u32.to_le_bytes());
     let tmp = common::temp_file(&bytes);
     let mut cap = Capture::from_file(tmp.path()).open().unwrap();
     assert!(cap.next().is_err());

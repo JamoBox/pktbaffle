@@ -24,7 +24,7 @@ use pcap_file::pcapng::blocks::interface_description::{
 };
 use pcap_file::pcapng::Block;
 use pcap_file::pcapng::PcapNgReader;
-use pcap_file::{DataLink, Endianness, PcapError};
+use pcap_file::{DataLink, Endianness};
 use pktbaffle::ast::Expr;
 use pktbaffle::bpf::Program;
 
@@ -265,13 +265,15 @@ fn fetch_pcap(
     let Some(raw) = r.next_raw_packet().transpose()? else {
         return Ok(None);
     };
-    if raw.incl_len > header.snaplen {
-        return Err(PcapError::InvalidField("PacketHeader incl_len > snap_len").into());
-    }
     // `u32::MAX` turns off the crate's own snaplen checks.
     let pkt = raw.try_into_pcap_packet(header.ts_resolution, u32::MAX)?;
+    // As in libpcap, more bytes than the snaplen are cut, and 0 is no limit.
+    let len = match header.snaplen {
+        0 => pkt.data.len(),
+        snaplen => pkt.data.len().min(snaplen as usize),
+    };
     Ok(Some(PktMeta {
-        len: fill_scratch(scratch, &pkt.data),
+        len: fill_scratch(scratch, &pkt.data[..len]),
         ts: pkt.timestamp,
         orig_len: pkt.orig_len,
         datalink: header.datalink,
