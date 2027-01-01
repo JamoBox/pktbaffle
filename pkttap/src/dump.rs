@@ -28,20 +28,64 @@ enum Inner {
 /// A packet sink that writes to a pcap or pcapng file.
 ///
 /// Open via [`Dump::to_file`] and its builder. Write packets one at a
-/// time with [`write_packet`][Dump::write_packet]. Call [`flush`][Dump::flush]
-/// for explicit durability; the internal buffer is also flushed on drop.
+/// time with [`write_packet`][Dump::write_packet]. Each goes to the operating
+/// system at once, so there is nothing to flush, and dropping the `Dump` closes the
+/// file.
+///
+/// For a list of packets, [`dump_packets`](crate::dump_packets) does it all in one
+/// call.
+///
+/// # Example
+///
+/// Save the next 100 packets of a live capture:
+///
+/// ```no_run
+/// use pkttap::{Capture, Dump};
+///
+/// let mut cap = Capture::live("eth0").open()?;
+/// let mut dump = Dump::to_file("out.pcap")
+///     .link_type(cap.link_type())
+///     .open()?;
+///
+/// for _ in 0..100 {
+///     if let Some(pkt) = cap.next()? {
+///         dump.write_packet(pkt)?;
+///     }
+/// }
+/// # Ok::<(), pkttap::Error>(())
+/// ```
+///
+/// # Timestamps
+///
+/// A `.pcap` file holds microseconds, so the rest of a timestamp is lost. A
+/// `.pcapng` file holds nanoseconds.
 pub struct Dump {
     inner: Inner,
 }
 
-/// Builder for a [`Dump`].
+/// Builder for a [`Dump`], from [`Dump::to_file`].
+///
+/// # Example
+///
+/// ```
+/// use pkttap::{Dump, LinkType};
+///
+/// # let dir = tempfile::tempdir()?;
+/// # let path = dir.path().join("out.pcapng");
+/// let dump = Dump::to_file(&path) // ends in .pcapng
+///     .link_type(LinkType::Ethernet)
+///     .open()?;
+/// # Ok::<(), pkttap::Error>(())
+/// ```
 pub struct DumpBuilder {
     path: PathBuf,
     link_type: Option<LinkType>,
 }
 
 impl Dump {
-    /// Begin building a file dump at `path`.
+    /// Begin building a file dump at `path`, which has to end in `.pcap` or
+    /// `.pcapng`. Nothing happens to the file before
+    /// [`open`](DumpBuilder::open).
     pub fn to_file(path: impl AsRef<Path>) -> DumpBuilder {
         DumpBuilder {
             path: path.as_ref().to_owned(),
@@ -56,8 +100,16 @@ impl Dump {
     /// owned [`Packet`](crate::Packet), borrow it with
     /// [`Packet::as_ref`](crate::Packet::as_ref).
     ///
-    /// Errors if the format can't hold the timestamp: after the year 2106 for
-    /// pcap, or 2554 for pcapng.
+    /// The link type of the packet is not checked against that of the file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Pcap`] if writing fails, for example because the disk is full, or if
+    /// a `.pcap` file can't hold the packet: it has over 65,535 bytes of data, or
+    /// more than its [`orig_len`](PacketRef::orig_len).
+    ///
+    /// It is also an error if the format can't hold the timestamp: after the year
+    /// 2106 for pcap, or 2554 for pcapng.
     pub fn write_packet(&mut self, pkt: PacketRef<'_>) -> Result<()> {
         let ts = pkt
             .timestamp()
@@ -96,7 +148,8 @@ impl Dump {
     ///
     /// `File`-backed writers have no Rust-level buffer, so this is a no-op
     /// that always returns `Ok(())`. It exists so callers can use a uniform
-    /// flush-at-checkpoint pattern without conditional logic.
+    /// flush-at-checkpoint pattern without conditional logic. It does not make
+    /// the operating system write the data to disk.
     pub fn flush(&mut self) -> Result<()> {
         Ok(())
     }
@@ -110,6 +163,9 @@ impl Drop for Dump {
 
 impl DumpBuilder {
     /// Set the link-layer type recorded in the file header. Required.
+    ///
+    /// It has to be that of the packets. For those of a capture, pass
+    /// [`Capture::link_type`](crate::Capture::link_type).
     pub fn link_type(mut self, lt: LinkType) -> Self {
         self.link_type = Some(lt);
         self
@@ -117,8 +173,16 @@ impl DumpBuilder {
 
     /// Open the file and write the format header.
     ///
-    /// Errors if `link_type` was not set, or if the file extension is not
-    /// `.pcap` or `.pcapng`.
+    /// An existing file is overwritten.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Platform`] if [`link_type`](Self::link_type) was not set, or if
+    ///   the extension is not `.pcap` or `.pcapng` in any case. The extension is
+    ///   checked last, so even then the file has been created, or emptied if it
+    ///   existed.
+    /// - [`Error::Io`] or [`Error::PermissionDenied`] if the file can't be created.
+    /// - [`Error::Pcap`] if the header can't be written.
     pub fn open(self) -> Result<Dump> {
         let lt = self.link_type.ok_or_else(|| {
             Error::Platform(

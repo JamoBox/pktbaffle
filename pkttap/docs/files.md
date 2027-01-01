@@ -43,6 +43,10 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
+#### Limitations
+
+- In a pcap file, a packet that was longer on the wire than the snaplen of the file is an error, so files written with `tcpdump -s` may not be readable.
+
 ### Filtering while reading
 
 Filters are applied in userspace via the pktbaffle software VM when reading files. Packets that do not match are skipped transparently.
@@ -111,7 +115,7 @@ while count < 1000 {
         count += 1;
     }
 }
-// Dump flushes and closes automatically when dropped
+// The file is closed when the Dump is dropped
 ```
 
 `Dump` must be told the link type before `open()` is called — it uses this to write the correct header. Use `cap.link_type()` to inherit it from a live or file capture source.
@@ -148,4 +152,4 @@ for pkt in &packets {
 | Format | Extension | Use when |
 |--------|-----------|----------|
 | pcap | `.pcap` | Maximum compatibility — works with every tool |
-| pcapng | `.pcapng` | You need nanosecond timestamps, interface names, or multi-interface captures |
+| pcapng | `.pcapng` | You need nanosecond timestamps |

@@ -1,38 +1,80 @@
-//! **pktbaffle** — compile libpcap-style packet filter expressions into
-//! classic BPF (cBPF) or extended BPF (eBPF) programs.
+//! Compile libpcap-style packet filter expressions, such as `tcp port 443`, into
+//! BPF programs, in pure Rust and without dependencies.
 //!
-//! # Overview
-//!
-//! `pktbaffle` turns the same filter syntax used by `tcpdump` and
-//! `pcap_compile(3)` into compact bytecode with no C runtime dependency.
-//! The output can be attached to a raw socket with `SO_ATTACH_FILTER`
-//! (classic BPF) or loaded as an XDP program (extended BPF). Extended output is
-//! XDP-only (`BPF_PROG_TYPE_XDP`): it reads `struct xdp_md` and returns
-//! `XDP_PASS` for a match and `XDP_DROP` otherwise.
+//! The filters are those of `tcpdump` and `pcap_compile(3)`. The result is either
+//! classic BPF (cBPF), which sockets and capture devices take, or extended BPF
+//! (eBPF) for the Linux XDP hook. To capture packets with these filters, rather
+//! than only compile them, see the companion crate
+//! [pkttap](https://docs.rs/pkttap).
 //!
 //! # Quick start
 //!
 //! ```rust
 //! use pktbaffle::{compile, LinkType, Target};
 //!
-//! // Classic BPF — attach to a raw socket with SO_ATTACH_FILTER
-//! let prog = compile("tcp port 443", LinkType::Ethernet, Target::Classic).unwrap();
-//! assert!(prog.len() > 0);
+//! // Classic BPF: attach to a raw socket with SO_ATTACH_FILTER.
+//! let prog = compile("tcp port 443", LinkType::Ethernet, Target::Classic)?;
+//! println!("{} instructions", prog.len());
 //! let bytes = prog.to_le_bytes(); // 8 bytes per instruction, little-endian
 //!
-//! // eBPF — load as an XDP program (this one needs CAP_PERFMON, see `Target::Extended`)
-//! let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended).unwrap();
+//! // eBPF: load as an XDP program. This one needs CAP_PERFMON, see `Target::Extended`.
+//! let prog = compile("tcp port 443", LinkType::Ethernet, Target::Extended)?;
 //! let bytes = prog.to_le_bytes();
+//! # Ok::<(), pktbaffle::Error>(())
 //! ```
+//!
+//! # What you need
+//!
+//! Most programs use only these:
+//!
+//! - [`compile`] turns a filter into a program, and [`compile_with_netmask`] does
+//!   so for filters with `ip broadcast`.
+//! - [`LinkType`] says which header the packets start with. It has to be right: with
+//!   a wrong one, a filter compiles but matches the wrong packets.
+//! - [`Target`] chooses between classic and extended BPF.
+//! - [`Program`] is the result: bytes or instructions to hand to the kernel, and
+//!   with the [`vm` feature](#feature-flags) something to match packets with.
+//! - [`Error`] says what is wrong with a filter.
+//!
+//! The modules are for advanced use:
+//!
+//! - [`bpf`] and [`ebpf`] hold the instructions of a compiled program, to inspect
+//!   them or to write some by hand.
+//! - [`ast`] is the parsed form of a filter, which [`parse`] returns.
+//! - [`codegen`] and [`ebpf_codegen`] compile that form.
+//!   [`codegen::compile_linux_live`] is for filters with `vlan`, `inbound` or
+//!   `outbound` on a live Linux socket.
+//! - [`optimizer`] shortens classic BPF. [`compile`] has already done so.
+#![cfg_attr(feature = "vm", doc = "- [`vm`] runs classic BPF in software.")]
+//!
+//! # Matching packets without the kernel
+//!
+//! With the `vm` feature, a classic program can be run on any bytes, such as a
+//! packet from a file:
+//!
+#![cfg_attr(feature = "vm", doc = "```rust")]
+#![cfg_attr(not(feature = "vm"), doc = "```rust,ignore")]
+//! use pktbaffle::{compile, LinkType, Target};
+//!
+//! let prog = compile("arp", LinkType::Ethernet, Target::Classic)?;
+//! let prog = prog.as_classic().expect("compiled for Target::Classic");
+//!
+//! let mut frame = [0u8; 42]; // an Ethernet header and 28 bytes of ARP
+//! frame[12..14].copy_from_slice(&[0x08, 0x06]); // EtherType
+//! assert!(prog.matches(&frame));
+//! # Ok::<(), pktbaffle::Error>(())
+//! ```
+//!
+//! If the packet may have been cut short by a snaplen, use `matches_with_len`, so
+//! that `len`, `less` and `greater` see its original length.
 //!
 //! # Filter syntax
 //!
-//! The filter language is a subset of the libpcap expression syntax.
 //! Primitives are combined with `and`, `or`, `not` (or `!`). As in libpcap, two
-//! primitives side by side (`tcp !udp`) are an error, and `and` and `or` have equal precedence and associate left to right (so
-//! `a or b and c` is `(a or b) and c`); only `not` binds tighter.
-//! Parentheses may nest up to 9995 deep, as in libpcap 1.10.3; deeper nesting
-//! is an [`Error::ParseError`].
+//! primitives side by side (`tcp !udp`) are an error, and `and` and `or` have
+//! equal precedence and associate left to right (so `a or b and c` is
+//! `(a or b) and c`); only `not` binds tighter. Parentheses may nest up to 9995
+//! deep, as in libpcap 1.10.3; deeper nesting is an [`Error::ParseError`].
 //!
 //! | Expression | Matches |
 //! |---|---|
@@ -53,8 +95,23 @@
 //! | `tcp[13] & 0x02 != 0` | TCP SYN flag (raw byte access) |
 //!
 //! The [filter reference] covers every primitive, operator and named constant.
+//! The language is that of libpcap, with [a few differences].
+//!
+//! # Feature flags
+//!
+//! | Feature | Description |
+//! |---|---|
+//! | `vm` | The software cBPF interpreter: the `vm` module, `bpf::Program::matches` and `matches_with_len`. Off by default. |
+//!
+//! # Guides
+//!
+//! - [Filter expression language][filter reference]
+//! - [Using pktbaffle]: targets, link types, program output, errors and limitations
+//! - [Differences from libpcap][a few differences]
 //!
 //! [filter reference]: https://github.com/JamoBox/pktbaffle/blob/main/pktbaffle/docs/filter-syntax.md
+//! [a few differences]: https://github.com/JamoBox/pktbaffle/blob/main/pktbaffle/docs/libpcap-differences.md
+//! [Using pktbaffle]: https://github.com/JamoBox/pktbaffle/blob/main/pktbaffle/docs/usage.md
 //!
 //! # Compilation pipeline
 //!
@@ -74,24 +131,10 @@
 //!
 //! You can stop after any stage if you only need the intermediate
 //! representation. [`parse`] is a convenience wrapper for steps 1–2.
-//!
-//! # Link types
-//!
-//! [`LinkType`] tells the compiler how to interpret packet offsets:
-//!
-//! | Variant | Header | Typical use |
-//! |---|---|---|
-//! | [`LinkType::Ethernet`] | 14-byte Ethernet II | `AF_PACKET` / `pcap` |
-//! | [`LinkType::RawIp`] | None — packet starts at IP | `SOCK_RAW` + `IPPROTO_*` |
-//! | [`LinkType::LinuxSll`] | 16-byte Linux SLL (not SLL2) | `any` interface in `pcap` |
-//!
-//! # Feature flags
-//!
-//! | Feature | Description |
-//! |---|---|
-//! | `vm` | Enable the software cBPF interpreter (`bpf::Program::matches`, `matches_with_len`) |
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod ast;
 pub mod bpf;
@@ -115,6 +158,23 @@ pub use error::{Error, Result};
 pub use bpf::Insn;
 
 /// Compilation target: classic BPF or extended BPF.
+///
+/// Both match the same packets. Use [`Classic`](Self::Classic) unless the program
+/// is for XDP: sockets, `/dev/bpf` on macOS, Npcap and the software VM all take
+/// classic BPF.
+///
+/// # Example
+///
+/// ```
+/// use pktbaffle::{compile, LinkType, Target};
+///
+/// let classic = compile("tcp", LinkType::Ethernet, Target::Classic)?;
+/// assert!(classic.as_classic().is_some());
+///
+/// let extended = compile("tcp", LinkType::Ethernet, Target::Extended)?;
+/// assert!(extended.as_extended().is_some());
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// Classic BPF (cBPF) — for `SO_ATTACH_FILTER` / raw socket filters.
@@ -158,9 +218,17 @@ pub enum Target {
 }
 
 /// A compiled packet filter program, either cBPF or eBPF.
+///
+/// [`compile`] returns the variant of the [`Target`] it was given. To hand the
+/// program to the kernel, take its [bytes](Self::to_le_bytes) or its
+/// instructions, from [`as_classic`](Self::as_classic) or
+/// [`as_extended`](Self::as_extended). To take the inner program out, match on
+/// this enum.
 #[derive(Debug, Clone)]
 pub enum Program {
+    /// The program for [`Target::Classic`].
     Classic(bpf::Program),
+    /// The program for [`Target::Extended`].
     Extended(ebpf::Program),
 }
 
@@ -252,6 +320,25 @@ impl Program {
 /// Parse and compile a filter expression into a [`Program`].
 ///
 /// As in libpcap, a filter that is empty or only whitespace matches every packet.
+///
+/// For a live capture on Linux whose filter contains `vlan`, `inbound` or
+/// `outbound`, use [`codegen::compile_linux_live`] instead.
+///
+/// # Example
+///
+/// ```
+/// use pktbaffle::{compile, LinkType, Target};
+///
+/// let prog = compile("udp port 53", LinkType::Ethernet, Target::Classic)?;
+/// println!("{}", prog.as_classic().unwrap()); // a listing, as from `tcpdump -d`
+///
+/// let error = compile("udp prot 53", LinkType::Ethernet, Target::Classic).unwrap_err();
+/// assert_eq!(
+///     error.to_string(),
+///     "parse error: expected 'and' or 'or', got 'prot' at offset 4"
+/// );
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
 ///
 /// # Errors
 ///

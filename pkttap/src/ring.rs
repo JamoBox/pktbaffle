@@ -7,30 +7,12 @@
 //! flips a status word when a block is ready, so reading a packet costs no
 //! syscall and no kernel→userspace copy.
 //!
-//! Opt in by passing a [`RingConfig`] to [`CaptureBuilder::ring`]:
-//!
-//! ```no_run
-//! use pkttap::{Capture, RingConfig};
-//!
-//! # fn run() -> pkttap::Result<()> {
-//! let mut cap = Capture::live("eth0")
-//!     .filter("tcp port 443")
-//!     .ring(RingConfig::new())
-//!     .open()?;
-//!
-//! while let Some(pkt) = cap.next()? {
-//!     // `pkt` borrows directly from the mmap'd ring — no copy was made.
-//!     let _ = pkt.data().len();
-//! }
-//! # Ok(()) }
-//! ```
-//!
-//! [`CaptureBuilder::ring`]: crate::CaptureBuilder::ring
 //! [#90]: https://github.com/JamoBox/pktbaffle/issues/90
 
 use std::time::Duration;
 
-/// Geometry of a `TPACKET_V3` capture ring (Linux only).
+/// Geometry of a `TPACKET_V3` capture ring (Linux only), for
+/// [`CaptureBuilder::ring`](crate::CaptureBuilder::ring).
 ///
 /// The ring is a contiguous mmap of `block_count` blocks of `block_size`
 /// bytes. The kernel fills one block at a time with variable-length frames and

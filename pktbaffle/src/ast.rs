@@ -1,4 +1,30 @@
 //! Abstract syntax tree for libpcap-style filter expressions.
+//!
+//! [`parse`](crate::parse) turns a filter string into an [`Expr`], and the
+//! functions of [`codegen`](crate::codegen) compile one. You need this module only
+//! to look at a filter, to change it before it is compiled, or to build one
+//! without a string.
+//!
+//! An [`Expr`] combines [`Primitive`]s, the tests on a packet, with `and`, `or`
+//! and `not`. Some keywords are short for several primitives, so the tree does
+//! not always look like the filter.
+//!
+//! # Example
+//!
+//! ```
+//! use pktbaffle::ast::{Dir, Expr, Primitive, Proto};
+//!
+//! let tcp = Expr::Primitive(Primitive::Proto(Proto::Tcp));
+//! let to_53 = Expr::Primitive(Primitive::Port {
+//!     port: 53,
+//!     dir: Dir::Dst,
+//!     proto: None,
+//! });
+//! let filter = Expr::And(Box::new(tcp), Box::new(Expr::Not(Box::new(to_53))));
+//!
+//! assert_eq!(filter, pktbaffle::parse("tcp and not dst port 53")?);
+//! # Ok::<(), pktbaffle::Error>(())
+//! ```
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -7,17 +33,20 @@ use std::net::{IpAddr, Ipv4Addr};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Dir {
-    /// Match either source or destination (default).
+    /// Match either source or destination: `src or dst`, and the default.
     SrcOrDst,
-    /// Match only the source.
+    /// Match only the source: `src`.
     Src,
-    /// Match only the destination.
+    /// Match only the destination: `dst`.
     Dst,
-    /// Match both source AND destination simultaneously.
+    /// Match both source and destination at once: `src and dst`.
     SrcAndDst,
 }
 
 /// Protocol/address-type qualifier.
+///
+/// Nothing in an [`Expr`] holds one: the kind of address is in the variant of
+/// [`Primitive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AddrType {
@@ -38,15 +67,19 @@ pub enum AddrType {
 /// An IPv4 network: address + 32-bit mask (may be non-contiguous for explicit `mask` syntax).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpNet {
+    /// The network address, `10.0.0.0` in `net 10.0.0.0/8`.
     pub addr: std::net::Ipv4Addr,
-    /// 32-bit network mask.
+    /// The network mask, `0xff00_0000` in `net 10.0.0.0/8`. Only the bits set
+    /// here are compared.
     pub mask: u32,
 }
 
-/// An IPv6 network: address + prefix length (0–128).
+/// An IPv6 network: address + prefix length.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ipv6Net {
+    /// The network address, `2001:db8::` in `net 2001:db8::/32`.
     pub addr: std::net::Ipv6Addr,
+    /// How many leading bits are compared (0–128), 32 in `net 2001:db8::/32`.
     pub prefix_len: u8,
 }
 
@@ -94,59 +127,98 @@ pub struct MacAddr(pub [u8; 6]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Proto {
+    /// IPv4: `ip`.
     Ip,
+    /// IPv6: `ip6`.
     Ip6,
+    /// ARP: `arp`.
     Arp,
+    /// Reverse ARP: `rarp`.
     Rarp,
+    /// TCP over IPv4 or IPv6: `tcp`.
     Tcp,
+    /// UDP over IPv4 or IPv6: `udp`.
     Udp,
+    /// ICMP, which is over IPv4 only: `icmp`.
     Icmp,
+    /// ICMPv6, which is over IPv6 only: `icmp6`.
     Icmp6,
+    /// IGMP, which is over IPv4 only: `igmp`.
     Igmp,
+    /// SCTP over IPv4 or IPv6: `sctp`.
     Sctp,
     /// IPv4 protocol number (0–255): `ip proto N`. See also
     /// [`Primitive::AnyIpProto`].
     Num(u8),
-    /// IPv6 next-header protocol number.
+    /// IPv6 next-header protocol number: `ip6 proto N`.
     Ip6Proto(u8),
 }
 
-/// A leaf predicate in the filter tree.
+/// A leaf predicate in the filter tree: one test on a packet.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Primitive {
-    /// Match a host IP address; IPv4 ones in ARP and RARP packets too.
-    Host { addr: IpAddr, dir: Dir },
-    /// Match packets on a transport-layer port; without `proto`, a TCP, UDP or
-    /// SCTP one.
+    /// Match a host IP address: `host 10.0.0.1`. IPv4 ones in ARP and RARP
+    /// packets too.
+    Host {
+        /// The address, IPv4 or IPv6.
+        addr: IpAddr,
+        /// Which address of the packet to compare it with.
+        dir: Dir,
+    },
+    /// Match packets on a transport-layer port: `port 53`, `tcp dst port 80`.
     Port {
+        /// The port number.
         port: u16,
+        /// Which port of the packet to compare it with.
         dir: Dir,
+        /// [`Proto::Tcp`], [`Proto::Udp`] or [`Proto::Sctp`]; `None` for any of
+        /// those three. Anything else can't be compiled.
         proto: Option<Proto>,
     },
-    /// Match packets in a port range (inclusive); `proto` as for `Port`.
+    /// Match packets in a port range: `portrange 1024-65535`.
     PortRange {
+        /// The first port of the range.
         lo: u16,
+        /// The last port of the range, which is part of it.
         hi: u16,
+        /// Which port of the packet to look at.
         dir: Dir,
+        /// As for [`Port`](Self::Port).
         proto: Option<Proto>,
     },
-    /// Match an IPv4 network, in ARP and RARP packets too.
-    Net { net: IpNet, dir: Dir },
-    /// Match an IPv6 network prefix.
-    Net6 { net: Ipv6Net, dir: Dir },
-    /// Match on L4 / L3 protocol.
+    /// Match an IPv4 network, in ARP and RARP packets too: `net 10.0.0.0/8`.
+    Net {
+        /// The network.
+        net: IpNet,
+        /// Which address of the packet has to be in it.
+        dir: Dir,
+    },
+    /// Match an IPv6 network prefix: `net 2001:db8::/32`.
+    Net6 {
+        /// The network.
+        net: Ipv6Net,
+        /// Which address of the packet has to be in it.
+        dir: Dir,
+    },
+    /// Match on L4 / L3 protocol: `tcp`, `arp`, `ip proto 47`.
     Proto(Proto),
     /// Match on an IP protocol number over IPv4 or IPv6: `proto N`, `esp`,
     /// `ah`, `pim`.
     AnyIpProto(u8),
-    /// Match on Ethernet MAC address. [`LinkType::Ethernet`] only, as are
+    /// Match on Ethernet MAC address: `ether host aa:bb:cc:dd:ee:ff`.
+    /// [`LinkType::Ethernet`] only, as are
     /// [`EtherMulticast`](Self::EtherMulticast), [`Vlan`](Self::Vlan) and
     /// [`Mpls`](Self::Mpls).
     ///
     /// [`LinkType::Ethernet`]: crate::LinkType::Ethernet
-    EtherHost { addr: MacAddr, dir: Dir },
-    /// Match on Ethernet type field (e.g. 0x0800 for IP). As in libpcap, a
+    EtherHost {
+        /// The MAC address.
+        addr: MacAddr,
+        /// Which address of the frame to compare it with.
+        dir: Dir,
+    },
+    /// Match on Ethernet type field: `ether proto 0x0800`. As in libpcap, a
     /// number up to 1500 is looked for in the 802.2 LLC header instead, as the
     /// DSAP, and 0xe0 (IPX), 0x809b and 0x80f3 (AppleTalk) in both.
     EtherProto(u16),
@@ -162,21 +234,26 @@ pub enum Primitive {
     ///
     /// [`LinkType::Ethernet`]: crate::LinkType::Ethernet
     Llc,
-    /// Match Ethernet multicast (bit 0 of destination MAC first byte is set).
+    /// Match Ethernet multicast: `ether multicast`. Bit 0 of the first byte of
+    /// the destination MAC address is set.
     EtherMulticast,
-    /// Match IPv4 broadcast, as in libpcap: a destination whose host bits, those
-    /// not in `netmask`, are all ones or all zeros.
+    /// Match IPv4 broadcast: `ip broadcast`. As in libpcap, a destination whose
+    /// host bits, those not in `netmask`, are all ones or all zeros.
     ///
     /// [`parse`](crate::parse) leaves `netmask` at `None`, because the filter
     /// does not contain it, and [`Expr::set_netmask`] fills it in. Compiling
     /// `None` or 255.255.255.255, which has no host bits, is an error.
-    IpBroadcast { netmask: Option<Ipv4Addr> },
-    /// Match IP multicast (destination IP 224.0.0.0 or above, as in libpcap).
+    IpBroadcast {
+        /// The netmask of the IPv4 network the packets come from, if known.
+        netmask: Option<Ipv4Addr>,
+    },
+    /// Match IPv4 multicast: `ip multicast`. As in libpcap, a destination of
+    /// 224.0.0.0 or above.
     IpMulticast,
-    /// Match IPv6 multicast (first byte of destination IPv6 address == 0xff).
+    /// Match IPv6 multicast, a destination in `ff00::/8`: `ip6 multicast`.
     Ip6Multicast,
-    /// Match VLAN-tagged packets (ethertype 0x8100, 0x88a8 or 0x9100),
-    /// optionally with a specific VLAN ID.
+    /// Match VLAN-tagged packets (ethertype 0x8100, 0x88a8 or 0x9100): `vlan`,
+    /// `vlan 100`.
     ///
     /// As in libpcap, everything after this primitive in the filter is decoded
     /// behind the tag, whether joined by `and`, `or` or `not`. [`Mpls`] and
@@ -184,14 +261,23 @@ pub enum Primitive {
     ///
     /// [`Mpls`]: Primitive::Mpls
     /// [`PppoeSession`]: Primitive::PppoeSession
-    Vlan { id: Option<u16> },
-    /// Match MPLS-labeled packets (ethertype 0x8847), optionally with a
-    /// specific label. A second one matches the next label of the stack.
-    Mpls { label: Option<u32> },
-    /// PPPoE Discovery (ethertype 0x8863).
+    Vlan {
+        /// The VLAN ID (0–4095), or `None` for any.
+        id: Option<u16>,
+    },
+    /// Match MPLS-labeled packets (ethertype 0x8847): `mpls`, `mpls 1024`. A
+    /// second one matches the next label of the stack.
+    Mpls {
+        /// The label (0–1048575), or `None` for any.
+        label: Option<u32>,
+    },
+    /// PPPoE Discovery (ethertype 0x8863): `pppoed`.
     PppoeDiscovery,
-    /// PPPoE Session (ethertype 0x8864), optionally with a specific session ID.
-    PppoeSession { session_id: Option<u16> },
+    /// PPPoE Session (ethertype 0x8864): `pppoes`, `pppoes 7`.
+    PppoeSession {
+        /// The session ID, or `None` for any.
+        session_id: Option<u16>,
+    },
     /// The IPv4 header or an AH after it names this protocol: `ip protochain N`.
     /// Looks past up to 8 headers.
     IpProtoChain(u8),
@@ -201,13 +287,18 @@ pub enum Primitive {
     Ip6ProtoChain(u8),
     /// The packet length and a constant: `len > 100`, `less 100`, `greater 100`.
     /// Anything else with `len` in it is a [`Relation`](Self::Relation).
-    Len { op: CmpOp, value: u32 },
-    /// Not sent by this host. The direction is in the
+    Len {
+        /// How to compare the two, with the packet length on the left.
+        op: CmpOp,
+        /// The constant.
+        value: u32,
+    },
+    /// Not sent by this host: `inbound`. The direction is in the
     /// [`LinkType::LinuxSll`](crate::LinkType::LinuxSll) header; for the other
     /// link types it is only in the metadata of a Linux socket, which
     /// [`compile_linux_live`](crate::codegen::compile_linux_live) can read.
     Inbound,
-    /// Sent by this host. As [`Inbound`](Self::Inbound).
+    /// Sent by this host: `outbound`. As [`Inbound`](Self::Inbound).
     Outbound,
     /// Comparison of two arithmetic expressions: `tcp[13] & 2 != 0`.
     Relation(Relation),
@@ -217,39 +308,58 @@ pub enum Primitive {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ArithOp {
+    /// Addition, modulo 2^32: `+`.
     Add,
+    /// Subtraction, modulo 2^32: `-`.
     Sub,
+    /// Multiplication, modulo 2^32: `*`.
     Mul,
+    /// Division: `/`. A zero divisor from the packet is no match.
     Div,
+    /// Remainder: `%`. A zero divisor from the packet is no match.
     Mod,
+    /// Bitwise AND: `&`.
     And,
+    /// Bitwise OR: `|`.
     Or,
+    /// Bitwise XOR: `^`.
     Xor,
+    /// Shift left: `<<`.
     Shl,
+    /// Shift right, filling with zeros: `>>`.
     Shr,
 }
 
-/// Comparison operator.
+/// Comparison operator, on unsigned 32-bit values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CmpOp {
+    /// Equal: `=` or `==`.
     Eq,
+    /// Not equal: `!=`.
     Ne,
+    /// Less than: `<`.
     Lt,
+    /// Less than or equal: `<=`.
     Le,
+    /// Greater than: `>`.
     Gt,
+    /// Greater than or equal: `>=`.
     Ge,
     /// The two have a bit in common. Has no syntax of its own: the parser
     /// never returns it.
     BitAnd,
 }
 
-/// Load size (bytes) for a raw byte-access test.
+/// How many bytes a [`ByteLoad`] reads: the number after the `:`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AccessSize {
+    /// One byte: `ip[8]` or `ip[8:1]`.
     Byte,
+    /// Two bytes: `ip[2:2]`.
     Half,
+    /// Four bytes: `ip[12:4]`.
     Word,
 }
 
@@ -257,22 +367,26 @@ pub enum AccessSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Layer {
-    /// Offset from the start of the packet (link-layer frame).
+    /// Offset from the start of the packet (link-layer frame): `ether[n]`.
     Raw,
-    /// Offset from the start of the network-layer (IP) header.
+    /// Offset from the start of the network-layer header: `ip[n]`, `ip6[n]`,
+    /// `arp[n]`.
     Net,
     /// Offset from the end of the IPv4 header, whose length is read from the
-    /// packet. `icmp6[n]` is not this but [`Layer::Net`] at `40 + n`.
+    /// packet: `tcp[n]`, `udp[n]`, `icmp[n]`. `icmp6[n]` is not this but
+    /// [`Layer::Net`] at `40 + n`.
     Trans,
 }
 
 /// A packet field: `size` bytes at `offset` in `layer`, in network byte order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteLoad {
+    /// Where `offset` counts from.
     pub layer: Layer,
     /// Added to the start of the layer modulo 2^32, as in libpcap: `ip[-1]` is
     /// the byte before the IP header.
     pub offset: i32,
+    /// How many bytes to read.
     pub size: AccessSize,
 }
 
@@ -322,12 +436,17 @@ impl Arith {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Relation {
+    /// The expression before the operator.
     pub left: Arith,
+    /// The operator.
     pub op: CmpOp,
+    /// The expression after the operator.
     pub right: Arith,
 }
 
-/// A node in the filter expression tree.
+/// A filter expression, or a part of one.
+///
+/// [`parse`](crate::parse) returns the whole filter as one of these.
 ///
 /// `a or b or c` parses left-deep (`Or(Or(a, b), c)`), so a long chain is a
 /// deep tree. Dropping, cloning, comparing (`==`) and compiling one all run in
@@ -343,11 +462,11 @@ pub struct Relation {
 /// keep), or use [`std::mem::replace`].
 #[non_exhaustive]
 pub enum Expr {
-    /// Logical AND (short-circuiting).
+    /// Logical AND: `a and b`, `a && b`. `b` is tested only if `a` matched.
     And(Box<Expr>, Box<Expr>),
-    /// Logical OR (short-circuiting).
+    /// Logical OR: `a or b`, `a || b`. `b` is tested only if `a` did not match.
     Or(Box<Expr>, Box<Expr>),
-    /// Logical NOT.
+    /// Logical NOT: `not a`, `! a`.
     Not(Box<Expr>),
     /// A leaf predicate.
     Primitive(Primitive),

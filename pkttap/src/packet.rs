@@ -65,7 +65,8 @@ impl<'a> PacketRef<'a> {
         }
     }
 
-    /// Raw packet bytes (up to snaplen), borrowed from the capture source.
+    /// Raw packet bytes (up to snaplen), borrowed from the capture source. They
+    /// start with the link-layer header that [`link_type`](Self::link_type) names.
     pub fn data(&self) -> &'a [u8] {
         self.data
     }
@@ -109,6 +110,33 @@ impl<'a> PacketRef<'a> {
 /// stored, moved, and retained across iterations. Borrow it back as a
 /// [`PacketRef`] with [`as_ref`](Packet::as_ref) — e.g. to hand it to
 /// [`Dump::write_packet`](crate::Dump::write_packet).
+///
+/// # Example
+///
+/// Collect the packets of a file:
+///
+/// ```no_run
+/// use pkttap::{Capture, Packet};
+///
+/// let mut cap = Capture::from_file("traffic.pcap").open()?;
+/// let mut packets: Vec<Packet> = Vec::new();
+/// while let Some(pkt) = cap.next()? {
+///     packets.push(pkt.to_owned());
+/// }
+/// # Ok::<(), pkttap::Error>(())
+/// ```
+///
+/// Make one from your own bytes:
+///
+/// ```
+/// use pkttap::{LinkType, Packet};
+/// use std::time::SystemTime;
+///
+/// let frame = vec![0u8; 60];
+/// let pkt = Packet::new(frame, SystemTime::now(), 60, LinkType::Ethernet);
+/// assert_eq!(pkt.data().len(), 60);
+/// assert!(!pkt.is_truncated());
+/// ```
 #[derive(Debug, Clone)]
 pub struct Packet {
     data: Vec<u8>,
@@ -119,6 +147,10 @@ pub struct Packet {
 
 impl Packet {
     /// Construct an owned packet from raw parts.
+    ///
+    /// `data` starts with the header that `link_type` names, and `orig_len` is the
+    /// length of the packet on the wire: that of `data`, or more if `data` holds
+    /// only the start of it.
     pub fn new(data: Vec<u8>, timestamp: SystemTime, orig_len: u32, link_type: LinkType) -> Self {
         Self {
             data,
@@ -128,7 +160,8 @@ impl Packet {
         }
     }
 
-    /// Raw packet bytes (up to snaplen).
+    /// Raw packet bytes (up to snaplen), starting with the link-layer header that
+    /// [`link_type`](Self::link_type) names.
     pub fn data(&self) -> &[u8] {
         &self.data
     }

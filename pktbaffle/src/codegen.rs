@@ -1,56 +1,70 @@
-//! BPF bytecode compiler.
+//! Compiles a parsed filter to classic BPF.
 //!
-//! Each call to `emit_expr` returns two patch lists:
-//! - `success`: instruction slots that must be patched to jump to the ACCEPT
-//!   instruction once the final program length is known.
-//! - `failure`: instruction slots that must be patched to jump to the DROP
-//!   instruction.
+//! Most programs need only [`pktbaffle::compile`](crate::compile), which takes
+//! the filter as a string. Use this module if you have an [`Expr`], or if the
+//! program is for a live capture on Linux:
 //!
-//! Primitives emit code that **falls through on success** (no explicit success
-//! jump for the common case) and **branches on failure** (jf → DROP patch).
-//! Short-circuit `SrcOrDst` checks need explicit success jumps that skip the
-//! second address check; those are returned as success patches so AND parents
-//! can resolve them to the start of the next child.
+//! - [`compile`] is for everything that works on the packet alone: capture files,
+//!   the software VM, macOS, Windows, and most filters on Linux.
+//! - [`compile_linux_live`] is for a Linux `AF_PACKET` socket, where `vlan`,
+//!   `inbound` and `outbound` have to look in the kernel's packet metadata.
 //!
-//! # Path facts
-//!
-//! The emitter tracks `Facts` — predicates already proven true on the
-//! current fall-through path, such as "the ethertype check for 0x0800 has
-//! passed" or "X holds the transport-header offset". Because AND chains fall
-//! through on success, a fact established by one conjunct dominates all later
-//! conjuncts, which can then skip re-emitting the same guard. This is what
-//! turns `tcp and port 80` into a single linear check sequence instead of two
-//! back-to-back ones.
-//!
-//! `tcp` alone matches IPv4 and IPv6, so an AND chain that starts with such a
-//! check first gets the guards of the whole chain: `tcp and host 1.2.3.4` then
-//! needs only the IPv4 check, and `tcp and port 80` only the port prologue.
-//!
-//! Facts are control-flow sensitive:
-//! - **AND** accumulates facts left to right.
-//! - **OR** restores the entry facts before emitting the right arm (the right
-//!   arm is reached from the left arm's failure points), and keeps only facts
-//!   established by *both* arms after the join. Guards required by every arm
-//!   (per `required_guards`) are hoisted in front of the OR so each arm can
-//!   elide them.
-//! - **NOT** restores the entry facts afterwards: its success path is the
-//!   inner failure path, which proves nothing new.
-//! - Any instruction that writes the X register invalidates the
-//!   "X holds the transport-header offset" fact; any that writes the
-//!   accumulator, the "A holds the L4 protocol number" fact.
-//!
-//! # ARP and RARP
-//!
-//! An IPv4 `host` or `net` matches the addresses of ARP and RARP too. The
-//! largest expressions with nothing else in them are emitted twice, for IPv4
-//! and for the others, unless the path or an operand of the same AND leaves
-//! only one of those.
-//!
-//! # Encapsulation
-//!
-//! `vlan`, `mpls` and `pppoes` move the headers (`Encap`) for everything
-//! written after them, across `and`, `or`, `not` and parentheses alike, as in
-//! libpcap. Facts and guards hold for one state and are never used in another.
+//! Both return an optimized [`bpf::Program`](crate::bpf::Program). For eBPF see
+//! [`ebpf_codegen`](crate::ebpf_codegen).
+
+// How it works
+//
+// Each call to `emit_expr` returns two patch lists:
+// - `success`: instruction slots that must be patched to jump to the ACCEPT
+//   instruction once the final program length is known.
+// - `failure`: instruction slots that must be patched to jump to the DROP
+//   instruction.
+//
+// Primitives emit code that **falls through on success** (no explicit success
+// jump for the common case) and **branches on failure** (jf → DROP patch).
+// Short-circuit `SrcOrDst` checks need explicit success jumps that skip the
+// second address check; those are returned as success patches so AND parents
+// can resolve them to the start of the next child.
+//
+// # Path facts
+//
+// The emitter tracks `Facts` — predicates already proven true on the
+// current fall-through path, such as "the ethertype check for 0x0800 has
+// passed" or "X holds the transport-header offset". Because AND chains fall
+// through on success, a fact established by one conjunct dominates all later
+// conjuncts, which can then skip re-emitting the same guard. This is what
+// turns `tcp and port 80` into a single linear check sequence instead of two
+// back-to-back ones.
+//
+// `tcp` alone matches IPv4 and IPv6, so an AND chain that starts with such a
+// check first gets the guards of the whole chain: `tcp and host 1.2.3.4` then
+// needs only the IPv4 check, and `tcp and port 80` only the port prologue.
+//
+// Facts are control-flow sensitive:
+// - **AND** accumulates facts left to right.
+// - **OR** restores the entry facts before emitting the right arm (the right
+//   arm is reached from the left arm's failure points), and keeps only facts
+//   established by *both* arms after the join. Guards required by every arm
+//   (per `required_guards`) are hoisted in front of the OR so each arm can
+//   elide them.
+// - **NOT** restores the entry facts afterwards: its success path is the
+//   inner failure path, which proves nothing new.
+// - Any instruction that writes the X register invalidates the
+//   "X holds the transport-header offset" fact; any that writes the
+//   accumulator, the "A holds the L4 protocol number" fact.
+//
+// # ARP and RARP
+//
+// An IPv4 `host` or `net` matches the addresses of ARP and RARP too. The
+// largest expressions with nothing else in them are emitted twice, for IPv4
+// and for the others, unless the path or an operand of the same AND leaves
+// only one of those.
+//
+// # Encapsulation
+//
+// `vlan`, `mpls` and `pppoes` move the headers (`Encap`) for everything
+// written after them, across `and`, `or`, `not` and parentheses alike, as in
+// libpcap. Facts and guards hold for one state and are never used in another.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -63,13 +77,35 @@ use crate::optimizer::{never_accepts, optimize_wide, targets, writes_a};
 // ── Link type ────────────────────────────────────────────────────────────────
 
 /// Which link-layer framing wraps the packets.
+///
+/// A filter is compiled for one link type, because that decides where in the
+/// packet each header starts. It has to be that of the packets: with a wrong one
+/// the filter compiles, but matches the wrong packets.
+///
+/// # Example
+///
+/// ```
+/// use pktbaffle::{compile, LinkType, Target};
+///
+/// // The protocol is at byte 9 of the IPv4 header, which comes after 14 bytes
+/// // of Ethernet header, or first if there is none.
+/// let ethernet = compile("ip proto 6", LinkType::Ethernet, Target::Classic)?;
+/// assert!(ethernet.as_classic().unwrap().to_string().contains("ldb      [23]"));
+///
+/// let raw = compile("ip proto 6", LinkType::RawIp, Target::Classic)?;
+/// assert!(raw.as_classic().unwrap().to_string().contains("ldb      [9]"));
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkType {
-    /// IEEE 802.3 / Ethernet II (14-byte header).
+    /// IEEE 802.3 / Ethernet II (`DLT_EN10MB`, 14-byte header). For Ethernet and
+    /// Wi-Fi interfaces, the loopback interface on Linux, and most capture files.
     Ethernet,
-    /// Raw IPv4 or IPv6 (no link-layer header).
+    /// Raw IPv4 or IPv6, without a link-layer header (`DLT_RAW`). For TUN
+    /// interfaces and raw IP sockets.
     RawIp,
-    /// Linux "cooked" capture v1 (`DLT_LINUX_SLL`, 16-byte header). SLL2 is not
+    /// Linux "cooked" capture v1 (`DLT_LINUX_SLL`, 16-byte header). For captures
+    /// of the `any` interface, `tcpdump -i any -y LINUX_SLL`. SLL2 is not
     /// supported. As in libpcap, `ether host`, `broadcast`, `multicast`, `vlan`
     /// and `mpls` are errors here and on [`RawIp`](Self::RawIp).
     LinuxSll,
@@ -2144,12 +2180,26 @@ impl Codegen {
 /// when [`Target::Classic`][crate::Target::Classic] is selected.
 /// Most callers should use [`pktbaffle::compile`][crate::compile] instead.
 ///
+/// # Example
+///
+/// Compile one parsed filter for two link types:
+///
+/// ```
+/// use pktbaffle::{codegen, parse, LinkType};
+///
+/// let filter = parse("udp port 53")?;
+/// let ethernet = codegen::compile(&filter, LinkType::Ethernet)?;
+/// let raw = codegen::compile(&filter, LinkType::RawIp)?;
+/// assert_ne!(ethernet.instructions(), raw.instructions());
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// Returns [`Error::CodegenError`] for filter
 /// constructs that are valid syntax but cannot be represented in classic BPF
 /// for the requested link type (e.g. `mpls` on anything but [`LinkType::Ethernet`]),
-/// for `inbound` and `outbound` unless the link type is [`LinkType::LinuxSll`]
+/// for filters that no packet can match (`tcp and udp`), for `inbound` and `outbound` unless the link type is [`LinkType::LinuxSll`]
 /// (see [`compile_linux_live`]), for `ip broadcast` without a netmask (see
 /// [`Expr::set_netmask`]),
 /// and when the finished program is longer than
@@ -2176,7 +2226,7 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
 /// the same program as [`compile`].
 ///
 /// Use the result only on such a socket, with Linux 3.8 or later. Elsewhere
-/// (capture files, [`crate::vm`], macOS, Windows, eBPF) there is no such
+/// (capture files, the software VM, macOS, Windows, eBPF) there is no such
 /// metadata, and reading it rejects the packet. From a `vlan` on, the program
 /// holds the filter twice, which counts towards [`BPF_MAXINSNS`].
 ///
