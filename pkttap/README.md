@@ -172,7 +172,7 @@ let mut cap = Capture::live("eth0")
 
 Filters are compiled with [pktbaffle](../) and applied in the kernel (or Npcap driver on Windows), so only matching packets ever reach your process. This is far more efficient than filtering in userspace.
 
-`filter()` accepts a `&str`, an `Option<&str>`, or `None`. Passing `None` (or an `Option` containing `None`) is a no-op — equivalent to not calling `.filter()` at all. This lets you pass an optional filter from a variable without a conditional branch:
+`filter()` accepts a `&str`, an `Option<&str>`, or `None`. Passing `None` (or an `Option` containing `None`) is a no-op — equivalent to not calling `.filter()` at all. This lets you pass an optional filter from a variable without a conditional branch. An empty or blank string also captures every packet, as in libpcap.
 
 ```rust
 // Always filter — pass a &str directly
@@ -468,7 +468,7 @@ let cap = Capture::from_file("traffic.pcap").open()?;
 println!("link type: {:?}", cap.link_type()); // e.g. Ethernet
 ```
 
-pkttap supports the link types Ethernet (1), raw IP (101) and Linux cooked v1 (113). It can read files with other link types, such as the cooked v2 (276) that newer versions of `tcpdump -i any` write, but not with a filter string, and it reports them as `Ethernet`. To filter `tcpdump -i any` captures, write them with `-y LINUX_SLL`.
+pkttap supports the link types Ethernet (1), raw IP (101) and Linux cooked v1 (113). It can read files with other link types, such as the cooked v2 (276) that newer versions of `tcpdump -i any` write, but not with a filter string (unless it is blank), and it reports them as `Ethernet`. To filter `tcpdump -i any` captures, write them with `-y LINUX_SLL`.
 
 ---
 

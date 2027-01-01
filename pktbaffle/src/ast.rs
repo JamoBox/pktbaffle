@@ -177,9 +177,12 @@ pub enum Primitive {
     PppoeDiscovery,
     /// PPPoE Session (ethertype 0x8864), optionally with a specific session ID.
     PppoeSession { session_id: Option<u16> },
-    /// IPv4 protocol-chain traversal: `ip protochain N`.
+    /// The IPv4 header or an AH after it names this protocol: `ip protochain N`.
+    /// Looks past up to 8 headers.
     IpProtoChain(u8),
-    /// IPv6 protocol-chain traversal: `ip6 protochain N`.
+    /// The IPv6 header or one of its extension headers (hop-by-hop, routing,
+    /// fragment, destination options, AH) names this protocol:
+    /// `ip6 protochain N`. Looks past up to 8 headers.
     Ip6ProtoChain(u8),
     /// The packet length and a constant: `len > 100`, `less 100`, `greater 100`.
     /// Anything else with `len` in it is a [`Relation`](Self::Relation).

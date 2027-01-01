@@ -36,7 +36,7 @@
 //! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
 //! | `port pop-3`, `port x11-0` to `x11-7` | `Err(ParseError)` | `-` before a digit is a minus sign; other service names come from a built-in table |
 //! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
-//! | IPv6 extension header traversal | Partial | `ip6 protochain` only looks through a fragment header |
+//! | `protochain N` | Looks past up to 8 headers | libpcap has no limit, but the Linux kernel refuses its loop. After an AH, or a fragment header whose reserved byte is not 0, libpcap reads the next header from the wrong place (#163) |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
 //! | `tcp host X`, `ip port N`, ... | Accepted as `tcp and host X` | libpcap: "'tcp' modifier applied to host" |
@@ -202,7 +202,8 @@ fn protocol_keywords() {
 }
 
 // ── Syntax parity: ip proto / ip6 proto / ip6 protochain ─────────────────────
-// pcap-filter(7): ip proto p, ip6 proto p, ip protochain p, ip6 protochain p
+// pcap-filter(7): ip proto p, ip6 proto p, ip protochain p, ip6 protochain p,
+//                 protochain p
 
 #[test]
 fn ip_proto_and_protochain() {
@@ -211,6 +212,10 @@ fn ip_proto_and_protochain() {
         "ip6 proto 58",
         "ip protochain 6",
         "ip6 protochain 58",
+        "protochain 6",
+        "protochain 6 and not tcp",
+        r"protochain \tcp",
+        "protochain (6 or 17)",
         r"ip proto \tcp",
         r"ip6 proto \udp",
         r"ip protochain \tcp",
@@ -439,6 +444,7 @@ fn byte_access() {
             "icmp-echo = icmp[0]",
             "2 = len",
             "1 = 1",
+            "",
             "ip[ip[0]&0xf*4] = 0",
             "tcp[tcp[12]>>4] = 0",
             "tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x47455420",

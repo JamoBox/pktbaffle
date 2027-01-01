@@ -190,14 +190,17 @@ fn filter_none_captures_all_packets() {
     let udp = common::udp_frame(53);
     let tmp = common::temp_file(&common::pcap_bytes(1, &[&tcp, &udp]));
 
-    // None is equivalent to no filter — both packets should arrive
-    let mut cap = Capture::from_file(tmp.path())
-        .filter(None::<&str>)
-        .open()
-        .unwrap();
-    assert!(cap.next().unwrap().is_some());
-    assert!(cap.next().unwrap().is_some());
-    assert!(cap.next().unwrap().is_none());
+    // None is equivalent to no filter, and an empty one matches everything
+    // (#168) — both packets should arrive
+    for filter in [None, Some(""), Some("  ")] {
+        let mut cap = Capture::from_file(tmp.path())
+            .filter(filter)
+            .open()
+            .unwrap();
+        assert!(cap.next().unwrap().is_some());
+        assert!(cap.next().unwrap().is_some());
+        assert!(cap.next().unwrap().is_none());
+    }
 }
 
 #[test]
@@ -319,6 +322,22 @@ fn pcapng_filter_with_mixed_link_types() {
     let tmp = common::temp_file(&bytes);
     let want = [&tcp[..], &tcp[14..], &cooked_tcp, &tcp];
     assert_eq!(matching(tmp.path(), "tcp port 80"), want);
+}
+
+/// A blank filter needs no program, so any link type will do, as in libpcap
+/// 1.10.3 (#168).
+#[test]
+fn blank_filter_works_on_unsupported_link_types() {
+    let pkt: &[u8] = &[0; 20];
+    let pcap = common::temp_file(&common::pcap_bytes(LINUX_SLL2.into(), &[pkt]));
+    let pcapng = common::temp_file(&common::pcapng_bytes(
+        &[ETHERNET, LINUX_SLL2],
+        &[(0, pkt), (1, pkt)],
+    ));
+    for filter in ["", " \t\n"] {
+        assert_eq!(matching(pcap.path(), filter), [pkt], "{filter:?}");
+        assert_eq!(matching(pcapng.path(), filter), [pkt, pkt], "{filter:?}");
+    }
 }
 
 /// Interface numbers start again in each section, e.g. in concatenated files.

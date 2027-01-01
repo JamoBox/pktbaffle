@@ -295,6 +295,12 @@ fn l4set_for(proto: Option<Proto>) -> Result<L4Set> {
     }
 }
 
+// ── Protocol chains ───────────────────────────────────────────────────────────
+
+/// How many headers `protochain` looks past. RFC 8200 expects each extension
+/// header once, and destination options twice, so at most 6 that can be walked.
+const MAX_CHAIN: usize = 8;
+
 // ── Path facts ────────────────────────────────────────────────────────────────
 
 /// Predicates proven true on the current fall-through emission path.
@@ -572,8 +578,9 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
             g.shifts = true;
         }
         Primitive::PppoeDiscovery => g.ethertype = Some(0x8863),
-        Primitive::IpProtoChain(n) => (g.ethertype, g.l4) = (Some(0x0800), Some(*n)),
-        Primitive::Ip6ProtoChain(n) => (g.ethertype, g.l4) = (Some(0x86dd), Some(*n)),
+        // The number may be that of any header in the chain, so it pins no `l4`.
+        Primitive::IpProtoChain(_) => g.ethertype = Some(0x0800),
+        Primitive::Ip6ProtoChain(_) => g.ethertype = Some(0x86dd),
         // The rest imply no hoistable guard.
         Primitive::EtherHost { .. }
         | Primitive::EtherMulticast
@@ -1154,8 +1161,8 @@ impl Codegen {
             Primitive::Mpls { label } => self.emit_mpls(*label),
             Primitive::PppoeDiscovery => self.emit_ethertype(0x8863),
             Primitive::PppoeSession { session_id } => self.emit_pppoe_session(*session_id),
-            Primitive::IpProtoChain(n) => self.emit_proto(Proto::Num(*n)),
-            Primitive::Ip6ProtoChain(n) => self.emit_proto(Proto::Ip6Proto(*n)),
+            Primitive::IpProtoChain(n) => self.emit_protochain(0x0800, *n),
+            Primitive::Ip6ProtoChain(n) => self.emit_protochain(0x86dd, *n),
             Primitive::Len { op, value } => self.emit_len(*op, *value),
             Primitive::Inbound => self.emit_direction(false),
             Primitive::Outbound => self.emit_direction(true),
@@ -1409,6 +1416,60 @@ impl Codegen {
         self.resolve_all(done, self.insns.len());
         self.facts.l4_in_a = follow_frag.then_some(self.a_writes);
         Ok(failure)
+    }
+
+    /// Match `n` against the protocol of the IP header and of each header that
+    /// follows it: AH and, on IPv6, the hop-by-hop, routing, fragment and
+    /// destination options headers, as in libpcap (#163).
+    ///
+    /// libpcap loops, which Linux refuses in a socket filter, so this is
+    /// unrolled [`MAX_CHAIN`] times. After an AH, libpcap 1.10.3 loses the
+    /// offset (it sets X to the length of the AH instead of adding it), and it
+    /// takes the reserved byte of a fragment header for a length. This does
+    /// neither.
+    fn emit_protochain(&mut self, et: u32, n: u8) -> Result<Patches> {
+        let mut p = self.emit_ethertype(et)?;
+        let net = self.net_offset();
+        // A = the protocol of the next header, X = its offset from `net`.
+        let options: &[u32] = if et == 0x86dd {
+            self.push(Insn::ldb_abs(net + 6));
+            self.push(Insn::ldx_imm(40));
+            &[0, 60, 43]
+        } else {
+            self.push(Insn::ldb_abs(net + 9));
+            self.push(Insn::ldx_msh(net));
+            &[]
+        };
+        for _ in 0..MAX_CHAIN {
+            p.success.push(self.is(n as u32));
+            let is_option = options.iter().map(|&h| self.is(h)).collect();
+            let is_fragment = (et == 0x86dd).then(|| self.is(44));
+            p.failure.push(self.eq(51));
+            // The second byte is the length: of an AH in words, less 2, and of
+            // the others in 8 bytes, less 1. A fragment header is 8 bytes long.
+            self.push(Insn::ldb_ind(net + 1));
+            self.push(Insn::add_k(2));
+            self.push(Insn::lsh_k(2));
+            if let Some(is_fragment) = is_fragment {
+                let mut done = vec![Patch::Ja(self.push(Insn::ja(0)))];
+                self.resolve_all(is_option, self.insns.len());
+                self.push(Insn::ldb_ind(net + 1));
+                self.push(Insn::add_k(1));
+                self.push(Insn::lsh_k(3));
+                done.push(Patch::Ja(self.push(Insn::ja(0))));
+                self.resolve(is_fragment, self.insns.len());
+                // Only loaded to drop a header that is cut off here, as libpcap does.
+                self.push(Insn::ldb_ind(net + 1));
+                self.push(Insn::ld_imm(8));
+                self.resolve_all(done, self.insns.len());
+            }
+            self.push(Insn::stmt(BPF_ALU | BPF_ADD | BPF_X, 0));
+            self.push(Insn::st(0));
+            self.push(Insn::ldb_ind(net));
+            self.push(Insn::ldx_mem(0));
+        }
+        p.failure.push(self.eq(n as u32));
+        Ok(p)
     }
 
     // ── host / network ────────────────────────────────────────────────────────

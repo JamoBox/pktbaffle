@@ -23,9 +23,9 @@
 //! r4 = ntoh(*(r5 - size))
 //! ```
 //!
-//! If the program computes offsets (it has a `tax`), an indirect load starts with
-//! `if r6 > 0xffff - offset - size: goto drop`: the verifier only allows adding
-//! a register to a packet pointer if it knows a bound for it.
+//! If the program computes offsets (it has a `tax` or an `ldx M[k]`), an indirect
+//! load starts with `if r6 > 0xffff - offset - size: goto drop`: the verifier only
+//! allows adding a register to a packet pointer if it knows a bound for it.
 //!
 //! As in classic BPF, a load past the end of the packet drops it whatever
 //! `not` or `or` surrounds the load.
@@ -75,8 +75,9 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
     let drop = prog.iter().position(is_drop).unwrap_or(prog.len());
 
     // Otherwise X only ever holds a header length, which has a bound.
-    let is_tax = |i: &bpf::Insn| i.code == bpf::BPF_MISC | bpf::BPF_TAX;
-    let computes_offsets = prog.iter().any(is_tax);
+    const TAX: u16 = bpf::BPF_MISC | bpf::BPF_TAX;
+    const LDX_MEM: u16 = bpf::BPF_LDX | bpf::BPF_MEM;
+    let computes_offsets = prog.iter().any(|i| matches!(i.code, TAX | LDX_MEM));
 
     for (i, &insn) in prog.iter().enumerate() {
         start.push(out.len());
