@@ -33,7 +33,7 @@ while let Some(pkt) = cap.next()? {
 
 ### Reading a pcapng file
 
-pcapng files are handled identically from the caller's perspective. Per-interface link types (from Interface Description Blocks) are tracked automatically, so each packet reports the correct `link_type()` even in multi-interface captures.
+pcapng files are handled identically from the caller's perspective. Per-interface link types (from Interface Description Blocks) are tracked automatically, so each packet reports the correct `link_type()` even in multi-interface captures. Timestamps follow the resolution (`if_tsresol`, microseconds by default) and offset (`if_tsoffset`) of the interface; `next()` returns an error for one that is before 1970 or that `SystemTime` can't hold, and the next call goes on with the next packet.
 
 ```rust
 let mut cap = Capture::from_file("multi_interface.pcapng").open()?;
@@ -46,7 +46,6 @@ while let Some(pkt) = cap.next()? {
 #### Limitations
 
 - In a pcap file, a packet that was longer on the wire than the snaplen of the file is an error, so files written with `tcpdump -s` may not be readable.
-- pcapng timestamps are taken for nanoseconds. Most tools write microseconds, and `timestamp()` is wrong for their files.
 
 ### Filtering while reading
 
@@ -136,7 +135,7 @@ dump_packets("output.pcap", &packets, LinkType::Ethernet)?;
 
 ### pcapng output
 
-Use a `.pcapng` extension to write next-generation format. pkttap writes an Interface Description Block followed by Enhanced Packet Blocks. Timestamps are in nanoseconds, but the file does not say so yet, so other tools take them for microseconds and show wrong times.
+Use a `.pcapng` extension to write next-generation format. pkttap writes an Interface Description Block followed by Enhanced Packet Blocks — fully compatible with Wireshark and `tcpdump`. Timestamps are in nanoseconds, which the file declares with `if_tsresol`. pkttap 0.5.0 and earlier did not declare it, so other tools show wrong times for pcapng files from those versions. pkttap still reads them correctly, except for packets dated before March 1973, which it takes for microseconds. `write_packet()` returns an error for a timestamp that the format can't hold: after the year 2554 for pcapng, or 2106 for pcap.
 
 ```rust
 let mut dump = Dump::to_file("output.pcapng")
@@ -153,4 +152,4 @@ for pkt in &packets {
 | Format | Extension | Use when |
 |--------|-----------|----------|
 | pcap | `.pcap` | Maximum compatibility — works with every tool |
-| pcapng | `.pcapng` | You read the file with pkttap and need nanosecond timestamps |
+| pcapng | `.pcapng` | You need nanosecond timestamps |

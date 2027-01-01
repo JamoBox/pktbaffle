@@ -1,8 +1,14 @@
 mod common;
 
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
+use pcap_file::pcapng::blocks::enhanced_packet::EnhancedPacketBlock;
+use pcap_file::pcapng::blocks::interface_description::{
+    InterfaceDescriptionBlock, InterfaceDescriptionOption,
+};
+use pcap_file::pcapng::{Block, PcapNgWriter};
+use pcap_file::{DataLink, Endianness};
 use pkttap::{dump_packets, Capture, LinkType, Packet};
 
 #[test]
@@ -451,5 +457,134 @@ fn ip_broadcast_filter_uses_the_netmask() {
         let mut cap = cap.open().unwrap();
         assert_eq!(cap.next().unwrap().unwrap().data(), pkts[0]);
         assert!(cap.next().unwrap().is_none());
+    }
+}
+
+/// A pcapng file with one interface and one packet whose timestamp field is `raw`.
+fn pcapng_with_timestamp(
+    endianness: Endianness,
+    options: Vec<InterfaceDescriptionOption<'static>>,
+    raw: u64,
+) -> Vec<u8> {
+    let mut w = PcapNgWriter::with_endianness(Vec::new(), endianness).unwrap();
+    w.write_block(&Block::InterfaceDescription(InterfaceDescriptionBlock {
+        linktype: DataLink::ETHERNET,
+        snaplen: 65535,
+        options,
+    }))
+    .unwrap();
+    let data = common::tcp_frame(80);
+    w.write_block(&Block::EnhancedPacket(EnhancedPacketBlock {
+        interface_id: 0,
+        // `pcap-file` writes this as a count of nanoseconds.
+        timestamp: Duration::from_nanos(raw),
+        original_len: data.len() as u32,
+        data: data.into(),
+        options: Vec::new(),
+    }))
+    .unwrap();
+    w.into_inner()
+}
+
+#[test]
+fn pcapng_timestamp_resolution_and_offset() {
+    use InterfaceDescriptionOption::{IfTsOffset, IfTsResol};
+    const SECS: u64 = 1_700_000_000;
+    for (options, raw, secs, nanos) in [
+        // Microseconds by default.
+        (vec![], SECS * 1_000_000 + 123_456, SECS, 123_456_000),
+        // From pkttap 0.5.0 and earlier: nanoseconds, but not declared.
+        (vec![], SECS * 1_000_000_000 + 500, SECS, 500),
+        (vec![IfTsResol(6)], SECS * 1_000_000 + 1, SECS, 1_000),
+        (
+            vec![IfTsResol(9)],
+            SECS * 1_000_000_000 + 123_456_789,
+            SECS,
+            123_456_789,
+        ),
+        (vec![IfTsResol(3)], SECS * 1_000 + 5, SECS, 5_000_000),
+        (vec![IfTsResol(0)], SECS, SECS, 0),
+        // Finer than a nanosecond: the rest is dropped.
+        (vec![IfTsResol(12)], 2_000_000_001_999, 2, 1),
+        (vec![IfTsResol(127)], u64::MAX, 0, 0),
+        // Powers of 2.
+        (vec![IfTsResol(0x80)], SECS, SECS, 0),
+        (
+            vec![IfTsResol(0x80 | 10)],
+            SECS * 1024 + 512,
+            SECS,
+            500_000_000,
+        ),
+        (vec![IfTsResol(0xff)], u64::MAX, 0, 0),
+        // The offset is signed, and in seconds whatever the resolution.
+        (vec![IfTsOffset(SECS)], 1_500_000, SECS + 1, 500_000_000),
+        (
+            vec![IfTsResol(9), IfTsOffset(-10i64 as u64)],
+            12_000_000_000,
+            2,
+            0,
+        ),
+    ] {
+        for endianness in [Endianness::Little, Endianness::Big] {
+            let bytes = pcapng_with_timestamp(endianness, options.clone(), raw);
+            let got = common::read_all(common::temp_file(&bytes).path());
+            assert_eq!(
+                got[0].timestamp(),
+                UNIX_EPOCH + Duration::new(secs, nanos),
+                "{options:?} {endianness:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pcapng_timestamp_out_of_range_is_an_error() {
+    use InterfaceDescriptionOption::{IfTsOffset, IfTsResol};
+    for (options, raw) in [
+        (vec![IfTsResol(0)], u64::MAX),
+        (vec![IfTsResol(0), IfTsOffset(1)], u64::MAX),
+        (vec![IfTsOffset(-1i64 as u64)], 0),
+    ] {
+        let mut bytes = pcapng_with_timestamp(Endianness::Little, options.clone(), raw);
+        // A second section, with a valid packet.
+        bytes.extend(pcapng_with_timestamp(Endianness::Little, vec![], 0));
+        let tmp = common::temp_file(&bytes);
+        let mut cap = Capture::from_file(tmp.path()).open().unwrap();
+        let err = cap.next().unwrap_err().to_string();
+        assert!(err.contains("timestamp out of range"), "{options:?}: {err}");
+        // Reading goes on after it.
+        assert_eq!(cap.next().unwrap().unwrap().timestamp(), UNIX_EPOCH);
+        assert!(cap.next().unwrap().is_none());
+    }
+}
+
+/// The obsolete Packet Block also has the high half of the timestamp first.
+#[test]
+fn pcapng_packet_block_timestamp() {
+    const TS: u64 = 1_700_000_000_123_456;
+    for endianness in [Endianness::Little, Endianness::Big] {
+        let mut bytes = pcapng_with_timestamp(endianness, vec![], 0);
+        for field in [
+            2u32, // block type
+            36,
+            0, // interface and drop count
+            (TS >> 32) as u32,
+            TS as u32,
+            4, // captured length
+            4, // original length
+            0, // data
+            36,
+        ] {
+            bytes.extend(match endianness {
+                Endianness::Little => field.to_le_bytes(),
+                Endianness::Big => field.to_be_bytes(),
+            });
+        }
+        let got = common::read_all(common::temp_file(&bytes).path());
+        assert_eq!(
+            got[1].timestamp(),
+            UNIX_EPOCH + Duration::from_micros(TS),
+            "{endianness:?}"
+        );
     }
 }

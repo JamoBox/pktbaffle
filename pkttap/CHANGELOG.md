@@ -56,6 +56,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   concatenated files. Packets of later sections got the link types of the first.
 - **A pcapng packet from an interface that the file does not describe is an
   error**, as in libpcap. It was read as Ethernet.
+- **pcapng timestamps use the resolution and offset of their interface**
+  (#312). They were always taken for nanoseconds, so packets from files in
+  microseconds, the default of the format, were dated January 1970. A timestamp
+  that is before 1970, or that `SystemTime` can't hold, is an error.
+- **pcapng files from `Dump` say that their timestamps are in nanoseconds**
+  (#312). Other tools took them for microseconds and showed wrong times. pkttap
+  still reads files from earlier versions, except for packets dated before March
+  1973: a timestamp with no declared resolution that would be after the year 5000
+  is taken for nanoseconds.
+- **`Dump` returns an error for a timestamp that pcapng can't hold**, after the
+  year 2554. It wrote a wrong time.
 - **`CaptureBuilder::buffer_timeout` takes effect.** It was ignored. It now sets
   Npcap's read timeout on Windows, `BIOCSRTIMEOUT` on macOS and the ring's
   `retire_timeout` on Linux. Without a ring, Linux delivers each packet at once,

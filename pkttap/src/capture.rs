@@ -387,8 +387,7 @@ impl Capture {
     ///
     /// # Limitations
     ///
-    /// Some pcap files with a short snaplen can't be read, and the timestamps of
-    /// most pcapng files are wrong. See [Capture files].
+    /// Some pcap files with a short snaplen can't be read. See [Capture files].
     ///
     /// [Capture files]: https://github.com/JamoBox/pktbaffle/blob/main/pkttap/docs/files.md#limitations
     pub fn from_file(path: impl AsRef<Path>) -> CaptureBuilder {
