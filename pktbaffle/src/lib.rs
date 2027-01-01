@@ -28,9 +28,9 @@
 //! # Filter syntax
 //!
 //! The filter language is a subset of the libpcap expression syntax.
-//! Primitives can be combined with `and`, `or`, `not` (or `!`);
-//! juxtaposition is treated as AND. As in libpcap, `and`, `or` and
-//! juxtaposition have equal precedence and associate left to right (so
+//! Primitives can be combined with `and`, `or`, `not` (or `!`). As in libpcap,
+//! two primitives need an `and` or `or` between them: `tcp !udp` is an error.
+//! `and` and `or` have equal precedence and associate left to right (so
 //! `a or b and c` is `(a or b) and c`); only `not` binds tighter.
 //! Parentheses may nest up to 9995 deep, as in libpcap 1.10.3; deeper nesting
 //! is an [`Error::ParseError`].
@@ -304,5 +304,5 @@ fn compile_expr(expr: &ast::Expr, link: LinkType, target: Target) -> Result<Prog
 /// ```
 pub fn parse(filter: &str) -> Result<ast::Expr> {
     let tokens = lexer::lex(filter)?;
-    parser::parse(&tokens)
+    parser::parse(filter, &tokens)
 }

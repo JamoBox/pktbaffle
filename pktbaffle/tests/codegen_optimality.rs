@@ -1140,7 +1140,7 @@ fn host_and_explicit_src_or_dst_are_equivalent_size() {
 }
 
 #[test]
-fn juxtaposition_and_keyword_same_size() {
+fn qualified_and_separate_port_same_size() {
     // `tcp port 80` parses as tcp-qualified-port (one proto path),
     // while `tcp and port 80` parses as two separate primitives AND-ed.
     // They should have a similar count, but may differ slightly.

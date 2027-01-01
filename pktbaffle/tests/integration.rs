@@ -241,8 +241,8 @@ fn inbound_and_outbound_parse() {
 }
 
 // ── and/or precedence (#128) ──────────────────────────────────────────────────
-// libpcap 1.10.3 (`%left OR AND`, pcap-filter(7)): `and`, `or` and juxtaposition
-// have EQUAL precedence and associate left to right; only `not` binds tighter.
+// libpcap 1.10.3 (`%left OR AND`, pcap-filter(7)): `and` and `or` have EQUAL
+// precedence and associate left to right; only `not` binds tighter.
 
 fn ast(filter: &str) -> pktbaffle::ast::Expr {
     pktbaffle::parse(filter).unwrap_or_else(|e| panic!("parse({filter:?}): {e}"))
@@ -274,21 +274,15 @@ fn and_or_equal_precedence_left_assoc() {
             "arp or tcp and udp or icmp",
             "((arp or tcp) and udp) or icmp",
         ),
-        // Juxtaposition is AND at the same level.
-        (
-            "tcp or udp (host 10.0.0.1)",
-            "(tcp or udp) and host 10.0.0.1",
-        ),
         // A protocol name belongs to the qualifier after it (#136). libpcap
         // 1.10.3 groups this the same way, then rejects `udp host`.
         ("tcp or udp host 10.0.0.1", "tcp or (udp host 10.0.0.1)"),
-        ("tcp or udp icmp or arp", "((tcp or udp) and icmp) or arp"),
         // `not` still binds tighter than both.
         ("not tcp or udp and icmp", "((not tcp) or udp) and icmp"),
         ("tcp or not udp and icmp", "(tcp or (not udp)) and icmp"),
-        // Inside parentheses the same rules apply, and `)` ends juxtaposition.
+        // Inside parentheses the same rules apply.
         (
-            "(tcp or udp and icmp) arp",
+            "(tcp or udp and icmp) and arp",
             "((tcp or udp) and icmp) and arp",
         ),
     ] {
@@ -330,11 +324,122 @@ fn not_negates_a_whole_qualified_primitive() {
         ast("tcp port 80"),
         "`src or dst` is the default direction"
     );
-    // `ip proto 6` is complete: nothing after it belongs to it.
-    assert_eq!(
-        ast("not ip proto 6 host 10.0.0.1"),
-        ast("(not ip proto 6) and host 10.0.0.1")
-    );
+}
+
+/// Two operands need a written `and` or `or` between them (#179), and an address
+/// has to fit the protocol before it. libpcap 1.10.3 rejects each of these,
+/// mostly with "syntax error", and accepts those below.
+#[test]
+fn operands_need_an_operator_between_them() {
+    for (f, got) in [
+        ("tcp !udp", "'!' at offset 4"),
+        ("tcp not udp", "'not' at offset 4"),
+        ("tcp udp", "'udp' at offset 4"),
+        ("ip tcp", "'tcp' at offset 3"),
+        ("(tcp) udp", "'udp' at offset 6"),
+        ("tcp (port 80)", "'(' at offset 4"),
+        ("(tcp udp)", "'udp' at offset 5"),
+        ("port 80 port 81", "'port' at offset 8"),
+        ("host 1.2.3.4 port 80", "'port' at offset 13"),
+        ("host 1.2.3.4 5.6.7.8", "'5.6.7.8' at offset 13"),
+        ("host 1.1.1.1 host 2.2.2.2", "'host' at offset 13"),
+        ("tcp port 80 host 1.2.3.4", "'host' at offset 12"),
+        ("not ip proto 6 host 1.2.3.4", "'host' at offset 15"),
+        ("ip[0] = 4 tcp", "'tcp' at offset 10"),
+        // `mask` is missing, then something after the net.
+        ("net 10.0.0.0 255.0.0.0", "'255.0.0.0' at offset 13"),
+        ("net 10.0.0.0 mask 255.0.0.0 tcp", "'tcp' at offset 28"),
+    ] {
+        let err = pktbaffle::parse(f).expect_err(f).to_string();
+        assert!(
+            err.contains("'and' or 'or'") && err.ends_with(got),
+            "{f:?}: {err}"
+        );
+    }
+    for f in ["ip6 host 10.1.1.1", "ip host ::1", "arp host ::1"] {
+        let err = pktbaffle::parse(f).expect_err(f).to_string();
+        assert!(err.contains("other IP version"), "{f:?}: {err}");
+    }
+    for f in [
+        "tcp port 80",
+        "tcp src port 80",
+        "ip host 1.2.3.4",
+        "ip src host 1.2.3.4",
+        "ip6 host ::1",
+        "tcp and !udp",
+        "tcp && not port 80",
+        "net 10.0.0.0 mask 255.0.0.0",
+    ] {
+        ast(f);
+    }
+}
+
+/// Errors quote the filter and say where in it, without Rust names (#211).
+#[test]
+fn parse_errors_quote_the_filter_and_give_the_offset() {
+    for (f, want) in [
+        (
+            "tcp and",
+            "expected a filter primitive such as 'tcp' or 'host 10.0.0.1', got end of filter",
+        ),
+        ("(tcp", "expected ')', 'and' or 'or', got end of filter"),
+        ("(tcp  ", "expected ')', 'and' or 'or', got end of filter"),
+        ("tcp)", "unmatched ')', at offset 3"),
+        ("tcp foo", "expected 'and' or 'or', got 'foo' at offset 4"),
+        (
+            r"tcp \udp",
+            r"expected 'and' or 'or', got '\udp' at offset 4",
+        ),
+        (
+            "host foo bar",
+            "expected an IP address, got 'foo' at offset 5",
+        ),
+        (
+            "host && tcp",
+            "expected an IP address, got '&&' at offset 5",
+        ),
+        (
+            "src dst",
+            "expected 'host', 'net', 'port', 'portrange' or an IP address after \
+             'src' or 'dst', got 'dst' at offset 4",
+        ),
+        (
+            "tcp[0:",
+            "expected a size of 1, 2 or 4 bytes after ':', got end of filter",
+        ),
+        (
+            "ip[1:3] = 0",
+            "expected a size of 1, 2 or 4 bytes after ':', got '3' at offset 5",
+        ),
+        ("tcp[0 = 1", "expected ']', got '=' at offset 6"),
+        ("port", "expected a port number, got end of filter"),
+        (
+            "ip proto",
+            "expected an IP protocol number, got end of filter",
+        ),
+        (
+            "foo",
+            "'foo' is not a supported keyword, or needs a qualifier such as \
+                 'host', 'net' or 'port' before it, at offset 0",
+        ),
+        // What is wrong is not always the last token read.
+        (
+            "vlan 5000",
+            "VLAN tag 5000 greater than maximum 4095, at offset 5",
+        ),
+        ("ip[2] / 0 = 1", "division by zero, at offset 6"),
+        (
+            "tcp and udp port http",
+            "the port is a tcp service, not udp, at offset 17",
+        ),
+        (
+            "net 10.0.0.1/8 or tcp",
+            "non-network bits set in \"10.0.0.1/8\", at offset 4",
+        ),
+    ] {
+        let err = pktbaffle::parse(f).expect_err(f).to_string();
+        assert_eq!(err, format!("parse error: {want}"), "{f:?}");
+    }
 }
 
 /// An id takes the qualifier of the operand before it (#137), and one before a
@@ -1169,12 +1274,11 @@ fn chain(term: &str, op: &str, n: usize) -> String {
     vec![term; n].join(&format!(" {op} "))
 }
 
-/// The long-chain inputs: `or`, `and`, juxtaposition, `!` and `not` chains.
+/// The long-chain inputs: `or`, `and`, `!` and `not` chains.
 fn long_chains(n: usize) -> Vec<String> {
     vec![
         chain("tcp", "or", n),
         chain("tcp", "and", n),
-        vec!["tcp"; n].join(" "),
         format!("{}tcp", "!".repeat(n)),
         format!("{}tcp", "not ".repeat(n)),
     ]

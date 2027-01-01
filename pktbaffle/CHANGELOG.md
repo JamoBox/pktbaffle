@@ -47,6 +47,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Breaking: primitives need an `and` or `or` between them** (#179), as in
+  libpcap. Side by side they meant `and`, so mistakes compiled, often to a
+  filter that matches nothing. `tcp !udp`, `host 10.0.0.1 port 80`,
+  `tcp (port 80)` and `net 10.0.0.0 255.0.0.0` (without `mask`) now return a
+  parse error. `tcp port 80` and other qualifiers of one primitive work as
+  before, and so do `tcp host 10.0.0.1` and `ip port 80`, which libpcap rejects.
+- **Parse errors quote the filter and give a byte offset** (#211):
+  `expected 'and' or 'or', got 'foo' at offset 4` instead of
+  `unexpected token Some(Ident("foo")) — trailing input`.
 - **Breaking: `ip broadcast` needs a netmask** (#159), as in libpcap, and matches
   destinations whose host bits are all ones or all zeros. It matched only
   255.255.255.255, for which you can write `ip dst host 255.255.255.255`.

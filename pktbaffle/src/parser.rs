@@ -1,13 +1,13 @@
 //! Parser for libpcap-style filter expressions: recursive descent for
 //! primitives, an explicit stack for `and` / `or` / `not` and parentheses.
 //!
-//! Grammar (lowest to highest precedence). As in libpcap, `and`, `or` and
-//! juxtaposition (implicit AND) have *equal* precedence and associate left to
-//! right: `a or b and c` is `(a or b) and c`.
+//! Grammar (lowest to highest precedence). As in libpcap, `and` and `or` have
+//! *equal* precedence and associate left to right: `a or b and c` is
+//! `(a or b) and c`. One of them must be written between two operands.
 //!
 //! ```text
 //! filter    ::= expr?                                  // empty = match all
-//! expr      ::= not_expr (('and' | 'or')? not_expr)*   // juxtaposition = AND
+//! expr      ::= not_expr (('and' | 'or') not_expr)*
 //! not_expr  ::= ('not' | '!')* atom
 //! atom      ::= '(' expr ')' | qualifier id | id | relation | primitive
 //! qualifier ::= proto? dir? ('host' | 'net' | 'port' | 'portrange') | ...
@@ -33,8 +33,8 @@ use crate::error::{Error, Result};
 use crate::lexer::{Spanned, Token};
 use crate::services;
 
-/// Parse a slice of [`Spanned`] tokens into a filter expression tree. No tokens
-/// give one that is always true.
+/// Parse the [`Spanned`] tokens of `src` into a filter expression tree. No tokens
+/// give one that is always true. Errors quote `src`.
 ///
 /// This is the low-level entry point. Most callers should use
 /// [`pktbaffle::parse`][crate::parse], which handles lexing automatically.
@@ -48,11 +48,12 @@ use crate::services;
 ///
 /// ```ignore
 /// // Internal modules (private since 0.2.0); illustrative only.
-/// let tokens = lexer::lex("tcp port 80").unwrap();
-/// let expr = parser::parse(&tokens).unwrap();
+/// let src = "tcp port 80";
+/// let tokens = lexer::lex(src).unwrap();
+/// let expr = parser::parse(src, &tokens).unwrap();
 /// println!("{expr:#?}");
 /// ```
-pub fn parse(tokens: &[Spanned]) -> Result<Expr> {
+pub fn parse(src: &str, tokens: &[Spanned]) -> Result<Expr> {
     if tokens.is_empty() {
         // libpcap's `prog: null` accepts every packet (#168). So does `0 = 0`,
         // which codegen folds away.
@@ -64,18 +65,12 @@ pub fn parse(tokens: &[Spanned]) -> Result<Expr> {
         })));
     }
     let mut p = Parser {
+        src,
         tokens,
         pos: 0,
         qual: None,
     };
-    let expr = p.parse_expr()?;
-    if p.pos < p.tokens.len() {
-        return Err(p.err(format!(
-            "unexpected token {:?} — trailing input",
-            p.cur_tok()
-        )));
-    }
-    Ok(expr)
+    p.parse_expr()
 }
 
 /// Most parentheses a filter may nest. libpcap 1.10.3 accepts 9995 around a
@@ -104,7 +99,8 @@ enum Pending {
     /// `proto[`: where that header is, and what makes a packet have it.
     Index(Layer, u32, Vec<Primitive>),
     Neg,
-    Binary(ArithOp),
+    /// An operator, and the position of its token.
+    Binary(ArithOp, usize),
 }
 
 fn arith_op(tok: Option<&Token>) -> Option<ArithOp> {
@@ -152,7 +148,7 @@ fn binds_first(left: &Pending, right: ArithOp) -> bool {
     let left = match left {
         Pending::Paren | Pending::Index(..) => None,
         Pending::Neg => Some(6),
-        Pending::Binary(op) => precedence(*op),
+        Pending::Binary(op, _) => precedence(*op),
     };
     matches!((left, precedence(right)), (Some(l), Some(r)) if l >= r)
 }
@@ -261,6 +257,8 @@ enum Operand {
 }
 
 struct Parser<'a> {
+    /// What `tokens` were read from.
+    src: &'a str,
     tokens: &'a [Spanned],
     pos: usize,
     /// The qualifier an id at the current position gets.
@@ -293,26 +291,56 @@ impl Parser<'_> {
         }
     }
 
-    fn expect(&mut self, expected: &Token) -> Result<()> {
+    fn expect(&mut self, expected: &Token, what: &str) -> Result<()> {
         if self.eat(expected) {
             Ok(())
         } else {
-            Err(self.err(format!("expected {:?}, got {:?}", expected, self.cur_tok())))
+            Err(self.unexpected(what))
         }
     }
 
-    fn err(&self, msg: impl Into<String>) -> Error {
+    /// An error about the current token.
+    fn err(&self, msg: impl std::fmt::Display) -> Error {
+        self.err_at(self.pos, msg)
+    }
+
+    /// An error about the token at `pos`, whose offset in the filter it gives.
+    fn err_at(&self, pos: usize, msg: impl std::fmt::Display) -> Error {
+        let message = match self.tokens.get(pos) {
+            Some(token) => format!("{msg}, at offset {}", token.offset),
+            None => format!("{msg}, at end of filter"),
+        };
+        Error::ParseError { message }
+    }
+
+    /// The error for a current token that is not the `expected` one.
+    fn unexpected(&self, expected: &str) -> Error {
+        let got = match self.tokens.get(self.pos) {
+            Some(token) => format!("'{}' at offset {}", self.cur_text(), token.offset),
+            None => "end of filter".to_string(),
+        };
         Error::ParseError {
-            message: msg.into(),
+            message: format!("expected {expected}, got {got}"),
         }
+    }
+
+    /// The current token as the filter spells it.
+    fn cur_text(&self) -> &str {
+        let offset = |pos| {
+            self.tokens
+                .get(pos)
+                .map_or(self.src.len(), |t: &Spanned| t.offset)
+        };
+        // Only whitespace separates tokens.
+        self.src[offset(self.pos)..offset(self.pos + 1)].trim_end()
     }
 
     // ── expression levels ────────────────────────────────────────────────────
 
     /// Parse `expr` (see the module grammar).
     ///
-    /// `and`, `or` and juxtaposition share one precedence level and fold left
-    /// to right, matching libpcap (`%left OR AND`); only `not` binds tighter.
+    /// `and` and `or` share one precedence level and fold left to right,
+    /// matching libpcap (`%left OR AND`); only `not` binds tighter.
     ///
     /// Not recursive: a `(` suspends the enclosing level on `open` and its `)`
     /// resumes it, so nesting costs heap rather than call stack (#199), and a
@@ -320,9 +348,10 @@ impl Parser<'_> {
     fn parse_expr(&mut self) -> Result<Expr> {
         /// An enclosing level suspended at a `(`: what it had folded so far
         /// with the operator joining the group to it, what its first operand
-        /// was, the `!`s before the `(`, and the qualifier in force there,
-        /// with whether it was written right in front.
+        /// was, the position of the `(`, the `!`s before it, and the qualifier
+        /// in force there, with whether it was written right in front.
         struct Open {
+            pos: usize,
             left: Option<(Expr, bool)>,
             first: Option<Operand>,
             nots: usize,
@@ -346,13 +375,16 @@ impl Parser<'_> {
                 }
                 None => false,
             };
-            if self.eat(&Token::LParen) {
+            let mut start = self.pos;
+            if self.cur_tok() == Some(&Token::LParen) {
                 if open.len() == MAX_PAREN_DEPTH {
                     return Err(self.err(format!(
                         "expression nested too deeply (max {MAX_PAREN_DEPTH} parentheses)"
                     )));
                 }
+                self.advance();
                 open.push(Open {
+                    pos: start,
                     left: left.take(),
                     first: first.take(),
                     nots,
@@ -363,7 +395,6 @@ impl Parser<'_> {
             }
             let is_relation = !qualified && self.at_relation();
             let (mut operand, mut kind) = if !is_relation && (qualified || self.at_id()) {
-                let start = self.pos;
                 let is_num = matches!(self.cur_tok(), Some(Token::Num(_)));
                 let expr = self.parse_id()?;
                 // One token, so not `80-90`.
@@ -411,7 +442,8 @@ impl Parser<'_> {
                     (Some(Operand::Term), _) => Operand::Term,
                     (Some(_), Operand::Num | Operand::Id | Operand::Ids) => Operand::Ids,
                     _ => {
-                        return Err(self.err(
+                        return Err(self.err_at(
+                            start,
                             "a qualifier applies to one address, port or number, \
                              or to a list of them in one pair of parentheses",
                         ))
@@ -427,9 +459,14 @@ impl Parser<'_> {
                     break;
                 }
                 let Some(outer) = open.pop() else {
-                    return Ok(expr);
+                    return match self.cur_tok() {
+                        None => Ok(expr),
+                        Some(Token::RParen) => Err(self.err("unmatched ')'")),
+                        Some(_) => Err(self.unexpected("'and' or 'or'")),
+                    };
                 };
-                self.expect(&Token::RParen)?;
+                self.expect(&Token::RParen, "')', 'and' or 'or'")?;
+                start = outer.pos;
                 operand = expr;
                 kind = match first {
                     _ if outer.qualified => Operand::Term,
@@ -452,71 +489,13 @@ impl Parser<'_> {
     }
 
     /// Consume the operator after an operand: `Some(true)` for `or`,
-    /// `Some(false)` for `and` or juxtaposition (implicit AND), `None` if the
-    /// expression ends here.
+    /// `Some(false)` for `and`, `None` if the expression ends here.
     fn parse_logical_op(&mut self) -> Option<bool> {
         if self.eat(&Token::Or) {
             Some(true)
-        } else if self.eat(&Token::And) {
-            Some(false)
         } else {
-            // Implicit AND: only if the current position actually looks like
-            // the start of a primitive (so `)` and end of input stop the
-            // loop, as does any dangling token). libpcap has no such operator;
-            // an id only inherits a qualifier over a written one.
-            self.qual = None;
-            self.looks_like_primitive_start().then_some(false)
+            self.eat(&Token::And).then_some(false)
         }
-    }
-
-    fn looks_like_primitive_start(&self) -> bool {
-        matches!(
-            self.cur_tok(),
-            Some(
-                Token::Not
-                    | Token::Bang
-                    | Token::LParen
-                    | Token::Src
-                    | Token::Dst
-                    | Token::Host
-                    | Token::Net
-                    | Token::Port
-                    | Token::PortRange
-                    | Token::Ether
-                    | Token::Broadcast
-                    | Token::Multicast
-                    | Token::Ip
-                    | Token::Ip6
-                    | Token::Arp
-                    | Token::Rarp
-                    | Token::Tcp
-                    | Token::Udp
-                    | Token::Icmp
-                    | Token::Icmp6
-                    | Token::Igmp
-                    | Token::Sctp
-                    | Token::Proto
-                    | Token::Protochain
-                    | Token::Ah
-                    | Token::Esp
-                    | Token::Pim
-                    | Token::Igrp
-                    | Token::Vrrp
-                    | Token::LinkProto(_)
-                    | Token::Llc
-                    | Token::Geneve
-                    | Token::Vlan
-                    | Token::Mpls
-                    | Token::Pppoed
-                    | Token::Pppoes
-                    | Token::Inbound
-                    | Token::Outbound
-                    | Token::Len
-                    | Token::Less
-                    | Token::Greater
-                    | Token::Gateway
-            )
-        )
     }
 
     // ── qualifiers and ids ───────────────────────────────────────────────────
@@ -632,14 +611,13 @@ impl Parser<'_> {
                 let kind = IdKind::Host;
                 return Ok(Some(Qualifier { proto, dir, kind }));
             }
-            tok if has_dir => {
-                let expected = match ether {
-                    true => "'host' or a MAC address",
-                    false => "'host', 'net', 'port', 'portrange', or an IP address",
-                };
-                return Err(self.err(format!(
-                    "expected {expected} after direction qualifier, got {tok:?}"
-                )));
+            _ if has_dir => {
+                return Err(self.unexpected(match ether {
+                    true => "'host' or a MAC address after 'src' or 'dst'",
+                    false => {
+                        "'host', 'net', 'port', 'portrange' or an IP address after 'src' or 'dst'"
+                    }
+                }));
             }
             _ => {
                 self.pos = start;
@@ -653,12 +631,13 @@ impl Parser<'_> {
     /// Parse an address, port or number under the qualifier in force.
     fn parse_id(&mut self) -> Result<Expr> {
         let Some(Qualifier { proto, dir, kind }) = self.qual.clone() else {
-            return Err(self.err(format!(
-                "{:?} is not a supported keyword, or needs a qualifier such as 'host', 'net' or \
+            return Err(self.err(format_args!(
+                "'{}' is not a supported keyword, or needs a qualifier such as 'host', 'net' or \
                  'port' before it",
-                self.cur_tok()
+                self.cur_text()
             )));
         };
+        let start = self.pos;
         let l4 = match proto {
             Some(Primitive::Proto(p @ (Proto::Tcp | Proto::Udp | Proto::Sctp))) => Some(p),
             _ => None,
@@ -692,9 +671,10 @@ impl Parser<'_> {
         };
         match (proto, v6) {
             (Some(Primitive::Proto(Proto::Ip | Proto::Arp | Proto::Rarp)), Some(true))
-            | (Some(Primitive::Proto(Proto::Ip6)), Some(false)) => {
-                Err(self.err("the protocol before the address is for the other IP version"))
-            }
+            | (Some(Primitive::Proto(Proto::Ip6)), Some(false)) => Err(self.err_at(
+                start,
+                "the protocol before the address is for the other IP version",
+            )),
             (Some(guard), _) if l4.is_none() || v6.is_some() => Ok(Expr::And(
                 Box::new(Expr::Primitive(guard)),
                 Box::new(Expr::Primitive(prim)),
@@ -864,18 +844,12 @@ impl Parser<'_> {
 
             // ── gateway ─────────────────────────────────────────────────────
             Some(Token::Gateway) => {
-                self.advance();
-                // Consume the hostname/address argument even though we can't compile it.
-                self.advance();
                 Err(self.err("'gateway' requires DNS resolution and is not supported"))
             }
 
             Some(Token::Ether) => self.parse_ether_prim(),
 
-            tok => Err(self.err(format!(
-                "unexpected token {:?} — expected a filter primitive",
-                tok
-            ))),
+            _ => Err(self.unexpected("a filter primitive such as 'tcp' or 'host 10.0.0.1'")),
         }
     }
 
@@ -884,16 +858,18 @@ impl Parser<'_> {
         match self.cur_tok() {
             Some(Token::Broadcast) => {
                 self.advance();
-                Ok(Primitive::EtherHost { addr: MacAddr([0xff; 6]), dir: Dir::Dst })
+                Ok(Primitive::EtherHost {
+                    addr: MacAddr([0xff; 6]),
+                    dir: Dir::Dst,
+                })
             }
             Some(Token::Multicast) => {
                 self.advance();
                 Ok(Primitive::EtherMulticast)
             }
-            tok => Err(self.err(format!(
-                "expected 'host', 'src', 'dst', 'broadcast', 'multicast', or 'proto' after 'ether', got {:?}",
-                tok
-            ))),
+            _ => Err(self.unexpected(
+                "'host', 'src', 'dst', 'broadcast', 'multicast' or 'proto' after 'ether'",
+            )),
         }
     }
 
@@ -960,7 +936,7 @@ impl Parser<'_> {
             && self.eat(&Token::Slash)
             && self.parse_prefix_len("IPv6", 128)? != 128
         {
-            return Err(self.err("mask syntax for networks only"));
+            return Err(self.err_at(self.pos - 1, "mask syntax for networks only"));
         }
         Ok(Primitive::Host { addr, dir })
     }
@@ -968,30 +944,23 @@ impl Parser<'_> {
     /// The length after the `/` of `addr/len`, which the caller just consumed;
     /// `max` is 32 or 128.
     fn parse_prefix_len(&mut self, family: &str, max: u8) -> Result<u8> {
-        let slash = self.tokens[self.pos - 1].offset;
         self.parse_optional_num(&format!("{family} prefix length"), max)?
-            .ok_or_else(|| {
-                self.err(format!(
-                    "expected a prefix length after '/' at offset {slash}"
-                ))
-            })
+            .ok_or_else(|| self.err_at(self.pos - 1, "expected a prefix length after '/'"))
     }
 
     fn parse_net(&mut self, dir: Dir) -> Result<Primitive> {
-        let tok_desc = format!("{:?}", self.cur_tok());
-        let (octs, parts) = match self.advance() {
-            Some(&Token::Ipv4(octs, parts)) => (octs, parts),
+        let start = self.pos;
+        let (octs, parts) = match self.cur_tok() {
+            Some(&Token::Ipv4(octs, parts)) => {
+                self.advance();
+                (octs, parts)
+            }
             // A bare integer is shifted left a byte at a time, with an all-ones
             // mask, until its top byte is non-zero (libpcap's `gen_ncode`):
             // `net 10` is 10.0.0.0/8, `net 256` is 1.0.0.0/16, `net 0` is /32.
             // It takes no `/len` or `mask`, as in libpcap's grammar.
-            Some(Token::Num(n)) => {
-                let Ok(mut addr) = u32::try_from(*n) else {
-                    return Err(self.err(format!(
-                        "expected IPv4 network after 'net', got {}",
-                        tok_desc
-                    )));
-                };
+            Some(Token::Num(_)) => {
+                let mut addr = self.parse_u32()?;
                 let mut mask = !0u32;
                 while addr != 0 && addr & 0xff00_0000 == 0 {
                     addr <<= 8;
@@ -1005,8 +974,8 @@ impl Parser<'_> {
                     dir,
                 });
             }
-            Some(Token::Ipv6(addr)) => {
-                let addr = *addr;
+            Some(&Token::Ipv6(addr)) => {
+                self.advance();
                 // No `/len` is a /128, as in libpcap (`net X` matches like `host X`).
                 let prefix_len = if self.eat(&Token::Slash) {
                     self.parse_prefix_len("IPv6", 128)?
@@ -1015,25 +984,24 @@ impl Parser<'_> {
                 };
                 // libpcap rejects set bits past the prefix, `/0` included.
                 if u128::from(addr) & u128::MAX.checked_shr(prefix_len.into()).unwrap_or(0) != 0 {
-                    return Err(
-                        self.err(format!("non-network bits set in \"{addr}/{prefix_len}\""))
-                    );
+                    return Err(self.err_at(
+                        start,
+                        format!("non-network bits set in \"{addr}/{prefix_len}\""),
+                    ));
                 }
                 return Ok(Primitive::Net6 {
                     net: Ipv6Net { addr, prefix_len },
                     dir,
                 });
             }
-            _ => {
-                return Err(self.err(format!(
-                    "expected IPv4 or IPv6 network after 'net', got {}",
-                    tok_desc
-                )))
-            }
+            _ => return Err(self.unexpected("an IPv4 or IPv6 network after 'net'")),
         };
         let addr = std::net::Ipv4Addr::from(octs);
         if self.eat(&Token::Minus) {
-            return Err(self.err("net range syntax not supported; use CIDR or mask notation"));
+            return Err(self.err_at(
+                self.pos - 1,
+                "net range syntax not supported; use CIDR or mask notation",
+            ));
         }
         // libpcap rejects any address bit outside the mask, so a net is never
         // silently widened: `net 192.168.1.5/24` and `net 10.0.0.0/0` are errors.
@@ -1041,17 +1009,21 @@ impl Parser<'_> {
             let n = self.parse_prefix_len("IPv4", 32)?;
             let mask = IpNet::from_prefix(addr, n).mask;
             if u32::from(addr) & !mask != 0 {
-                return Err(self.err(format!("non-network bits set in \"{addr}/{n}\"")));
+                return Err(self.err_at(start, format!("non-network bits set in \"{addr}/{n}\"")));
             }
             mask
         } else if self.eat(&Token::Mask) {
             // `net <addr> mask <netmask>` syntax
-            let m = match self.advance() {
+            let m = match self.cur_tok() {
                 Some(Token::Ipv4(m, _)) => std::net::Ipv4Addr::from(*m),
-                _ => return Err(self.err("expected IPv4 netmask after 'mask'")),
+                _ => return Err(self.unexpected("an IPv4 netmask after 'mask'")),
             };
+            self.advance();
             if u32::from(addr) & !u32::from(m) != 0 {
-                return Err(self.err(format!("non-network bits set in \"{addr} mask {m}\"")));
+                return Err(self.err_at(
+                    start,
+                    format!("non-network bits set in \"{addr} mask {m}\""),
+                ));
             }
             u32::from(m)
         } else {
@@ -1067,12 +1039,14 @@ impl Parser<'_> {
     }
 
     fn parse_port(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
+        let start = self.pos;
         let (port, service) = self.parse_port_num()?;
-        let proto = self.service_proto(proto, service)?;
+        let proto = self.service_proto(start, proto, service)?;
         Ok(Primitive::Port { port, dir, proto })
     }
 
     fn parse_portrange(&mut self, dir: Dir, proto: Option<Proto>) -> Result<Primitive> {
+        let start = self.pos;
         let ((lo, lo_service), (hi, hi_service)) = match self.cur_tok() {
             // `http-https` is one token. libpcap splits at the first `-`, so
             // `ftp-data` is no service here but a range from `ftp` to `data`.
@@ -1088,7 +1062,7 @@ impl Parser<'_> {
                 match self.eat(&Token::Minus) {
                     true => (lo, self.parse_port_num()?),
                     false if is_name => {
-                        return Err(self.err("expected '-' after a service name in 'portrange'"))
+                        return Err(self.unexpected("'-' after a service name in 'portrange'"))
                     }
                     // A single port is a range of one, as in libpcap.
                     false => (lo, lo),
@@ -1097,7 +1071,7 @@ impl Parser<'_> {
         };
         // Services on different protocols leave the range on any.
         let service = lo_service.filter(|_| lo_service == hi_service);
-        let proto = self.service_proto(proto, service)?;
+        let proto = self.service_proto(start, proto, service)?;
         // libpcap swaps reversed bounds: `portrange 100-50` is `50-100`.
         let (lo, hi) = if lo > hi { (hi, lo) } else { (lo, hi) };
         Ok(Primitive::PortRange { lo, hi, dir, proto })
@@ -1114,10 +1088,7 @@ impl Parser<'_> {
     fn parse_relation(&mut self, close: impl FnMut() -> bool) -> Result<Expr> {
         let (left, mut checks) = self.parse_arith(close)?;
         let Some(op) = cmp_op(self.cur_tok()) else {
-            return Err(self.err(format!(
-                "expected comparison operator (=, !=, <, <=, >, >=), got {:?}",
-                self.cur_tok()
-            )));
+            return Err(self.unexpected("a comparison operator (=, !=, <, <=, >, >=)"));
         };
         self.advance();
         let (right, more) = self.parse_arith(|| false)?;
@@ -1178,9 +1149,9 @@ impl Parser<'_> {
                         _ => values.pop().expect("a right operand"),
                     };
                     let value = match *last {
-                        Pending::Binary(op) => {
+                        Pending::Binary(op, pos) => {
                             let left = values.pop().expect("a left operand");
-                            apply(&mut terms, op, left, right).map_err(|e| self.err(e))?
+                            apply(&mut terms, op, left, right).map_err(|e| self.err_at(pos, e))?
                         }
                         _ => {
                             let constant = right.constant.map(u32::wrapping_neg);
@@ -1217,7 +1188,7 @@ impl Parser<'_> {
                             ..index
                         });
                     }
-                    Some(_) => self.expect(&Token::RParen)?,
+                    Some(_) => self.expect(&Token::RParen, "')'")?,
                     None if self.cur_tok() == Some(&Token::RParen) && close() => {
                         self.advance();
                     }
@@ -1227,8 +1198,8 @@ impl Parser<'_> {
                     }
                 }
             };
+            pending.push(Pending::Binary(op, self.pos));
             self.advance();
-            pending.push(Pending::Binary(op));
         }
     }
 
@@ -1283,7 +1254,7 @@ impl Parser<'_> {
                     Some(Token::Vrrp) => Proto::Num(112),
                     Some(Token::Sctp) => Proto::Num(132),
                     // `ah[0]`, `esp[0]`, ...
-                    _ => return Err(self.err("unsupported index operation")),
+                    _ => return Err(self.err_at(self.pos - 1, "unsupported index operation")),
                 };
                 // IPv4 only, and later fragments have no transport header.
                 let offset_bits = [ArithTerm::Const(0x1fff), ArithTerm::Binary(ArithOp::And)];
@@ -1298,48 +1269,41 @@ impl Parser<'_> {
     /// Consume the `]` or `:size]` after an offset.
     fn parse_field_end(&mut self) -> Result<AccessSize> {
         let size = if self.eat(&Token::Colon) {
-            match self.advance() {
+            let size = match self.cur_tok() {
                 Some(Token::Num(1)) => AccessSize::Byte,
                 Some(Token::Num(2)) => AccessSize::Half,
                 Some(Token::Num(4)) => AccessSize::Word,
-                tok => {
-                    let tok = format!("{tok:?}");
-                    return Err(self.err(format!(
-                        "invalid byte-access size {tok} (must be 1, 2, or 4)"
-                    )));
-                }
-            }
+                _ => return Err(self.unexpected("a size of 1, 2 or 4 bytes after ':'")),
+            };
+            self.advance();
+            size
         } else {
             AccessSize::Byte
         };
-        self.expect(&Token::RBracket)?;
+        self.expect(&Token::RBracket, "']'")?;
         Ok(size)
     }
 
     // ── token helpers ────────────────────────────────────────────────────────
 
     fn parse_ip(&mut self) -> Result<IpAddr> {
-        let tok_desc = format!("{:?}", self.cur_tok());
-        match self.advance() {
-            Some(Token::Ipv4(octs, _)) => Ok(IpAddr::V4(std::net::Ipv4Addr::from(*octs))),
-            Some(Token::Ipv6(a)) => Ok(IpAddr::V6(*a)),
+        let addr = match self.cur_tok() {
+            Some(Token::Ipv4(octs, _)) => IpAddr::V4(std::net::Ipv4Addr::from(*octs)),
+            Some(Token::Ipv6(a)) => IpAddr::V6(*a),
             // A bare integer is the 32-bit address: `host 10` is 0.0.0.10.
-            Some(&Token::Num(n)) if n <= u64::from(u32::MAX) => {
-                Ok(IpAddr::V4(std::net::Ipv4Addr::from(n as u32)))
-            }
-            _ => Err(self.err(format!("expected IP address, got {}", tok_desc))),
-        }
+            Some(Token::Num(_)) => return Ok(IpAddr::V4(self.parse_u32()?.into())),
+            _ => return Err(self.unexpected("an IP address")),
+        };
+        self.advance();
+        Ok(addr)
     }
 
     fn parse_mac(&mut self) -> Result<MacAddr> {
-        let tok_desc = format!("{:?}", self.cur_tok());
-        match self.advance() {
-            Some(Token::Mac(m)) => Ok(MacAddr(*m)),
-            _ => Err(self.err(format!(
-                "expected MAC address (xx:xx:xx:xx:xx:xx), got {}",
-                tok_desc
-            ))),
-        }
+        let Some(&Token::Mac(mac)) = self.cur_tok() else {
+            return Err(self.unexpected("a MAC address (xx:xx:xx:xx:xx:xx)"));
+        };
+        self.advance();
+        Ok(MacAddr(mac))
     }
 
     /// The operand of `ether proto`: a number, a name or, unlike in libpcap, a
@@ -1428,13 +1392,23 @@ impl Parser<'_> {
     {
         let n = match self.cur_tok() {
             Some(&Token::Num(n)) => n,
-            tok => return Err(self.err(format!("expected integer literal, got {tok:?}"))),
+            _ => {
+                let an = if what.starts_with(['E', 'I', 'O']) {
+                    "an"
+                } else {
+                    "a"
+                };
+                return Err(self.unexpected(&format!("{an} {what}")));
+            }
         };
         self.advance();
         match T::try_from(n) {
             Ok(v) if v <= max => Ok(v),
             // libpcap's wording for `vlan`, `mpls` and `pppoes`.
-            _ => Err(self.err(format!("{what} {n} greater than maximum {max}"))),
+            _ => Err(self.err_at(
+                self.pos - 1,
+                format!("{what} {n} greater than maximum {max}"),
+            )),
         }
     }
 
@@ -1450,7 +1424,7 @@ impl Parser<'_> {
     }
 
     fn parse_u32(&mut self) -> Result<u32> {
-        self.parse_num("integer", u32::MAX)
+        self.parse_num("number", u32::MAX)
     }
 
     /// Parse a port number or service name; see [`Self::service`].
@@ -1469,16 +1443,18 @@ impl Parser<'_> {
     }
 
     /// The protocol of a port primitive: the one written, else the service's.
-    /// It is an error if they differ, as in `udp port http`.
+    /// It is an error if they differ, as in `udp port http`; `start` is where
+    /// the port is.
     fn service_proto(
         &self,
+        start: usize,
         written: Option<Proto>,
         service: Option<Proto>,
     ) -> Result<Option<Proto>> {
         match (written, service) {
             (Some(w), Some(s)) if w != s => {
                 let msg = format!("the port is a {s:?} service, not {w:?}");
-                Err(self.err(msg.to_lowercase()))
+                Err(self.err_at(start, msg.to_lowercase()))
             }
             _ => Ok(written.or(service)),
         }

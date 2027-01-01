@@ -1579,7 +1579,7 @@ fn unknown_names_are_rejected() {
         ("portrange http", "expected '-'"),
         ("http", "needs a qualifier"),
         ("tcp or http", "needs a qualifier"),
-        ("host http", "expected IP address"),
+        ("host http", "expected an IP address"),
         ("tcp[tcpflags::1] = 2", ""),
         ("tcp[tcpflags:1:1] = 2", ""),
         ("len = icmp6-unreach", ""),
