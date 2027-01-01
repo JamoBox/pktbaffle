@@ -437,6 +437,40 @@ fn len_filters_use_the_original_length() {
     }
 }
 
+/// #313: a packet longer than the file's snaplen was an error, and so was every
+/// read after it.
+#[test]
+fn pcap_packets_longer_than_the_snaplen() {
+    let (cut, whole) = ([1u8; 40], [2u8; 20]);
+    let mut bytes = common::pcap_bytes(1, &[&cut, &whole]);
+    bytes[16..20].copy_from_slice(&40u32.to_le_bytes()); // snaplen
+    bytes[36..40].copy_from_slice(&1500u32.to_le_bytes()); // first original length
+    let tmp = common::temp_file(&bytes);
+    let got = common::read_all(tmp.path());
+    assert_eq!(got.len(), 2);
+    assert_eq!((got[0].data(), got[0].orig_len()), (&cut[..], 1500));
+    assert!(got[0].is_truncated());
+    assert_eq!((got[1].data(), got[1].orig_len()), (&whole[..], 20));
+    assert_eq!(matching(tmp.path(), "greater 1000"), [&cut[..]]);
+
+    // As in libpcap, more captured bytes than the snaplen are cut, and 0 is no limit.
+    for (snaplen, len) in [(39u32, 39), (0, 40)] {
+        bytes[16..20].copy_from_slice(&snaplen.to_le_bytes());
+        let got = common::read_all(common::temp_file(&bytes).path());
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].data(), got[0].orig_len()), (&cut[..len], 1500));
+        assert_eq!(got[1].data(), whole);
+    }
+
+    // An invalid timestamp is an error for that packet only.
+    bytes[28..32].copy_from_slice(&1_000_000u32.to_le_bytes());
+    let tmp = common::temp_file(&bytes);
+    let mut cap = Capture::from_file(tmp.path()).open().unwrap();
+    assert!(cap.next().is_err());
+    assert_eq!(cap.next().unwrap().unwrap().data(), whole);
+    assert!(cap.next().unwrap().is_none());
+}
+
 /// `ip broadcast` needs the netmask, whichever order the two are set in.
 #[test]
 fn ip_broadcast_filter_uses_the_netmask() {

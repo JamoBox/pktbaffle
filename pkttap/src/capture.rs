@@ -384,12 +384,6 @@ impl Capture {
 
     /// Begin building a file capture from a pcap or pcapng file. The format is
     /// detected from the contents, not the extension.
-    ///
-    /// # Limitations
-    ///
-    /// Some pcap files with a short snaplen can't be read. See [Capture files].
-    ///
-    /// [Capture files]: https://github.com/JamoBox/pktbaffle/blob/main/pkttap/docs/files.md#limitations
     pub fn from_file(path: impl AsRef<Path>) -> CaptureBuilder {
         CaptureBuilder::new(Source::File(path.as_ref().to_owned()))
     }

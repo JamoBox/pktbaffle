@@ -259,15 +259,24 @@ fn fetch_pcap(
     r: &mut PcapReader<BufReader<File>>,
     scratch: &mut Vec<u8>,
 ) -> Result<Option<PktMeta>> {
-    let datalink = r.header().datalink;
-    let Some(pkt) = r.next_packet().transpose()? else {
+    let header = r.header();
+    // `next_packet` rejects packets that were longer than the snaplen on the
+    // wire, and does not move past a packet that it rejects (#313).
+    let Some(raw) = r.next_raw_packet().transpose()? else {
         return Ok(None);
     };
+    // `u32::MAX` turns off the crate's own snaplen checks.
+    let pkt = raw.try_into_pcap_packet(header.ts_resolution, u32::MAX)?;
+    // As in libpcap, more bytes than the snaplen are cut, and 0 is no limit.
+    let len = match header.snaplen {
+        0 => pkt.data.len(),
+        snaplen => pkt.data.len().min(snaplen as usize),
+    };
     Ok(Some(PktMeta {
-        len: fill_scratch(scratch, &pkt.data),
+        len: fill_scratch(scratch, &pkt.data[..len]),
         ts: pkt.timestamp,
         orig_len: pkt.orig_len,
-        datalink,
+        datalink: header.datalink,
     }))
 }
 
