@@ -110,7 +110,7 @@ let mut cap = Capture::live("eth0")
 
 If `filter()` is not called (or `None` is passed), all packets are captured.
 
-See the [filter expression language](../../pktbaffle/docs/filter-syntax.md) section for the full syntax.
+See [Filter expression language](../../pktbaffle/docs/filter-syntax.md) for the full syntax.
 
 ### Snaplen
 

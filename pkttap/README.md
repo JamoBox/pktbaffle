@@ -46,7 +46,7 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
-To try it without writing code, print the packets on an interface or in a file:
+To try it without writing code, print the packets on an interface or in a file from a clone of [the repository](https://github.com/JamoBox/pktbaffle). An interface needs the access listed under [Installation](#installation), such as root or `CAP_NET_RAW` on Linux; a file does not.
 
 ```
 cargo run --example inspect -p pkttap -- eth0 "tcp port 443"

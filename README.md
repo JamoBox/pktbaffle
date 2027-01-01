@@ -11,7 +11,7 @@ A pure-Rust ecosystem for packet filtering and capture.
 
 ## pktbaffle
 
-Parses the same filter syntax used by `tcpdump` and Wireshark and produces classic BPF (cBPF) or extended BPF (eBPF) bytecode with zero C dependencies.
+Parses the filter syntax used by `tcpdump` and produces classic BPF (cBPF) or extended BPF (eBPF) bytecode with zero C dependencies.
 
 ```toml
 [dependencies]
