@@ -6,19 +6,6 @@
 //! included — straight onto the wire, for traffic replay, fuzzing, and test
 //! tooling.
 //!
-//! ```no_run
-//! use pkttap::{Capture, Injector};
-//!
-//! # fn run() -> pkttap::Result<()> {
-//! // Replay a capture file onto an interface.
-//! let inj = Injector::on_interface("eth0")?;
-//! let mut cap = Capture::from_file("traffic.pcap").open()?;
-//! while let Some(pkt) = cap.next()? {
-//!     inj.send(pkt.data())?;
-//! }
-//! # Ok(()) }
-//! ```
-//!
 //! [#93]: https://github.com/JamoBox/pktbaffle/issues/93
 
 use crate::error::{Error, Result};
@@ -41,12 +28,27 @@ use crate::packet::LinkType;
 /// `send` takes `&self`, and `Injector` is `Send + Sync`, so one injector can
 /// be shared between threads (e.g. behind an `Arc`).
 ///
+/// # Example
+///
+/// Replay a capture file onto an interface:
+///
+/// ```no_run
+/// use pkttap::{Capture, Injector};
+///
+/// let inj = Injector::on_interface("eth0")?;
+/// let mut cap = Capture::from_file("traffic.pcap").open()?;
+/// while let Some(pkt) = cap.next()? {
+///     inj.send(pkt.data())?;
+/// }
+/// # Ok::<(), pkttap::Error>(())
+/// ```
+///
 /// # Privileges
 ///
 /// Injection needs the same elevated privileges as live capture: `CAP_NET_RAW`
 /// (or root) on Linux, write access to `/dev/bpf*` on macOS, and Npcap on
 /// Windows. Without them, [`on_interface`](Self::on_interface) returns
-/// [`Error::PermissionDenied`] or a platform error.
+/// [`Error::PermissionDenied`] on Linux and [`Error::Platform`] elsewhere.
 ///
 /// # Platform implementation
 ///
@@ -67,8 +69,11 @@ impl Injector {
     /// on macOS, and an Npcap friendly name or `\Device\NPF_{GUID}` path on
     /// Windows.
     ///
-    /// Returns an error if the interface does not exist or the process lacks
-    /// the privileges to transmit on it.
+    /// # Errors
+    ///
+    /// If the interface does not exist ([`Error::Io`] on Linux and macOS,
+    /// [`Error::Platform`] on Windows), or the process lacks the
+    /// [privileges](#privileges) to transmit on it.
     pub fn on_interface(iface: &str) -> Result<Self> {
         PlatformInjector::open(iface).map(|inner| Self { inner })
     }
@@ -80,7 +85,9 @@ impl Injector {
     /// whole frame has been handed to the interface, so the returned count
     /// equals `frame.len()`.
     ///
-    /// Returns an error — without sending anything — if `frame` is empty, or
+    /// # Errors
+    ///
+    /// Nothing is sent if `frame` is empty ([`Error::Platform`]), or
     /// if the OS rejects it: typically because it is shorter than the
     /// link-layer header or longer than the interface MTU plus that header,
     /// or because the interface is down.

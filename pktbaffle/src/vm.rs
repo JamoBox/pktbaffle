@@ -1,6 +1,11 @@
-//! Software cBPF interpreter.
+//! Software cBPF interpreter, to match packets without the kernel.
 //!
-//! Evaluates a classic BPF program against a packet byte slice.
+//! Evaluates a classic BPF program against a packet byte slice, such as a packet
+//! from a capture file. For a compiled filter,
+//! [`Program::matches`](crate::bpf::Program::matches) is the shorter way to call
+//! this. The functions here take any instructions, such as some written by hand.
+//!
+//! Nothing here panics or fails, whatever the instructions and the packet are.
 //! Out-of-bounds packet loads, out-of-range jumps and scratch slots, and any
 //! malformed opcode (one that is not an exact cBPF opcode, as libpcap's
 //! `bpf_filter` and the kernel require) cause the program to return false.
@@ -13,10 +18,26 @@ use crate::bpf::{
 };
 
 /// Returns `true` if `insns` accepts `pkt`, `false` if it drops it or faults
-/// (see the module docs: invalid opcode, out-of-range jump, bad load, ...).
+/// (see the [module docs](self): invalid opcode, out-of-range jump, bad load, ...).
 ///
 /// `len` is the length of `pkt`. If `pkt` may have been cut short by a snaplen,
 /// use [`run_with_len`].
+///
+/// # Example
+///
+/// ```
+/// use pktbaffle::{compile, vm, LinkType, Target};
+///
+/// let prog = compile("arp", LinkType::Ethernet, Target::Classic)?;
+///
+/// let mut frame = [0u8; 42]; // an Ethernet header and 28 bytes of ARP
+/// frame[12..14].copy_from_slice(&[0x08, 0x06]); // EtherType
+/// assert!(vm::run(prog.instructions(), &frame));
+///
+/// frame[12..14].copy_from_slice(&[0x08, 0x00]); // IPv4
+/// assert!(!vm::run(prog.instructions(), &frame));
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
 pub fn run(insns: &[Insn], pkt: &[u8]) -> bool {
     run_with_len(insns, pkt, pkt.len() as u32)
 }
@@ -24,6 +45,19 @@ pub fn run(insns: &[Insn], pkt: &[u8]) -> bool {
 /// Like [`run`], for a packet that was `wire_len` bytes long before it was cut
 /// to the bytes in `pkt`, as in libpcap's `bpf_filter`. `len`, `less` and
 /// `greater` use `wire_len`; loads are still limited to `pkt`.
+///
+/// # Example
+///
+/// ```
+/// use pktbaffle::{compile, vm, LinkType, Target};
+///
+/// let prog = compile("len > 1000", LinkType::Ethernet, Target::Classic)?;
+///
+/// let captured = [0u8; 60]; // the first 60 bytes of a 1500-byte packet
+/// assert!(vm::run_with_len(prog.instructions(), &captured, 1500));
+/// assert!(!vm::run(prog.instructions(), &captured));
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
 pub fn run_with_len(insns: &[Insn], pkt: &[u8], wire_len: u32) -> bool {
     inner(insns, pkt, wire_len).unwrap_or(false)
 }

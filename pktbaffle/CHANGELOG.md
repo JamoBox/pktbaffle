@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Documentation for every public item** (#308), with examples for the main ones.
+  The docs.rs page now includes the `vm` module and `Program::matches`, and marks
+  them with the feature they need.
 - **`compile_with_netmask` and `ast::Expr::set_netmask`** (#159) give the IPv4
   netmask that `ip broadcast` needs, like the `netmask` argument of libpcap's
   `pcap_compile`. The first takes a filter string, the second is for the

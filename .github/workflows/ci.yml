@@ -25,6 +25,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
+      # Undocumented public items and broken links, on each platform: some code
+      # exists only there. Building docs for another target needs no linker.
+      - name: Docs
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            rustup target add "$target"
+            cargo doc --workspace --no-deps --all-features --target "$target"
+          done
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       - name: Audit
         run: |
           cargo install cargo-audit --locked

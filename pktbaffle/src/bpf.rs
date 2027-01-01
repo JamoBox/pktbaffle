@@ -1,62 +1,138 @@
 //! Classic BPF (cBPF) instruction encoding.
 //!
+//! [`compile`](crate::compile) with [`Target::Classic`](crate::Target::Classic)
+//! returns a [`Program`] of these [`Insn`]s. You need this module only to look at
+//! the instructions, or to write some by hand.
+//!
 //! Each instruction is a 64-bit struct: opcode (16), jump-true (8),
 //! jump-false (8), constant (32).  [`Insn`] has the layout of the kernel's
 //! `struct bpf_insn` / `struct sock_filter`, in host byte order like them.
+//!
+//! # The machine
+//!
+//! A classic BPF program has two 32-bit registers, the accumulator `A` and the
+//! index register `X`, and 16 slots of scratch memory, `M[0]` to `M[15]`. Packet
+//! fields are read in network byte order, and reading past the end of the packet
+//! drops it. Jumps only go forward, so every program ends.
+//!
+//! An opcode is a class, such as [`BPF_LD`], combined with a size and a mode, or
+//! with an operation and an operand: `BPF_JMP | BPF_JEQ | BPF_K`. The constants
+//! have the names and values of `linux/filter.h` and `pcap/bpf.h`.
+//!
+//! # Example
+//!
+//! Accept IPv4 packets in Ethernet frames, as the filter `ip` does:
+//!
+//! ```
+//! use pktbaffle::bpf::{Insn, BPF_ACCEPT, BPF_DROP};
+//! use pktbaffle::{compile, LinkType, Target};
+//!
+//! let insns = [
+//!     Insn::ldh_abs(12),          // A = the EtherType
+//!     Insn::jeq_k(0x0800, 0, 1),  // if A != 0x0800, skip one instruction
+//!     Insn::ret_k(BPF_ACCEPT),
+//!     Insn::ret_k(BPF_DROP),
+//! ];
+//! let prog = compile("ip", LinkType::Ethernet, Target::Classic)?;
+//! assert_eq!(prog.instructions(), insns);
+//! # Ok::<(), pktbaffle::Error>(())
+//! ```
 
 // ── Instruction classes ──────────────────────────────────────────────────────
+/// Class: load a value into the accumulator `A`.
 pub const BPF_LD: u16 = 0x00;
+/// Class: load a value into the index register `X`.
 pub const BPF_LDX: u16 = 0x01;
+/// Class: store `A` in scratch memory, `M[k] = A`.
 pub const BPF_ST: u16 = 0x02;
+/// Class: store `X` in scratch memory, `M[k] = X`.
 pub const BPF_STX: u16 = 0x03;
+/// Class: arithmetic on `A`.
 pub const BPF_ALU: u16 = 0x04;
+/// Class: jump, always forward.
 pub const BPF_JMP: u16 = 0x05;
+/// Class: return, which ends the program. 0 drops the packet; anything else
+/// accepts it, up to that many bytes.
 pub const BPF_RET: u16 = 0x06;
+/// Class: copy between `A` and `X`.
 pub const BPF_MISC: u16 = 0x07;
 
 // ── Size modifiers (LD/LDX) ──────────────────────────────────────────────────
-pub const BPF_W: u16 = 0x00; // 32-bit word
-pub const BPF_H: u16 = 0x08; // 16-bit half-word
-pub const BPF_B: u16 = 0x10; // 8-bit byte
+/// Load size: a 32-bit word.
+pub const BPF_W: u16 = 0x00;
+/// Load size: a 16-bit half-word.
+pub const BPF_H: u16 = 0x08;
+/// Load size: one byte.
+pub const BPF_B: u16 = 0x10;
 
 // ── Mode modifiers (LD/LDX) ─────────────────────────────────────────────────
+/// Load mode: the constant `k`.
 pub const BPF_IMM: u16 = 0x00;
+/// Load mode: the packet at offset `k`.
 pub const BPF_ABS: u16 = 0x20;
+/// Load mode: the packet at offset `X + k`.
 pub const BPF_IND: u16 = 0x40;
+/// Load mode: the scratch memory slot `M[k]`.
 pub const BPF_MEM: u16 = 0x60;
+/// Load mode: the length of the packet.
 pub const BPF_LEN: u16 = 0x80;
-pub const BPF_MSH: u16 = 0xa0; // (4*(P[k:1] & 0xf)) → X, used for IP IHL
+/// Load mode: `4 * (P[k] & 0xf)`, the length of an IPv4 header that starts at
+/// `k`. Only for a byte load into `X`.
+pub const BPF_MSH: u16 = 0xa0;
 
 // ── ALU operations ───────────────────────────────────────────────────────────
+/// ALU operation: `A += v`, where `v` is the operand that [`BPF_K`] or
+/// [`BPF_X`] selects.
 pub const BPF_ADD: u16 = 0x00;
+/// ALU operation: `A -= v`.
 pub const BPF_SUB: u16 = 0x10;
+/// ALU operation: `A *= v`.
 pub const BPF_MUL: u16 = 0x20;
+/// ALU operation: `A /= v`, unsigned. A zero in `X` drops the packet.
 pub const BPF_DIV: u16 = 0x30;
+/// ALU operation: `A |= v`.
 pub const BPF_OR: u16 = 0x40;
+/// ALU operation: `A &= v`.
 pub const BPF_AND: u16 = 0x50;
+/// ALU operation: `A <<= v`.
 pub const BPF_LSH: u16 = 0x60;
+/// ALU operation: `A >>= v`, filling with zeros.
 pub const BPF_RSH: u16 = 0x70;
+/// ALU operation: `A = -A`. Takes no operand.
 pub const BPF_NEG: u16 = 0x80;
+/// ALU operation: `A %= v`, unsigned. A zero in `X` drops the packet.
 pub const BPF_MOD: u16 = 0x90;
+/// ALU operation: `A ^= v`.
 pub const BPF_XOR: u16 = 0xa0;
 
 // ── Jump operations ──────────────────────────────────────────────────────────
+/// Jump operation: always, by `k` instructions.
 pub const BPF_JA: u16 = 0x00;
+/// Jump operation: by `jt` if `A == v`, else by `jf`. `v` is the operand that
+/// [`BPF_K`] or [`BPF_X`] selects.
 pub const BPF_JEQ: u16 = 0x10;
+/// Jump operation: by `jt` if `A > v` (unsigned), else by `jf`.
 pub const BPF_JGT: u16 = 0x20;
+/// Jump operation: by `jt` if `A >= v` (unsigned), else by `jf`.
 pub const BPF_JGE: u16 = 0x30;
+/// Jump operation: by `jt` if `A & v` is not 0, else by `jf`.
 pub const BPF_JSET: u16 = 0x40;
 
 // ── Source operand ───────────────────────────────────────────────────────────
-pub const BPF_K: u16 = 0x00; // use constant k
-pub const BPF_X: u16 = 0x08; // use register X
+/// Operand of an ALU, jump or return instruction: the constant `k`.
+pub const BPF_K: u16 = 0x00;
+/// Operand of an ALU or jump instruction: the index register `X`.
+pub const BPF_X: u16 = 0x08;
 
 // ── Return value source ──────────────────────────────────────────────────────
-pub const BPF_A: u16 = 0x10; // use accumulator
+/// Operand of a return instruction: the accumulator `A`.
+pub const BPF_A: u16 = 0x10;
 
 // ── MISC operations ──────────────────────────────────────────────────────────
-pub const BPF_TAX: u16 = 0x00; // A → X
-pub const BPF_TXA: u16 = 0x80; // X → A
+/// Misc operation: copy `A` to `X`.
+pub const BPF_TAX: u16 = 0x00;
+/// Misc operation: copy `X` to `A`.
+pub const BPF_TXA: u16 = 0x80;
 
 // ── Pseudo-constant: return "accept this packet" ────────────────────────────
 /// A return value meaning "accept the full packet".
@@ -467,7 +543,27 @@ fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> 
     }
 }
 
-/// A compiled, ready-to-use BPF program.
+/// A compiled classic BPF program.
+///
+/// Comes from [`compile`](crate::compile) with
+/// [`Target::Classic`](crate::Target::Classic), or from
+/// [`codegen`](crate::codegen). It prints as a listing in the style of
+/// `tcpdump -d`:
+///
+/// ```
+/// use pktbaffle::{compile, LinkType, Target};
+///
+/// let prog = compile("arp", LinkType::Ethernet, Target::Classic)?;
+/// let prog = prog.as_classic().unwrap();
+/// assert_eq!(
+///     prog.to_string(),
+///     "(000) ldh      [12]\n\
+///      (001) jeq      #0x806           jt 2     jf 3\n\
+///      (002) ret      #0xffffffff\n\
+///      (003) ret      #0x0\n"
+/// );
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Program {
     insns: Vec<Insn>,
@@ -512,6 +608,18 @@ impl Program {
     ///
     /// `len`, `less` and `greater` use the length of `pkt`. If `pkt` may have
     /// been cut short by a snaplen, use [`matches_with_len`](Self::matches_with_len).
+    ///
+    /// ```
+    /// use pktbaffle::{compile, LinkType, Target};
+    ///
+    /// let prog = compile("arp", LinkType::Ethernet, Target::Classic)?;
+    /// let prog = prog.as_classic().unwrap();
+    ///
+    /// let mut frame = [0u8; 42]; // an Ethernet header and 28 bytes of ARP
+    /// frame[12..14].copy_from_slice(&[0x08, 0x06]); // EtherType
+    /// assert!(prog.matches(&frame));
+    /// # Ok::<(), pktbaffle::Error>(())
+    /// ```
     #[cfg(feature = "vm")]
     pub fn matches(&self, pkt: &[u8]) -> bool {
         crate::vm::run(&self.insns, pkt)

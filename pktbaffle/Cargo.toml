@@ -11,6 +11,10 @@ documentation = "https://docs.rs/pktbaffle"
 readme = "README.md"
 exclude = ["docs/adr/"]
 
+[package.metadata.docs.rs]
+# docs.rs also sets `--cfg docsrs`, which adds the labels of `doc_cfg`.
+all-features = true
+
 [features]
 vm = []
 

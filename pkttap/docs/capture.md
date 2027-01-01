@@ -207,7 +207,7 @@ loop {
 
 | Field | Description |
 |-------|-------------|
-| `received` | Packets delivered to your process (after BPF filtering). Cumulative from capture start. |
+| `received` | Packets the capture layer has seen, including those it then dropped. On Linux these are only the packets that match the filter; macOS counts the others too. Cumulative from capture start. |
 | `dropped` | Packets the kernel had to discard because its buffer was full. Non-zero means you are missing data. |
 | `if_dropped` | Packets dropped by the NIC driver before reaching the capture layer. Only reported on Windows (`pcap_stats`); always 0 on Linux and macOS. |
 
@@ -381,10 +381,10 @@ match Capture::live("eth0").open() {
 
 | Variant | When it occurs |
 |---------|----------------|
-| `Error::PermissionDenied` | Insufficient privileges for live capture |
+| `Error::PermissionDenied` | Insufficient privileges for live capture on Linux (macOS and Windows give `Error::Platform`), or for a file |
 | `Error::Filter(pktbaffle::Error)` | Filter expression is invalid |
 | `Error::Platform(String)` | Interface not found, Npcap not installed, filter on a file with an unsupported link type, etc. |
-| `Error::Io(std::io::Error)` | File open/read/write failure |
+| `Error::Io(std::io::Error)` | File open/read/write failure, or any other error from the operating system |
 | `Error::Pcap(pcap_file::PcapError)` | Malformed pcap or pcapng file |
 
 The `Error` type implements `std::error::Error` and `Display`, so it works with `?`, `anyhow`, `thiserror`, and similar libraries.
