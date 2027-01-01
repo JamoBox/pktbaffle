@@ -763,6 +763,7 @@ fn byte_access_arithmetic() {
         "tcp[0]>>2 = 2",
         "ip[4:2]*2 < 100",
         "ip[4:2]/2 < 50",
+        "ip[4:2]%7 < 5",
         // The original & mask form must still work exactly as before.
         "tcp[13] & 0x02 != 0",
         // Multiple ALU ops chained: tcp[13]&0x17|0x02 = 0x02
@@ -775,6 +776,21 @@ fn byte_access_divide_by_zero_is_error() {
     // Division by zero constant must return a codegen error, not panic.
     let result = compile("ip[8]/0 < 64", LinkType::Ethernet, Target::Classic);
     assert!(result.is_err(), "ip[8]/0 should fail with a codegen error");
+}
+
+#[test]
+fn modulus_by_zero_is_error() {
+    // libpcap 1.10.4: "modulus by zero". It goes by the first number in the
+    // divisor, like for `/`.
+    for filter in ["ip[1] % 0 = 1", "ip[8] % (1 - 1) = 1", "ip[8] % ip[0] = 1"] {
+        for target in [Target::Classic, Target::Extended] {
+            let err = compile(filter, LinkType::Ethernet, target).unwrap_err();
+            assert!(
+                err.to_string().contains("modulus by zero"),
+                "{filter}: {err}"
+            );
+        }
+    }
 }
 
 // ── Codegen robustness: jumps longer than 255 instructions ────────────────────

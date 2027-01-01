@@ -171,7 +171,11 @@ fn apply(
     let over_31 = |n: Option<u32>| n.is_some_and(|n| n > 31);
     match op {
         ArithOp::Div | ArithOp::Mod if [right.constant, right.first].contains(&Some(0)) => {
-            return Err("division by zero")
+            return Err(if op == ArithOp::Mod {
+                "modulus by zero"
+            } else {
+                "division by zero"
+            })
         }
         // Only constants may be shifted by a count that folds to more than 31.
         ArithOp::Shl | ArithOp::Shr

@@ -35,7 +35,6 @@
 //! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
 //! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
 //! | `port pop-3`, `port x11-0` to `x11-7` | `Err(ParseError)` | `-` before a digit is a minus sign; other service names come from a built-in table |
-//! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
 //! | `protochain N` | Looks past up to 8 headers | libpcap has no limit, but the Linux kernel refuses its loop. After an AH, or a fragment header whose reserved byte is not 0, libpcap reads the next header from the wrong place (#163) |
 //! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
 //! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |

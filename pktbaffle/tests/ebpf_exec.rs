@@ -606,6 +606,10 @@ mod parity {
         "len - 14 = ip[2:2]",
         "ip[2:2] - ((ip[0] & 0xf) << 2) - ((tcp[12] & 0xf0) >> 2) = 0",
         "not ip[2:2] / ip[1] = 0", // divides by zero
+        "ip[0] % 16 = 5",
+        "ip[2:2] % ip[8] = 40",
+        "ip[16:4] % -16 = 0xc0a80101",
+        "not ip[2:2] % ip[1] = 1", // divides by zero
         "100 - ip[8] = 36",
         "1 << ip[8] = 0", // by more than 31
         "0xffffffff >> tcp[13] = 0x3fffffff",
