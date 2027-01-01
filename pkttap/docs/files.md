@@ -29,7 +29,7 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
-`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors. After a packet with an invalid timestamp, the next call goes on with the next packet. Other errors can repeat on every call, for example if the file ends in the middle of a packet or a captured length is corrupt, so do not retry until `Ok(None)`.
+`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors. After an error in one packet, such as an invalid timestamp, the next call goes on with the next packet. If the file can't be read any further, for example because it ends in the middle of a packet or a captured length is corrupt, `next()` returns the error once and then `Ok(None)`.
 
 A packet that the snaplen cut short, as in files from `tcpdump -s`, has `is_truncated()` set, and `orig_len()` is its length on the wire. As in libpcap, a packet with more captured bytes than the snaplen is cut to the snaplen, and a snaplen of 0 means no limit.
 
@@ -85,7 +85,7 @@ let cap = Capture::from_file("traffic.pcap").open()?;
 println!("link type: {:?}", cap.link_type()); // e.g. Ethernet
 ```
 
-pkttap supports the link types Ethernet (1), raw IP (101) and Linux cooked v1 (113). It can read files with other link types, such as the cooked v2 (276) that newer versions of `tcpdump -i any` write, but not with a filter string (unless it is blank), and it reports them as `Ethernet`. To filter `tcpdump -i any` captures, write them with `-y LINUX_SLL`.
+pkttap supports the link types BSD loopback (0), Ethernet (1), raw IP (101) and Linux cooked v1 (113). It can read files with other link types, such as the cooked v2 (276) that newer versions of `tcpdump -i any` write, but not with a filter string (unless it is blank), and it reports them as `Ethernet`. To filter `tcpdump -i any` captures, write them with `-y LINUX_SLL`.
 
 ## Writing pcap files
 

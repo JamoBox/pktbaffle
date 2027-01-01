@@ -19,9 +19,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that `ip broadcast` in a filter string needs, as in libpcap.
 - **`ifindex N` in the filter string of a live capture on Linux**
   ([#307](https://github.com/JamoBox/pktbaffle/issues/307)), as in libpcap.
+- **`LinkType::BsdLoopback`** (#315), in live captures, files and `Dump`.
 
 ### Changed
 
+- **Breaking: `LinkType` is `#[non_exhaustive]`** (#315). A `match` on it needs a
+  `_` arm.
+- **Breaking: a filter string on an interface with an unsupported link type is an
+  error** (#315), as for files, e.g. Wi-Fi in monitor mode. Such captures were
+  filtered as Ethernet, or on Linux as raw IP. Without a filter they still work,
+  and `link_type()` is now `Ethernet` for them on Linux too.
 - **Breaking: some filter strings that libpcap rejects are now errors**
   ([#179](https://github.com/JamoBox/pktbaffle/issues/179)) when opening the
   capture: primitives side by side, such as `host 10.0.0.1 port 80`
@@ -38,6 +45,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Live capture works on macOS** (#315). Reading the first packet failed with
+  "Invalid argument", because the read buffer was not the size that the kernel
+  requires, and packet headers were decoded with the wrong layout. The kernel
+  buffer is now 512 KiB, as in libpcap, and not 4 KiB, which would have cut large
+  packets short.
+- **Filters work on loopback on macOS (`lo0`) and Windows** (#315). They were
+  compiled for Ethernet, so they looked at the wrong bytes. `link_type()` is now
+  `BsdLoopback` there and not `Ethernet`, and `Dump` labels files accordingly. On
+  macOS this also fixes filters on tunnels, such as `utun0`, and on both systems
+  those on raw IP interfaces.
+- **`Dump` writes `.pcap` files in the byte order of the host** (#315), as it does
+  `.pcapng` files, and not always big-endian. tcpdump filters such as `ip` and `udp`
+  matched nothing in files of loopback packets.
+- **Opening a capture on Windows lists the devices once** (#99) and opens one
+  handle. It did both twice.
 - **`Dump` and `dump_packets` leave the file alone if its extension is not
   supported** (#310). They returned an error, but had already emptied an existing
   file or created an empty one.
@@ -64,6 +86,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bytes than the snaplen is cut to it, and a snaplen of 0 means no limit; both
   were errors. After a packet with an invalid timestamp, `next()` now goes on
   with the next packet.
+- **Reading a damaged file ends** (#317). If the file ends in the middle of a
+  packet, or a captured length is corrupt, `next()` returns the error once and
+  then `Ok(None)`. It returned the same error on every call, so a program that
+  skips errors never finished.
 - **pcapng timestamps use the resolution and offset of their interface**
   (#312). They were always taken for nanoseconds, so packets from files in
   microseconds, the default of the format, were dated January 1970. A timestamp

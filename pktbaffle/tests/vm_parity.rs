@@ -401,14 +401,17 @@ fn or_then_and_has_equal_precedence_like_libpcap() {
     ];
 
     // The tree shape is link-independent, but codegen is not: run each packet
-    // on Ethernet, RawIp (Ethernet header stripped) and LinuxSll (cooked header).
+    // on Ethernet, RawIp (Ethernet header stripped), LinuxSll (cooked header)
+    // and BsdLoopback (address family).
     for (filter, eth_pkt, expected) in &cases {
         let mut sll = vec![0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x00];
         sll.extend_from_slice(&eth_pkt[14..]);
+        let null = [&[2, 0, 0, 0], &eth_pkt[14..]].concat();
         for (link, pkt) in [
             (LinkType::Ethernet, &eth_pkt[..]),
             (LinkType::RawIp, &eth_pkt[14..]),
             (LinkType::LinuxSll, &sll[..]),
+            (LinkType::BsdLoopback, &null[..]),
         ] {
             let prog = compile(filter, link, Target::Classic).unwrap();
             assert_eq!(
@@ -416,6 +419,39 @@ fn or_then_and_has_equal_precedence_like_libpcap() {
                 *expected,
                 "{filter:?} on {link:?}"
             );
+        }
+    }
+}
+
+/// The address family is in the byte order of the capturing machine, and its
+/// value for IPv6 depends on the system (#315).
+#[test]
+fn bsd_loopback_works_for_captures_from_any_system() {
+    let v4 = &udp(IP_A, IP_B, 1234, 53)[14..];
+    let mut v6 = vec![0x60, 0, 0, 0, 0, 8, 17, 64];
+    v6.extend([0; 32]);
+    v6.extend([0x04, 0xd2, 0, 53, 0, 8, 0, 0]);
+    for (family, ip, yes, no) in [
+        (2u32, v4, "ip", "ip6"),
+        (24, &v6, "ip6", "ip"), // NetBSD, OpenBSD and Npcap
+        (28, &v6, "ip6", "ip"), // FreeBSD
+        (30, &v6, "ip6", "ip"), // macOS
+    ] {
+        for header in [family.to_le_bytes(), family.to_be_bytes()] {
+            let pkt = [&header, ip].concat();
+            let matches = |filter: &str| {
+                let prog = compile(filter, LinkType::BsdLoopback, Target::Classic).unwrap();
+                pktbaffle::vm::run(prog.instructions(), &pkt)
+            };
+            for filter in [yes, "udp", "udp dst port 53", "port 1234", "not tcp"] {
+                assert!(matches(filter), "{filter:?} on {header:?}");
+            }
+            for filter in [no, "tcp", "udp src port 53", "port 80"] {
+                assert!(!matches(filter), "{filter:?} on {header:?}");
+            }
+            // Raw offsets count from the address family.
+            let family = u32::from_be_bytes(header);
+            assert!(matches(&format!("ether[0:4] = {family}")));
         }
     }
 }
@@ -2583,7 +2619,12 @@ fn proto_44_matches_the_fragment_header() {
 // fail with "too complex". Verdicts are libpcap 1.10.3's (pcap_compile +
 // bpf_filter on the same bytes; DLT_EN10MB, DLT_RAW, DLT_LINUX_SLL).
 
-const ALL_LINKS: &[LinkType] = &[LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll];
+const ALL_LINKS: &[LinkType] = &[
+    LinkType::Ethernet,
+    LinkType::RawIp,
+    LinkType::LinuxSll,
+    LinkType::BsdLoopback,
+];
 
 /// `term(1) op term(2) op ... op term(n)`.
 fn list(n: u32, op: &str, term: impl Fn(u32) -> String) -> String {
@@ -2597,6 +2638,8 @@ fn reframe(link: LinkType, frame: &[u8]) -> Vec<u8> {
         LinkType::Ethernet => frame.to_vec(),
         LinkType::RawIp => frame[14..].to_vec(),
         LinkType::LinuxSll => [&[0; 14], &frame[12..]].concat(),
+        LinkType::BsdLoopback => [&[2, 0, 0, 0], &frame[14..]].concat(),
+        _ => unimplemented!("{link:?}"),
     }
 }
 

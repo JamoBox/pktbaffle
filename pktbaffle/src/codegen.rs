@@ -82,6 +82,8 @@ use crate::optimizer::{never_accepts, optimize_wide, targets, writes_a};
 /// packet each header starts. It has to be that of the packets: with a wrong one
 /// the filter compiles, but matches the wrong packets.
 ///
+/// More may be added, so a `match` needs a `_` arm.
+///
 /// # Example
 ///
 /// ```
@@ -97,6 +99,7 @@ use crate::optimizer::{never_accepts, optimize_wide, targets, writes_a};
 /// # Ok::<(), pktbaffle::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkType {
     /// IEEE 802.3 / Ethernet II (`DLT_EN10MB`, 14-byte header). For Ethernet and
     /// Wi-Fi interfaces, the loopback interface on Linux, and most capture files.
@@ -107,8 +110,16 @@ pub enum LinkType {
     /// Linux "cooked" capture v1 (`DLT_LINUX_SLL`, 16-byte header). For captures
     /// of the `any` interface, `tcpdump -i any -y LINUX_SLL`. SLL2 is not
     /// supported. As in libpcap, `ether host`, `broadcast`, `multicast`, `vlan`
-    /// and `mpls` are errors here and on [`RawIp`](Self::RawIp).
+    /// and `mpls` are errors on every link type but [`Ethernet`](Self::Ethernet).
     LinuxSll,
+    /// BSD loopback (`DLT_NULL`): a 4-byte address family, then the IPv4 or IPv6
+    /// header. For the loopback and most tunnel interfaces on macOS, and Npcap's
+    /// loopback adapter on Windows.
+    ///
+    /// Filters tell IPv4 from IPv6 by the version in the IP header. The byte
+    /// order of the address family and its value for IPv6 depend on the system
+    /// that captured the packet, so these work for captures from all of them.
+    BsdLoopback,
 }
 
 impl LinkType {
@@ -118,6 +129,7 @@ impl LinkType {
             LinkType::Ethernet => 14,
             LinkType::RawIp => 0,
             LinkType::LinuxSll => 16,
+            LinkType::BsdLoopback => 4,
         }
     }
 
@@ -126,7 +138,8 @@ impl LinkType {
         match self {
             LinkType::Ethernet => Some(12),
             LinkType::LinuxSll => Some(14),
-            LinkType::RawIp => None,
+            // BsdLoopback has an address family instead, whose value varies.
+            LinkType::RawIp | LinkType::BsdLoopback => None,
         }
     }
 }
@@ -139,8 +152,9 @@ impl LinkType {
 struct Encap {
     /// Start of the link-layer header: 0, or the PPP header after `pppoes`.
     link: u32,
-    /// The ethertype or, after `pppoes`, PPP protocol field. `None` on RawIp
-    /// and after `mpls`, where the IP version nibble has to do.
+    /// The ethertype or, after `pppoes`, PPP protocol field. `None` on
+    /// RawIp and BsdLoopback and after `mpls`, where the IP version nibble has
+    /// to do.
     proto: Option<u32>,
     /// Start of the network header.
     net: u32,
@@ -910,8 +924,8 @@ impl Codegen {
     }
 
     /// Byte offset of the ethertype / PPP protocol field, past the
-    /// encapsulation matched so far. `None` if there is none: on `RawIp`, and
-    /// after `mpls`.
+    /// encapsulation matched so far. `None` if there is none: on `RawIp` and
+    /// `BsdLoopback`, and after `mpls`.
     fn ether_proto_offset(&self) -> Option<u32> {
         self.encap.proto
     }
@@ -1279,7 +1293,8 @@ impl Codegen {
 
     /// Load what tells IPv4 from IPv6 into A, and return the value it has for
     /// each: the ethertype or PPP protocol, or the version nibble on RawIp and
-    /// after `mpls`. Adds to `failure` where the payload cannot be IP at all.
+    /// BsdLoopback and after `mpls`. Adds to `failure` where the payload cannot
+    /// be IP at all.
     fn load_ip_version(&mut self, failure: &mut Vec<Patch>) -> (u32, u32) {
         if let Some(off) = self.ether_proto_offset() {
             self.push(Insn::ldh_abs(off));
@@ -1315,7 +1330,7 @@ impl Codegen {
             return unsupported("unsupported protocol over mpls");
         }
         if self.ether_proto_offset().is_none() && !is_ip {
-            // Never true on RawIp, as in libpcap: `ip or arp` is `ip` (#140).
+            // Never true without one, as in libpcap: `ip or arp` is `ip` (#140).
             return Ok(Patch::Ja(self.push(Insn::ja(0))).into());
         }
         let mut p = Patches::default();
@@ -1939,12 +1954,15 @@ impl Codegen {
     // ── VLAN ──────────────────────────────────────────────────────────────────
 
     fn emit_vlan(&mut self, id: Option<u16>) -> Result<Patches> {
-        // All but the RawIp one are libpcap's wording.
+        // All but the second are libpcap's wording.
         if self.encap.mpls {
             return unsupported("no VLAN match after MPLS");
         }
         let Some(off) = self.ether_proto_offset() else {
-            return unsupported("vlan cannot be matched on RawIp captures");
+            return unsupported(format!(
+                "vlan cannot be matched on {:?} captures",
+                self.link
+            ));
         };
         if self.encap.in_ppp() {
             return unsupported("no VLAN support for PPP");
@@ -1990,7 +2008,10 @@ impl Codegen {
             // A further label, unless the last was the bottom of the stack.
             Patch::Jt(self.load_bottom_of_stack()).into()
         } else if self.ether_proto_offset().is_none() {
-            return unsupported("mpls cannot be matched on RawIp captures");
+            return unsupported(format!(
+                "mpls cannot be matched on {:?} captures",
+                self.link
+            ));
         } else if self.link == LinkType::LinuxSll && !self.encap.in_ppp() {
             return unsupported("no MPLS support for Linux cooked v1");
         } else {

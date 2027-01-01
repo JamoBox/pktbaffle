@@ -9,37 +9,46 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    default_interface, list_interfaces, query_link_type, LinuxInjector as PlatformInjector,
-    LinuxLive as Live,
+    default_interface, list_interfaces, LinuxInjector as PlatformInjector, LinuxLive as Live,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
-    default_interface, list_interfaces, query_link_type, MacosInjector as PlatformInjector,
-    MacosLive as Live,
+    default_interface, list_interfaces, MacosInjector as PlatformInjector, MacosLive as Live,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{
-    default_interface, list_interfaces, query_link_type, WindowsInjector as PlatformInjector,
-    WindowsLive as Live,
+    default_interface, list_interfaces, WindowsInjector as PlatformInjector, WindowsLive as Live,
 };
 
 #[cfg(unix)]
 use std::io;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::packet::LinkType;
+use pcap_file::DataLink;
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
-/// Map a libpcap / BPF DLT value to our LinkType.
-/// Used by the macOS (BIOCGDLT) and Windows (pcap_datalink) backends.
+/// The link type for a DLT value, from BIOCGDLT on macOS or pcap_datalink on
+/// Windows. Capture files have the same numbers, except for a few such as raw IP.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(super) fn dlt_to_link_type(dlt: u32) -> LinkType {
+fn dlt_to_datalink(dlt: u32) -> DataLink {
     match dlt {
-        1 => LinkType::Ethernet,   // DLT_EN10MB
-        101 => LinkType::RawIp,    // DLT_RAW
-        113 => LinkType::LinuxSll, // DLT_LINUX_SLL
-        _ => LinkType::Ethernet,
+        12 => DataLink::RAW, // DLT_RAW; LINKTYPE_RAW is 101
+        _ => dlt.into(),
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn dlt_numbers_are_mapped() {
+    for (dlt, want) in [
+        (0, DataLink::NULL),
+        (1, DataLink::ETHERNET),
+        (12, DataLink::RAW),
+        (105, DataLink::IEEE802_11),
+    ] {
+        assert_eq!(dlt_to_datalink(dlt), want);
     }
 }
 

@@ -940,6 +940,7 @@ fn rawip_tcp_has_no_ethertype_check() {
 fn net_offset_follows_the_link_type() {
     for (link, net_offset) in [
         (LinkType::RawIp, 0),
+        (LinkType::BsdLoopback, 4),
         (LinkType::Ethernet, 14),
         (LinkType::LinuxSll, 16),
     ] {
@@ -956,7 +957,12 @@ fn net_offset_follows_the_link_type() {
 #[test]
 fn all_link_types_produce_well_formed_programs() {
     let filters = ["tcp", "udp", "host 1.2.3.4", "port 80", "tcp port 443"];
-    for link in &[LinkType::Ethernet, LinkType::LinuxSll, LinkType::RawIp] {
+    for link in &[
+        LinkType::Ethernet,
+        LinkType::LinuxSll,
+        LinkType::RawIp,
+        LinkType::BsdLoopback,
+    ] {
         for f in &filters {
             let insns = cbpf_link(f, *link);
             assert_well_formed(f, &insns);

@@ -4,12 +4,14 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use pcap_file::DataLink;
 use pktbaffle::ast::Expr;
 use pktbaffle::codegen::{self, LinkType};
 
+use crate::codec::filter_link_type;
 use crate::error::Result;
 use crate::file::FileCapture;
-use crate::live::{self, Live};
+use crate::live::Live;
 use crate::packet::PacketRef;
 #[cfg(target_os = "linux")]
 use crate::ring::RingConfig;
@@ -102,7 +104,7 @@ impl CaptureBuilder {
     ///
     /// The filter is compiled for the link type of the source, and in a pcapng
     /// file for that of each interface. [`open`](Self::open) returns an error if
-    /// that can't be done, e.g. because the file has a link type that
+    /// that can't be done, e.g. because the source has a link type that
     /// [`LinkType`] lacks. For a pcapng interface after the first,
     /// [`Capture::next`] returns the error when it gets to a packet from it.
     pub fn filter<'a>(mut self, expr: impl Into<Option<&'a str>>) -> Self {
@@ -283,15 +285,12 @@ impl CaptureBuilder {
     ///   [`Error::Pcap`](crate::Error::Pcap) if it is not a capture file. On macOS
     ///   also `Io` if the interface does not exist.
     /// - [`Error::Platform`](crate::Error::Platform) for the rest, such as an
-    ///   interface that does not exist, on Linux and Windows, or a filter on a file
-    ///   with an unsupported link type. Also without the privileges to capture, on macOS and Windows.
+    ///   interface that does not exist, on Linux and Windows, or a filter string
+    ///   on a source with an unsupported link type. Also without the privileges to
+    ///   capture, on macOS and Windows.
     pub fn open(self) -> Result<Capture> {
         match self.source {
             Source::Live(iface) => {
-                // Query the interface's actual link type before compiling the filter
-                // so that field offsets in the BPF program match the captured frames.
-                let link_type = live::query_link_type(&iface)?;
-                let prog = compile_live_filter(self.filter, self.netmask, link_type)?;
                 #[cfg(target_os = "linux")]
                 let ring = self.ring.map(|cfg| match self.buffer_timeout {
                     Some(d) => cfg.retire_timeout(d),
@@ -299,7 +298,7 @@ impl CaptureBuilder {
                 });
                 let live = Live::open(
                     &iface,
-                    prog.as_ref(),
+                    |datalink| compile_live_filter(self.filter.as_ref(), self.netmask, datalink),
                     self.snaplen,
                     self.promiscuous,
                     self.timestamp_mode,
@@ -421,7 +420,7 @@ impl Capture {
     /// Return the link type of the capture source; for a pcapng file, that of
     /// its first interface.
     ///
-    /// For a file whose link type [`LinkType`] lacks, this is `Ethernet`.
+    /// For a source whose link type [`LinkType`] lacks, this is `Ethernet`.
     pub fn link_type(&self) -> LinkType {
         match &self.inner {
             Inner::Live(l) => l.link_type(),
@@ -431,7 +430,8 @@ impl Capture {
 
     /// Return the next matching packet, blocking if necessary.
     ///
-    /// Returns `Ok(None)` at end-of-file for file captures.
+    /// Returns `Ok(None)` at end-of-file for file captures, and after an error
+    /// that reading the file can't go on from.
     /// In blocking mode (the default), live captures block until a packet arrives.
     /// In non-blocking mode (enabled via [`CaptureBuilder::nonblocking`]),
     /// returns `Ok(None)` immediately when no packet is available.
@@ -450,7 +450,9 @@ impl Capture {
     /// - Live captures: if reading fails, for example because the interface went
     ///   down.
     /// - File captures: if the file can't be read or is damaged, and for a pcapng
-    ///   interface whose link type the filter can't be compiled for.
+    ///   interface whose link type the filter can't be compiled for. The next call
+    ///   goes on with the next packet, or returns `Ok(None)` if the rest of the file
+    ///   can't be read.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<PacketRef<'_>>> {
         match &mut self.inner {
@@ -463,30 +465,36 @@ impl Capture {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Parse a filter string, for a network with this netmask if it is known.
-pub(crate) fn parse_filter(filter: &str, netmask: Option<Ipv4Addr>) -> Result<Expr> {
+///
+/// `None` for a blank string: it matches every packet, so it needs no program and
+/// works on link types we can't compile for (#168).
+pub(crate) fn parse_filter(filter: &str, netmask: Option<Ipv4Addr>) -> Result<Option<Expr>> {
     let mut expr = pktbaffle::parse(filter)?;
     if let Some(netmask) = netmask {
         expr.set_netmask(netmask);
     }
-    Ok(expr)
+    Ok((expr != pktbaffle::parse("")?).then_some(expr))
 }
 
-/// The program for `spec`, to attach to a live capture.
+/// The program for `spec`, to attach to a live capture of `datalink` packets.
 ///
 /// On Linux, `vlan`, `inbound`, `outbound` and `ifindex` have to look in the
 /// kernel's packet metadata, which is where the direction, the interface and a
 /// received frame's outermost tag are. Other kernels have no such metadata for a filter to read,
 /// and neither do files, whose filters `FileCapture` compiles.
 pub(crate) fn compile_live_filter(
-    spec: Option<FilterSpec>,
+    spec: Option<&FilterSpec>,
     netmask: Option<Ipv4Addr>,
-    link: LinkType,
+    datalink: DataLink,
 ) -> Result<Option<pktbaffle::bpf::Program>> {
     match spec {
         None => Ok(None),
-        Some(FilterSpec::Program(p)) => Ok(Some(p)),
+        Some(FilterSpec::Program(p)) => Ok(Some(p.clone())),
         Some(FilterSpec::String(s)) => {
-            let expr = parse_filter(&s, netmask)?;
+            let Some(expr) = parse_filter(s, netmask)? else {
+                return Ok(None);
+            };
+            let link = filter_link_type(datalink)?;
             let prog = if cfg!(target_os = "linux") {
                 codegen::compile_linux_live(&expr, link)?
             } else {
@@ -494,5 +502,23 @@ pub(crate) fn compile_live_filter(
             };
             Ok(Some(prog))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #315: these were compiled for Ethernet, with no error.
+    #[test]
+    fn live_filter_on_an_unsupported_link_type_is_an_error() {
+        let compile = |filter: &str, datalink| {
+            compile_live_filter(Some(&FilterSpec::String(filter.into())), None, datalink)
+        };
+        let err = compile("tcp", DataLink::PPP).unwrap_err().to_string();
+        assert!(err.contains("9 (PPP)"), "{err}");
+        assert!(compile("tcp", DataLink::NULL).unwrap().is_some());
+        // No filter to get wrong.
+        assert!(compile(" ", DataLink::PPP).unwrap().is_none());
     }
 }

@@ -47,7 +47,11 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+use pcap_file::DataLink;
+use pktbaffle::bpf::Program;
+
 use super::linux_ring::Ring;
+use crate::codec::link_type_or_ethernet;
 use crate::error::{Error, Result};
 use crate::packet::{LinkType, PacketRef};
 use crate::ring::RingConfig;
@@ -157,18 +161,24 @@ pub(super) fn packet_ref(
     PacketRef::new(data, ts_sec, ts_nsec, orig_len, link_type)
 }
 
-fn arphrd_to_link_type(arphrd: u32) -> LinkType {
+fn arphrd_to_datalink(arphrd: u32) -> DataLink {
     match arphrd {
         // ARPHRD_ETHER=1, ARPHRD_LOOPBACK=772: AF_PACKET on loopback prepends a
         // fake 14-byte Ethernet header, so BPF programs compiled for Ethernet work.
-        1 | 772 => LinkType::Ethernet,
-        _ => LinkType::RawIp,
+        1 | 772 => DataLink::ETHERNET,
+        280 => DataLink::CAN_SOCKETCAN,
+        // Wi-Fi in monitor mode.
+        801 => DataLink::IEEE802_11,
+        802 => DataLink::IEEE802_11_PRISM,
+        803 => DataLink::IEEE802_11_RADIOTAP,
+        // Mostly tunnels.
+        _ => DataLink::RAW,
     }
 }
 
 /// Query the link type of an interface before opening a socket, by reading
 /// the ARPHRD type from sysfs.
-pub fn query_link_type(iface: &str) -> Result<LinkType> {
+fn query_datalink(iface: &str) -> Result<DataLink> {
     let path = format!("/sys/class/net/{iface}/type");
     let s = std::fs::read_to_string(&path)
         .map_err(|_| Error::Platform(format!("cannot read link type for {iface}")))?;
@@ -176,7 +186,7 @@ pub fn query_link_type(iface: &str) -> Result<LinkType> {
         .trim()
         .parse()
         .map_err(|_| Error::Platform(format!("invalid ARPHRD value for {iface}")))?;
-    Ok(arphrd_to_link_type(arphrd))
+    Ok(arphrd_to_datalink(arphrd))
 }
 
 #[repr(C)]
@@ -230,24 +240,26 @@ pub struct LinuxLive {
 impl LinuxLive {
     /// Open a capture socket reading via `recvmsg()`, or, if `ring` is set,
     /// from a `TPACKET_V3` mmap ring, eliminating the per-packet syscall and
-    /// copy.
+    /// copy. `filter` gives the program for the link type of the interface.
     ///
     /// Returns an error if the kernel does not support `TPACKET_V3` (pre-3.2)
     /// or cannot allocate a ring of the requested geometry.
     pub fn open(
         iface: &str,
-        filter: Option<&pktbaffle::bpf::Program>,
+        filter: impl FnOnce(DataLink) -> Result<Option<Program>>,
         snaplen: u32,
         promiscuous: bool,
         timestamp_mode: TimestampMode,
         ring: Option<&RingConfig>,
     ) -> Result<Self> {
         let snaplen = snaplen as usize;
+        let datalink = query_datalink(iface)?;
+        let filter = filter(datalink)?;
 
         let fd = packet_socket(ETH_P_ALL)?;
 
         // Attach BPF filter before binding so we don't receive unfiltered frames
-        if let Some(prog) = filter {
+        if let Some(prog) = &filter {
             let insns = prog.instructions();
             let fprog = SockFprog {
                 len: insns.len() as u16,
@@ -312,13 +324,11 @@ impl LinuxLive {
 
         bind(&fd, ifindex, ETH_P_ALL)?;
 
-        let link_type = query_link_type(iface).unwrap_or(LinkType::Ethernet);
-
         Ok(Self {
             fd,
             rx,
             snaplen,
-            link_type,
+            link_type: link_type_or_ethernet(datalink),
             timestamp_mode,
             recv_acc: 0,
             drop_acc: 0,
@@ -558,7 +568,7 @@ impl LinuxInjector {
         // `send` omit a destination address.
         bind(&fd, ifindex, 0)?;
 
-        let link_type = query_link_type(iface).unwrap_or(LinkType::Ethernet);
+        let link_type = query_datalink(iface).map_or(LinkType::Ethernet, link_type_or_ethernet);
         Ok(Self { fd, link_type })
     }
 

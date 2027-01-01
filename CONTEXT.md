@@ -20,7 +20,7 @@ The BPF dialect a Program is compiled for: `Classic` (cBPF) or `Extended` (eBPF)
 _Avoid_: mode, format, version
 
 **LinkType**:
-The link-layer framing of captured packets — `Ethernet`, `RawIp`, or `LinuxSll` — which determines byte offsets in the generated Program.
+The link-layer framing of captured packets — `Ethernet`, `RawIp`, `LinuxSll`, or `BsdLoopback` — which determines byte offsets in the generated Program.
 _Avoid_: datalink, layer, medium
 
 **Capture**:

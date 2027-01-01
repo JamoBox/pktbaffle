@@ -346,7 +346,7 @@ As libpcap does for a live handle, the first `vlan` of the filter then looks in 
 
 If the tag was in the metadata, the headers after it have not moved, so raw offsets differ between the two: in `vlan and ether[12:2] = 0x800`, libpcap and pktbaffle read the EtherType of a received frame, but the TPID of one that still has its tag.
 
-As in libpcap, `vlan` and `mpls` are a `CodegenError` for `LinkType::LinuxSll` and `LinkType::RawIp`. `mpls` inside a PPPoE session (`pppoes and mpls`) works on `LinuxSll`.
+As in libpcap, `vlan` and `mpls` are a `CodegenError` for every link type but `LinkType::Ethernet`. `mpls` inside a PPPoE session (`pppoes and mpls`) works on `LinuxSll`.
 
 ## Packet direction
 

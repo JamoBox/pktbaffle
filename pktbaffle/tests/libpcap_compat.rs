@@ -273,14 +273,26 @@ fn link_protocol_keywords_rejected() {
         let err = try_eth(filter).expect_err(filter).to_string();
         assert!(err.contains(why), "{filter:?}: {err}");
     }
-    for link in [LinkType::LinuxSll, LinkType::RawIp] {
+    for link in [LinkType::LinuxSll, LinkType::RawIp, LinkType::BsdLoopback] {
         for filter in ["llc", "llc rr", "llc u"] {
             assert!(compile(filter, link, Target::Classic).is_err());
         }
     }
     // There is no link-layer header to match.
-    for filter in ["stp", "isis", "l1", "decnet host 10.1"] {
-        assert!(compile(filter, LinkType::RawIp, Target::Classic).is_err());
+    for link in [LinkType::RawIp, LinkType::BsdLoopback] {
+        for filter in ["stp", "isis", "l1", "decnet host 10.1", "arp"] {
+            assert!(compile(filter, link, Target::Classic).is_err());
+        }
+    }
+    // libpcap 1.10.4 rejects these on DLT_NULL.
+    for filter in [
+        "vlan",
+        "mpls",
+        "ether host 1:2:3:4:5:6",
+        "ether multicast",
+        "inbound",
+    ] {
+        assert!(compile(filter, LinkType::BsdLoopback, Target::Classic).is_err());
     }
 }
 
@@ -832,7 +844,12 @@ fn numbers_in_parentheses_byte_and_ifindex_take_no_more_than_in_libpcap() {
 /// As in libpcap, only for a live Linux socket, whatever the link type (#307).
 #[test]
 fn ifindex_compiles_for_a_live_linux_socket_only() {
-    let links = [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll];
+    let links = [
+        LinkType::Ethernet,
+        LinkType::RawIp,
+        LinkType::LinuxSll,
+        LinkType::BsdLoopback,
+    ];
     let live = |filter: &str, link| {
         let expr = pktbaffle::parse(filter).unwrap();
         pktbaffle::codegen::compile_linux_live(&expr, link).map(|p| p.to_string())
