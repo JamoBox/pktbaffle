@@ -25,30 +25,11 @@
 //! suddenly balloons.  Exact instruction-sequence pinning lives in
 //! `tests/bytecode.rs`.
 //!
-//! # Known gaps vs libpcap
+//! # Differences from libpcap
 //!
-//! The following libpcap features are **not** currently supported.  They must
-//! return `Err` rather than silently misbehaving (see `mod unsupported`).
-//!
-//! | Feature | Behaviour | Notes |
-//! |---------|-----------|-------|
-//! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
-//! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
-//! | `port pop-3`, `port x11-0` to `x11-7` | `Err(ParseError)` | `-` before a digit is a minus sign; other service names come from a built-in table |
-//! | `ip[0] % 7 = 1` | `Err(CodegenError)` | `%` is only evaluated between constants (#198) |
-//! | `protochain N` | Looks past up to 8 headers | libpcap has no limit, but the Linux kernel refuses its loop. After an AH, or a fragment header whose reserved byte is not 0, libpcap reads the next header from the wrong place (#163) |
-//! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
-//! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
-//! | `tcp host X`, `ip port N`, ... | Accepted as `tcp and host X` | libpcap: "'tcp' modifier applied to host" |
-//! | `ip proto tcp`, `ether proto ip`, ... | Accepted as `ip proto \tcp` | libpcap: "syntax error" for a keyword without the `\` (#170) |
-//! | `ip proto gre`, ... | Built-in names, in any case | libpcap reads the host's `/etc/protocols`, which has one or two spellings of each |
-//! | `geneve` | `Err(ParseError)` | The headers after it are at an offset read from the packet (#176) |
-//! | `llc i`, `llc rr`, ... | `Err(ParseError)` | Only `llc` alone (#176) |
-//! | `decnet host 10.1`, `isis proto N` | `Err(ParseError)` | DECnet addresses and IS-IS PDU types |
-//! | `isis`, `esis`, `clnp` on `LinuxSll` | Match | libpcap 1.10.3 reads the wrong byte, so they never match |
-//! | `vlan (5)`, `mpls (5)`, `pppoes (5)` | `Err(ParseError)` | Write the number without parentheses |
-//! | filters that never match | `Err(CodegenError)` | "expression rejects all packets", as in libpcap, but each finds a few that the other compiles |
-//! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
+//! Listed in the README, under "Differences from libpcap".
+//! `readme_lists_real_differences` checks the filters there, so a change to one
+//! of them has to update the list.
 
 #[cfg(feature = "vm")]
 mod common;
@@ -68,6 +49,35 @@ fn compiles(filters: &[&str]) {
 
 fn try_eth(filter: &str) -> Result<pktbaffle::Program, pktbaffle::Error> {
     compile(filter, LinkType::Ethernet, Target::Classic)
+}
+
+/// The filters in the first column of the README table under `heading`.
+fn readme_filters(heading: &str) -> Vec<&'static str> {
+    let (_, section) = include_str!("../README.md")
+        .split_once(&format!("\n### {heading}\n"))
+        .unwrap_or_else(|| panic!("no section {heading:?} in the README"));
+    section
+        .lines()
+        .take_while(|line| !line.starts_with('#'))
+        .filter_map(|line| line.strip_prefix("| `"))
+        .flat_map(|row| {
+            let (cell, _) = row.split_once("` |").expect("a first column of filters");
+            cell.split("`, `")
+        })
+        .collect()
+}
+
+#[test]
+fn readme_lists_real_differences() {
+    let accepted = readme_filters("Accepted here, rejected by libpcap");
+    assert!(!accepted.is_empty());
+    compiles(&accepted);
+
+    let rejected = readme_filters("Rejected here, accepted by libpcap");
+    assert!(!rejected.is_empty());
+    for f in rejected {
+        assert!(try_eth(f).is_err(), "{f:?} compiles; update the README");
+    }
 }
 
 // ── Syntax parity: host primitives ───────────────────────────────────────────

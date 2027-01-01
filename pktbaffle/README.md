@@ -29,6 +29,7 @@ A pure-Rust compiler for libpcap-style packet filter expressions. Parse the same
 - [Parsing only](#parsing-only)
 - [Error handling](#error-handling)
 - [Link types](#link-types)
+- [Differences from libpcap](#differences-from-libpcap)
 - [Limitations](#limitations)
 - [pkttap](#pkttap)
 
@@ -84,7 +85,7 @@ $ cargo run --example dump_filter -- --ebpf "tcp port 80"
 
 ## Filter expression language
 
-The filter language is identical to the one accepted by `tcpdump` and `pcap_compile(3)`. A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
+The filter language is the one accepted by `tcpdump` and `pcap_compile(3)`, with [a few differences](#differences-from-libpcap). A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
 
 Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
 
@@ -885,7 +886,65 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 
 ---
 
+## Differences from libpcap
+
+pktbaffle follows libpcap's syntax and results, and this section lists where it does not. Two rules decide what it does:
+
+- libpcap's limitations are not copied. A filter that libpcap rejects may work here, if it can only mean one thing.
+- A filter that is ambiguous, or that libpcap reads in a surprising way, is not guessed at. It is an error, or means what it does in libpcap.
+
+*Deliberate* differences are meant to stay. A *gap* is something pktbaffle could support but does not yet. The lists come from running filters and packets through libpcap 1.10.4; if you find a difference that is missing, please [open an issue](https://github.com/JamoBox/pktbaffle/issues).
+
+### Accepted here, rejected by libpcap
+
+Do not use these in filters you share with `tcpdump`.
+
+| Filter | Meaning here | Status |
+|--------|--------------|--------|
+| `ip proto tcp`, `ip6 proto icmp6`, `ip protochain tcp`, `ether proto ip`, `iso proto isis` | The same as with a backslash (`ip proto \tcp`), which libpcap needs before a keyword. Not after plain `proto`, or in a parenthesised list. See [Protocols](#protocols) | Deliberate |
+| `ip proto Gre` | `ip proto gre`: protocol names work in any mix of cases. libpcap knows only the spellings in `/etc/protocols` | Deliberate |
+| `portrange 0x50-0x60` | `portrange 80-96`. libpcap takes only decimal numbers and names in a range | Deliberate |
+| `portrange 80 - 90` | `portrange 80-90`. libpcap needs a range to be one word | Deliberate |
+| `ip[10-2] = 0`, `len-14 > 100` | Subtraction. libpcap needs spaces around the `-` | Deliberate |
+
+### Rejected here, accepted by libpcap
+
+| Filter | Instead | Status |
+|--------|---------|--------|
+| `host localhost`, `net loopback`, `ether host localhost` | Use addresses. libpcap looks names up in DNS and system files when it compiles the filter; pktbaffle does no I/O | Deliberate |
+| `ip proto 256`, `ether proto 65536` | A number too large for its field is an error. In libpcap such a filter compiles and matches nothing | Deliberate |
+| `decnet host 64.1` | An area over 63 is an error. libpcap drops the excess bits and matches another address | Deliberate |
+| `inbound`, `outbound` | On Ethernet and raw IP they need `codegen::compile_linux_live`, as only a live Linux socket knows the direction. libpcap compiles them for any handle on Linux. See [Packet direction](#packet-direction) | Deliberate |
+| `geneve`, `geneve 100` | `udp dst port 6081` matches the outer packets ([#196](https://github.com/JamoBox/pktbaffle/issues/196)) | Gap |
+| `vlan (5)`, `mpls (5)`, `pppoes (5)` | Leave out the parentheses | Gap |
+| `length > 64` | `len > 64` | Gap |
+| `byte 0 = 1` | `ether[0] = 1` | Gap |
+| `ifindex 1` | Capture on that interface | Gap |
+
+Also:
+
+- **Link types** (gap): only the three [above](#link-types), so the keywords for 802.11, ATM, SS7 and `pflog` are errors, as they are in libpcap on these link types.
+- **`gateway`** (deliberate): needs name lookups too. libpcap builds with IPv6 support, which are the usual ones, reject it as well.
+- **Long programs** (deliberate): a classic program over 4096 instructions is a `CodegenError`. libpcap returns it, and it then fails to attach.
+
+### Different results
+
+| Case | pktbaffle | libpcap | Status |
+|------|-----------|---------|--------|
+| Service and protocol names, as in `port http` and `ip proto gre` | Built-in copies of Debian's lists, so a filter means the same on every machine | Reads `/etc/services` and `/etc/protocols` | Deliberate |
+| `protochain` with more than 8 headers to look past | Not found | No limit, but the Linux kernel refuses the loop it uses | Deliberate |
+| `protochain` past an AH, or a fragment header whose reserved byte is not 0 | Finds the protocol | Reads the next header from the wrong place | Deliberate |
+| `isis`, `esis` and `clnp` on `LinkType::LinuxSll` | Match | Never match: reads the wrong byte | Deliberate |
+| `pppoes and inbound` on `LinkType::LinuxSll` | Reads the direction from the cooked header | Reads another field | Deliberate |
+| `host 10.0.0.1 or ip host (10.0.0.1 or 10.0.0.2)` | Matches packets from 10.0.0.2 | Misses them: its optimiser drops that check (`tcpdump -O` matches them) | Deliberate |
+| Filters that no packet can match | "expression rejects all packets" | The same error, but each finds a few that the other compiles | Not deliberate |
+| Packets cut off inside a header the filter reads | No match if a field it reads is missing, but the fields are not always read in libpcap's order. `ether host` matches a frame cut off after a matching destination address | Reads the source address first, so no match | Not deliberate |
+
+---
+
 ## Limitations
+
+For filters that libpcap treats differently, see [Differences from libpcap](#differences-from-libpcap).
 
 - **Repeated checks** — most repeated protocol checks and packet loads are eliminated, but generated programs are not always minimal.
 - **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
