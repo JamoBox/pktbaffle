@@ -545,11 +545,16 @@ fn pcapng_timestamp_out_of_range_is_an_error() {
         (vec![IfTsResol(0), IfTsOffset(1)], u64::MAX),
         (vec![IfTsOffset(-1i64 as u64)], 0),
     ] {
-        let bytes = pcapng_with_timestamp(Endianness::Little, options.clone(), raw);
+        let mut bytes = pcapng_with_timestamp(Endianness::Little, options.clone(), raw);
+        // A second section, with a valid packet.
+        bytes.extend(pcapng_with_timestamp(Endianness::Little, vec![], 0));
         let tmp = common::temp_file(&bytes);
         let mut cap = Capture::from_file(tmp.path()).open().unwrap();
         let err = cap.next().unwrap_err().to_string();
         assert!(err.contains("timestamp out of range"), "{options:?}: {err}");
+        // Reading goes on after it.
+        assert_eq!(cap.next().unwrap().unwrap().timestamp(), UNIX_EPOCH);
+        assert!(cap.next().unwrap().is_none());
     }
 }
 
@@ -557,20 +562,29 @@ fn pcapng_timestamp_out_of_range_is_an_error() {
 #[test]
 fn pcapng_packet_block_timestamp() {
     const TS: u64 = 1_700_000_000_123_456;
-    let mut bytes = common::pcapng_bytes(&[1], &[]);
-    for field in [
-        2, // block type
-        36,
-        0, // interface and drop count
-        (TS >> 32) as u32,
-        TS as u32,
-        4, // captured length
-        4, // original length
-        0, // data
-        36,
-    ] {
-        bytes.extend_from_slice(&u32::to_le_bytes(field));
+    for endianness in [Endianness::Little, Endianness::Big] {
+        let mut bytes = pcapng_with_timestamp(endianness, vec![], 0);
+        for field in [
+            2u32, // block type
+            36,
+            0, // interface and drop count
+            (TS >> 32) as u32,
+            TS as u32,
+            4, // captured length
+            4, // original length
+            0, // data
+            36,
+        ] {
+            bytes.extend(match endianness {
+                Endianness::Little => field.to_le_bytes(),
+                Endianness::Big => field.to_be_bytes(),
+            });
+        }
+        let got = common::read_all(common::temp_file(&bytes).path());
+        assert_eq!(
+            got[1].timestamp(),
+            UNIX_EPOCH + Duration::from_micros(TS),
+            "{endianness:?}"
+        );
     }
-    let got = common::read_all(common::temp_file(&bytes).path());
-    assert_eq!(got[0].timestamp(), UNIX_EPOCH + Duration::from_micros(TS));
 }

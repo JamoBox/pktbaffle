@@ -319,3 +319,23 @@ fn dump_pcapng_declares_nanosecond_timestamps() {
     assert!(bytes.windows(8).any(|w| w == le || w == be));
     assert_eq!(common::read_all(out.path())[0].timestamp(), ts);
 }
+
+#[test]
+fn dump_pcapng_timestamp_out_of_range_is_an_error() {
+    // 2554 is the last year that 64 bits of nanoseconds reach.
+    let last = u64::MAX / 1_000_000_000;
+    let out = pcapng_tmp();
+    let mut dump = Dump::to_file(out.path())
+        .link_type(LinkType::Ethernet)
+        .open()
+        .unwrap();
+    for (secs, ok) in [(last, true), (last + 1, false)] {
+        let ts = UNIX_EPOCH + Duration::from_secs(secs);
+        let pkt = Packet::new(vec![0; 60], ts, 60, LinkType::Ethernet);
+        assert_eq!(dump.write_packet(pkt.as_ref()).is_ok(), ok, "{secs}");
+    }
+    drop(dump);
+    let got = common::read_all(out.path());
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].timestamp(), UNIX_EPOCH + Duration::from_secs(last));
+}

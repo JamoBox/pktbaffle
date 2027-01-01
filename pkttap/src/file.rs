@@ -275,8 +275,11 @@ fn fetch_pcapng(
     r: &mut PcapNgReader<BufReader<File>>,
     scratch: &mut Vec<u8>,
 ) -> Result<Option<PktMeta>> {
-    while let Some(block) = r.next_block().transpose()? {
-        let old_packet_block = matches!(block, Block::Packet(_));
+    loop {
+        let endianness = r.section().endianness;
+        let Some(block) = r.next_block().transpose()? else {
+            return Ok(None);
+        };
         let (data, interface, raw_ts, orig_len) = match block {
             // `pcap-file` ignores the resolution and takes the field for nanoseconds.
             Block::EnhancedPacket(b) => (
@@ -290,20 +293,17 @@ fn fetch_pcapng(
             Block::Packet(b) => (
                 b.data,
                 b.interface_id.into(),
-                Some(b.timestamp),
+                // The field is two 32-bit halves, high first in either byte
+                // order, but `pcap-file` reads it as one 64-bit number.
+                Some(match endianness {
+                    Endianness::Little => b.timestamp.rotate_left(32),
+                    Endianness::Big => b.timestamp,
+                }),
                 b.original_len,
             ),
             _ => continue,
         };
         let len = fill_scratch(scratch, &data);
-        // The field is two 32-bit halves, high first in either byte order, but
-        // `pcap-file` reads it as one 64-bit number in the obsolete Packet Block.
-        let raw_ts = match raw_ts {
-            Some(raw) if old_packet_block && r.section().endianness == Endianness::Little => {
-                Some(raw.rotate_left(32))
-            }
-            raw_ts => raw_ts,
-        };
         // The reader keeps the interfaces of the current section.
         let idb = r
             .interfaces()
@@ -324,5 +324,4 @@ fn fetch_pcapng(
             datalink: idb.linktype,
         }));
     }
-    Ok(None)
 }

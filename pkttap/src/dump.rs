@@ -55,6 +55,9 @@ impl Dump {
     /// yields, so live/file pipelines pass it straight through. To write an
     /// owned [`Packet`](crate::Packet), borrow it with
     /// [`Packet::as_ref`](crate::Packet::as_ref).
+    ///
+    /// Errors if the format can't hold the timestamp: after the year 2106 for
+    /// pcap, or 2554 for pcapng.
     pub fn write_packet(&mut self, pkt: PacketRef<'_>) -> Result<()> {
         let ts = pkt
             .timestamp()
@@ -66,17 +69,25 @@ impl Dump {
                 orig_len: pkt.orig_len(),
                 data: Cow::Borrowed(pkt.data()),
             })?,
-            Inner::PcapNg(w) => w.write_block(&Block::EnhancedPacket(EnhancedPacketBlock {
-                interface_id: 0,
-                timestamp: ts,
-                original_len: pkt.orig_len(),
-                data: Cow::Borrowed(pkt.data()),
-                // Vec::new() is guaranteed not to heap-allocate; vec![] is
-                // semantically identical in current Rust but less explicit.
-                // This is in the per-packet hot path, so zero-allocation
-                // behaviour must be preserved.
-                options: Vec::new(),
-            }))?,
+            Inner::PcapNg(w) => {
+                // `pcap-file` would drop the high bits of a larger timestamp.
+                if u64::try_from(ts.as_nanos()).is_err() {
+                    return Err(Error::Platform(
+                        "pcapng files can't hold a timestamp after the year 2554".into(),
+                    ));
+                }
+                w.write_block(&Block::EnhancedPacket(EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: ts,
+                    original_len: pkt.orig_len(),
+                    data: Cow::Borrowed(pkt.data()),
+                    // Vec::new() is guaranteed not to heap-allocate; vec![] is
+                    // semantically identical in current Rust but less explicit.
+                    // This is in the per-packet hot path, so zero-allocation
+                    // behaviour must be preserved.
+                    options: Vec::new(),
+                }))?
+            }
         };
         Ok(())
     }
