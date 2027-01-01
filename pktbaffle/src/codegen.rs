@@ -138,6 +138,9 @@ fn may_be_llc(et: u32) -> bool {
     et <= ETHERMTU || matches!(et, 0x809b | 0x80f3)
 }
 
+/// The EtherType of DECnet Phase IV.
+pub(crate) const DECNET: u16 = 0x6003;
+
 /// The OSI protocol number of IS-IS.
 pub(crate) const ISIS: u8 = 0x83;
 
@@ -147,11 +150,11 @@ fn ppp_protocol(et: u32) -> u32 {
         0x0800 => 0x0021,
         0x86dd => 0x0057,
         0x0600 => 0x0025, // XNS
-        0x6003 => 0x0027, // DECnet
         0x809b => 0x0029, // AppleTalk
         0x00fe => 0x0023, // OSI
         0x0042 => 0x0031, // spanning tree
         0x00e0 => 0x002b, // IPX
+        _ if et == DECNET.into() => 0x0027,
         _ => et,
     }
 }
