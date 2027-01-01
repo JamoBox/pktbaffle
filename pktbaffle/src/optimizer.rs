@@ -1,4 +1,9 @@
-//! Peephole optimizer and jump layout for BPF instruction sequences.
+//! Peephole optimizer and jump layout for classic BPF instruction sequences.
+//!
+//! [`compile`](crate::compile) has already run it, so its programs gain nothing
+//! from this module. It is for instructions you wrote or generated yourself.
+//!
+//! # How it works
 //!
 //! Jump targets are kept as absolute instruction indices while the passes
 //! run, so the 8-bit range of a conditional jump only matters once the final
@@ -32,7 +37,39 @@ pub(crate) const CACHE_SLOTS: u32 = 3;
 /// packet fields: some depend on A and X, or differ each time.
 const ANCILLARY: u32 = 0xffff_f000;
 
-/// Run all passes over a program whose jump offsets are final.
+/// Optimize a program in place, without changing which packets it accepts.
+///
+/// The jump offsets have to be final: each counts from the next instruction to
+/// the target, as the kernel reads them. They are updated for the new layout. A
+/// jump past the end of the program goes to its end.
+///
+/// Fields that are read more than once may be kept in those of the scratch slots
+/// `M[0]` to `M[2]` that the program does not use itself.
+///
+/// # Example
+///
+/// ```
+/// use pktbaffle::bpf::{Insn, BPF_ACCEPT, BPF_DROP};
+///
+/// let mut insns = vec![
+///     Insn::ldh_abs(12),
+///     Insn::jeq_k(0x0800, 0, 2), // not IPv4: go to the `ja`
+///     Insn::ldh_abs(12),         // already in the accumulator
+///     Insn::ret_k(BPF_ACCEPT),
+///     Insn::ja(0),
+///     Insn::ret_k(BPF_DROP),
+/// ];
+/// pktbaffle::optimizer::optimize(&mut insns);
+/// assert_eq!(
+///     insns,
+///     [
+///         Insn::ldh_abs(12),
+///         Insn::jeq_k(0x0800, 0, 1),
+///         Insn::ret_k(BPF_ACCEPT),
+///         Insn::ret_k(BPF_DROP),
+///     ]
+/// );
+/// ```
 pub fn optimize(insns: &mut Vec<Insn>) {
     let n = insns.len();
     let targets = insns
@@ -457,6 +494,8 @@ fn lay_out(
 /// Superseded by [`optimize`], which performs the same elimination as part
 /// of a general redundant-load pass; kept as a standalone utility for
 /// callers that hold raw instruction sequences.
+///
+/// Jumps over a removed load are adjusted to keep their targets.
 pub fn dedup_loads(insns: &mut Vec<Insn>) {
     if insns.is_empty() {
         return;

@@ -1,6 +1,12 @@
-//! eBPF backend: translates the optimised classic program to eBPF for the XDP
-//! hook, one instruction at a time, so both targets always agree on what a
-//! filter matches.
+//! Compiles a parsed filter to extended BPF.
+//!
+//! Most programs need only [`pktbaffle::compile`](crate::compile) with
+//! [`Target::Extended`](crate::Target::Extended), which takes the filter as a
+//! string. Use [`compile`] here if you have an [`Expr`].
+//!
+//! The optimised classic program is translated for the XDP hook, one instruction
+//! at a time, so both targets always agree on what a filter matches. The rest of
+//! this page describes the result, for those who read or debug it.
 //!
 //! # Register conventions
 //!
@@ -44,6 +50,16 @@ const MAX_PACKET_OFF: u32 = 0xffff;
 ///
 /// The generated program targets the XDP hook and returns `XDP_PASS` (2) for
 /// matching packets and `XDP_DROP` (1) for non-matching packets.
+///
+/// # Example
+///
+/// ```
+/// use pktbaffle::{ebpf_codegen, parse, LinkType};
+///
+/// let prog = ebpf_codegen::compile(&parse("arp")?, LinkType::Ethernet)?;
+/// let bytes = prog.to_le_bytes(); // for bpf(2), on a little-endian host
+/// # Ok::<(), pktbaffle::Error>(())
+/// ```
 ///
 /// # Errors
 ///

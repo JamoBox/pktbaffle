@@ -56,9 +56,9 @@ pkttap uses `/dev/bpf*` character devices with `BIOCSETF` for kernel-level cBPF 
 
 **Privileges:** `/dev/bpf*` is typically root-only. Either run as root or use Wireshark's `ChmodBPF` helper to grant access to a group.
 
-**Interface names:** Use names shown by `ifconfig` (e.g., `en0`, `en1`, `lo0`).
+**Interface names:** Use names shown by `ifconfig` (e.g., `en0`, `en1`).
 
-**Link type:** Determined by `BIOCGDLT` after opening the device — the authoritative DLT from the kernel.
+**Link type:** Determined by `BIOCGDLT` after opening the device — the authoritative DLT from the kernel. pkttap has no `LinkType` for the BSD loopback framing of `lo0` (`DLT_NULL`, a 4-byte address family before the IP packet) and reports `Ethernet`, so filter strings look at the wrong bytes there.
 
 ```rust
 let mut cap = Capture::live("en0")
@@ -75,11 +75,11 @@ pkttap uses Npcap via dynamically-loaded `wpcap.dll`. The binary compiles and st
 
 **Privileges:** Live capture requires Administrator privileges or membership in the `NPF_Users` group (Npcap can be configured to allow non-admin access during install).
 
-**Interface names:** pkttap exposes Npcap's friendly interface descriptions (e.g., `"Wi-Fi"`, `"Ethernet"`, `"Local Area Connection"`). You can also pass the raw `\Device\NPF_{GUID}` device path directly.
+**Interface names:** use the adapter descriptions that `interfaces()` returns (e.g., `"Realtek Gaming 2.5GbE Family Controller"`), in any case. They are the `InterfaceDescription` column of `Get-NetAdapter` in PowerShell. The names in its `Name` column and in the Windows settings (`"Wi-Fi"`, `"Ethernet"`) are not found. You can also pass the raw `\Device\NPF_{GUID}` device path directly.
 
 ```rust
-// Friendly name (preferred)
-let mut cap = Capture::live("Wi-Fi").filter("tcp port 443").open()?;
+// Adapter description (preferred)
+let mut cap = Capture::live("Realtek Gaming 2.5GbE Family Controller").filter("tcp port 443").open()?;
 
 // Raw device path (escape hatch)
 let mut cap = Capture::live(r"\Device\NPF_{4B5B2D9C-...}").open()?;
@@ -90,7 +90,7 @@ for name in pkttap::interfaces()? {
 }
 ```
 
-**Loopback injection:** Npcap's "Adapter for loopback traffic capture" accepts injected frames, but it uses BSD loopback (`DLT_NULL`) framing, not Ethernet. Each frame starts with a 4-byte address family in host byte order (`2` for IPv4), followed by the IP packet. pkttap has no `LinkType` for that framing, so `link_type()` reports `Ethernet` for this adapter.
+**Loopback:** Npcap's "Adapter for loopback traffic capture" accepts injected frames, but it uses BSD loopback (`DLT_NULL`) framing, not Ethernet. Each frame starts with a 4-byte address family in host byte order (`2` for IPv4), followed by the IP packet. pkttap has no `LinkType` for that framing, so `link_type()` reports `Ethernet` for this adapter and filter strings look at the wrong bytes.
 
 **DLL search order:** pkttap looks for `wpcap.dll` in:
 1. `%SystemRoot%\System32\Npcap\` (Npcap's default install path)
