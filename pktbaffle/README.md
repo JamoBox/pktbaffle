@@ -262,8 +262,11 @@ Both word and symbol forms are accepted:
 | `or`  | `\|\|` | Either side must match |
 | `not` | `!`    | Negation |
 
-**Precedence:** `not` binds tightest. `and`, `or` and juxtaposition (implicit
-AND, as in `tcp (port 80)`) have *equal* precedence and associate left to right, exactly
+Two primitives need an operator between them, as in libpcap: `host 10.0.0.1 port 80` and `tcp !udp` are errors, for which you can write `host 10.0.0.1 and port 80` and `tcp and !udp`.
+
+Inside one primitive, only `ip`, `ip6`, `arp` and `rarp` go before an IP address, and only `tcp`, `udp` and `sctp` before a port, as in libpcap: `tcp host 10.0.0.1` and `ip port 80` are errors, for which you can write `tcp and host 10.0.0.1` and `ip and port 80`.
+
+**Precedence:** `not` binds tightest. `and` and `or` have *equal* precedence and associate left to right, exactly
 as in libpcap/tcpdump (see pcap-filter(7)). So `a or b and c` is `(a or b) and c`,
 not `a or (b and c)`.
 
@@ -856,7 +859,13 @@ match pktbaffle::compile("tcp port ???", LinkType::Ethernet, Target::Classic) {
 }
 ```
 
-`LexError` means a character the tokeniser does not recognise, at its byte `offset`. A malformed number (`08`, `0x`, a literal over 32 bits, `10.0.0.256`) is a `ParseError` whose message names the literal and its offset.
+`LexError` means a character the tokeniser does not recognise, at its byte `offset`. The message of a `ParseError` quotes the part of the filter that is wrong and gives its byte offset:
+
+```
+tcp foo      expected 'and' or 'or', got 'foo' at offset 4
+(tcp         expected ')', 'and' or 'or', got end of filter
+vlan 5000    VLAN tag 5000 greater than maximum 4095, at offset 5
+```
 
 The `Error` type implements `std::error::Error` and `Display`, so it works with `?`, `anyhow`, `thiserror`, and any other error-handling library.
 

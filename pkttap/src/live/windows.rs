@@ -177,6 +177,18 @@ fn devices(lib: &NpcapLib) -> Result<Vec<(String, String)>> {
     Ok(devs)
 }
 
+/// Whether two device names are equal in any case, without allocating. Not
+/// limited to ASCII, as Windows localizes adapter names.
+fn same_name(a: &str, b: &str) -> bool {
+    // `str::to_lowercase` picks between the two lowercase sigmas by position.
+    fn fold(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars()
+            .flat_map(char::to_lowercase)
+            .map(|c| if c == 'ς' { 'σ' } else { c })
+    }
+    fold(a).eq(fold(b))
+}
+
 /// An open pcap handle, closed on drop.
 struct Handle {
     lib: &'static NpcapLib,
@@ -196,10 +208,9 @@ impl Handle {
         let device = if is_path {
             iface.to_owned()
         } else {
-            let wanted = iface.to_lowercase();
             devices(lib)?
                 .into_iter()
-                .find(|(name, desc)| [name, desc].iter().any(|s| s.to_lowercase() == wanted))
+                .find(|(name, desc)| same_name(name, iface) || same_name(desc, iface))
                 .ok_or_else(|| Error::Platform(format!("interface not found: {iface}")))?
                 .0
         };
@@ -444,4 +455,24 @@ pub fn default_interface() -> Result<String> {
         .into_iter()
         .next()
         .ok_or_else(|| Error::Platform("no interfaces found".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_name_ignores_case_beyond_ascii() {
+        assert!(same_name("Intel(R) Wi-Fi 6", "intel(r) WI-FI 6"));
+        assert!(same_name("Connexion Réseau", "CONNEXION RÉSEAU"));
+        assert!(same_name("Беспроводная сеть", "БЕСПРОВОДНАЯ СЕТЬ"));
+        assert!(same_name("Δίκτυος", "ΔΊΚΤΥΟΣ"));
+    }
+
+    #[test]
+    fn same_name_needs_the_whole_name() {
+        assert!(!same_name("Ethernet", "Ethernet 2"));
+        assert!(!same_name("Ethernet 2", "Ethernet"));
+        assert!(!same_name("", "Ethernet"));
+    }
 }
