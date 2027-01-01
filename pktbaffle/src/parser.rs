@@ -243,17 +243,28 @@ fn any_of(terms: impl IntoIterator<Item = Expr>) -> Expr {
 /// The field at `offset` in the network-layer header, or its bits in `mask`,
 /// equals `value`.
 fn header_eq(offset: i32, size: AccessSize, mask: Option<u32>, value: u32) -> Primitive {
-    let mut left = vec![ArithTerm::Load(ByteLoad {
+    let load = ByteLoad {
         layer: Layer::Net,
         offset,
         size,
-    })];
-    if let Some(mask) = mask {
-        left.extend([ArithTerm::Const(mask), ArithTerm::Binary(ArithOp::And)]);
+    };
+    compare_field(load, mask.map(|m| (ArithOp::And, m)), CmpOp::Eq, value)
+}
+
+/// The field that `load` reads, after `arith` if given, compared with `value`.
+fn compare_field(
+    load: ByteLoad,
+    arith: Option<(ArithOp, u32)>,
+    op: CmpOp,
+    value: u32,
+) -> Primitive {
+    let mut left = vec![ArithTerm::Load(load)];
+    if let Some((arith, n)) = arith {
+        left.extend([ArithTerm::Const(n), ArithTerm::Binary(arith)]);
     }
     Primitive::Relation(Relation {
         left: Arith(left),
-        op: CmpOp::Eq,
+        op,
         right: Arith(vec![ArithTerm::Const(value)]),
     })
 }
@@ -991,24 +1002,16 @@ impl Parser<'_> {
             _ => return Err(self.unexpected("'=', '<', '>', '&' or '|' after 'byte' and a number")),
         };
         self.advance();
-        let value = ArithTerm::Const(self.parse_u32()?);
-        let mut left = vec![ArithTerm::Load(ByteLoad {
+        let n = self.parse_u32()?;
+        let load = ByteLoad {
             layer: Layer::Raw,
             offset,
             size: AccessSize::Byte,
-        })];
-        let right = match arith {
-            Some(arith) => {
-                left.extend([value, ArithTerm::Binary(arith)]);
-                ArithTerm::Const(0)
-            }
-            None => value,
         };
-        Ok(Primitive::Relation(Relation {
-            left: Arith(left),
-            op,
-            right: Arith(vec![right]),
-        }))
+        Ok(match arith {
+            Some(arith) => compare_field(load, Some((arith, n)), op, 0),
+            None => compare_field(load, None, op, n),
+        })
     }
 
     fn parse_ether_prim(&mut self) -> Result<Primitive> {

@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn ancillary_loads_are_never_reused() {
+    fn ancillary_loads_that_vary_are_not_reused() {
         // SKF_AD_NLATTR searches for the attribute type in X.
         let nlattr = Insn::ldw_abs(ANCILLARY + 12);
         let mut insns = vec![

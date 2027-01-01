@@ -169,7 +169,7 @@ let mut cap = Capture::live("eth0")
     .open()?;
 ```
 
-On Linux, compile a live filter that contains `vlan`, `inbound` or `outbound` with `pktbaffle::codegen::compile_linux_live`, as `.filter()` does: the kernel keeps the direction and the VLAN tag of received frames in packet metadata, and only that program looks there.
+On Linux, compile a live filter that contains `vlan`, `inbound`, `outbound` or `ifindex` with `pktbaffle::codegen::compile_linux_live`, as `.filter()` does: the kernel keeps the direction, the interface and the VLAN tag of received frames in packet metadata, and only that program looks there.
 
 This is useful when you want to compile the filter once and reuse it across multiple captures, or when you build the `bpf::Program` by hand. The program runs on every packet as it is, so compile it for the link type of the source. For a pcapng file with several link types, use `.filter()`.
 

@@ -358,7 +358,7 @@ The header of `LinkType::LinuxSll` says which it is, so there these work with ev
 
 `ifindex 2` matches packets seen on the network interface with index 2, which `ip link` shows. That is useful on a socket that captures from every interface: `(ifindex 2 or ifindex 3) and tcp`.
 
-The index is not in the packet, for any link type, but in the metadata of a Linux `AF_PACKET` socket. Use `codegen::compile_linux_live`; `compile` returns a `CodegenError`. libpcap rejects `ifindex` for capture files too. Only a plain number can follow it: `ifindex (2)` and `ifindex > 2` are errors, as in libpcap.
+The index is not in the packet, for any link type, but in the metadata of a Linux `AF_PACKET` socket. Use `codegen::compile_linux_live`; `compile` returns a `CodegenError`, also for XDP, which has the index but where `ifindex` is not supported yet. libpcap rejects `ifindex` for capture files too. Only a plain number can follow it: `ifindex (2)` and `ifindex > 2` are errors, as in libpcap.
 
 ## Broadcast and multicast
 

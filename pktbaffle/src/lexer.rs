@@ -638,6 +638,10 @@ fn keyword_or_ident(s: &str) -> Token<'_> {
 mod tests {
     use super::*;
 
+    fn toks(src: &str) -> Vec<Token<'_>> {
+        lex(src).unwrap().into_iter().map(|t| t.token).collect()
+    }
+
     #[test]
     fn form_feed_is_not_whitespace() {
         // libpcap 1.10.3 skips only space, tab, CR and LF.
@@ -659,7 +663,6 @@ mod tests {
     #[test]
     fn double_equals_is_one_eq() {
         // As in libpcap 1.10.3's scanner.
-        let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
         assert_eq!(toks("=="), [Token::Eq]);
         assert_eq!(toks("= ="), [Token::Eq, Token::Eq]);
         assert_eq!(toks("==="), [Token::Eq, Token::Eq]);
@@ -771,7 +774,6 @@ mod tests {
     #[test]
     fn colon_after_a_name_is_a_separator() {
         // #166. libpcap 1.10.3 lexes these the same way.
-        let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
         use Token::{Colon, Num};
         assert_eq!(toks("tcpflags:1"), [Num(13), Colon, Num(1)]);
         assert_eq!(toks("tcpflags: 1"), [Num(13), Colon, Num(1)]);
@@ -879,7 +881,6 @@ mod tests {
 
     #[test]
     fn a_hyphen_between_operands_is_a_minus_sign() {
-        let toks = |s| -> Vec<Token> { lex(s).unwrap().into_iter().map(|t| t.token).collect() };
         for word in ["pop-3", "x11-0", "80-http", "08-09", "len-x", "1.2-3"] {
             assert_eq!(toks(word), [Token::Ident(word)]);
         }
@@ -1060,7 +1061,7 @@ mod tests {
                 Token::Ipv6("::ffff:1.2.3.4".parse().unwrap()),
             ),
         ] {
-            let toks: Vec<_> = lex(src).unwrap().into_iter().map(|s| s.token).collect();
+            let toks = toks(src);
             let prefix = if src.contains("10.") { 8 } else { 32 };
             assert_eq!(toks, [addr, Token::Slash, Token::Num(prefix)], "{src}");
         }
@@ -1069,12 +1070,10 @@ mod tests {
     #[test]
     fn slash_with_nothing_after_it_lexes() {
         // The parser, not the lexer, reports a missing prefix length (#210).
-        let toks: Vec<_> = lex("10.0.0.0/")
-            .unwrap()
-            .into_iter()
-            .map(|s| s.token)
-            .collect();
-        assert_eq!(toks, [Token::Ipv4([10, 0, 0, 0], 4), Token::Slash]);
+        assert_eq!(
+            toks("10.0.0.0/"),
+            [Token::Ipv4([10, 0, 0, 0], 4), Token::Slash]
+        );
     }
 
     // ── Dotted IPv4 tokens remember how many octets were written (#158) ──────
@@ -1122,9 +1121,6 @@ mod tests {
     #[test]
     fn colon_sensitive_number_lexing_is_unchanged() {
         // The digit-first IPv6 scan now accepts '.', so pin the colon cases.
-        fn toks(s: &str) -> Vec<Token<'_>> {
-            lex(s).unwrap().into_iter().map(|t| t.token).collect()
-        }
         assert_eq!(
             toks("tcp[0:2]"),
             [

@@ -233,6 +233,15 @@ fn unsupported<T>(message: impl Into<String>) -> Result<T> {
     })
 }
 
+/// The error for a primitive that only [`compile_linux_live`] takes. `what` is the
+/// primitive and its verb.
+fn needs_metadata<T>(what: &str) -> Result<T> {
+    unsupported(format!(
+        "{what} Linux socket metadata: \
+         use codegen::compile_linux_live on a live AF_PACKET socket"
+    ))
+}
+
 /// `a` and `b` in one list, appending the shorter to the longer: a chain
 /// accumulates one long list, and copying it at every level was quadratic
 /// (#202). Order is irrelevant: every patch in a list resolves to one target.
@@ -1907,12 +1916,7 @@ impl Codegen {
         self.push(Insn::ldh_abs(match self.link {
             LinkType::LinuxSll => 0,
             _ if self.live => SKF_AD_PKTTYPE,
-            _ => {
-                return unsupported(
-                    "inbound and outbound need Linux socket metadata: \
-                     use codegen::compile_linux_live on a live AF_PACKET socket",
-                )
-            }
+            _ => return needs_metadata("inbound and outbound need"),
         }));
         let outgoing = self.push(Insn::jeq_k(4, 0, 0));
         Ok(if outbound {
@@ -1926,10 +1930,7 @@ impl Codegen {
     /// move with the headers.
     fn emit_ifindex(&mut self, n: u32) -> Result<Patches> {
         if !self.live {
-            return unsupported(
-                "ifindex needs Linux socket metadata: \
-                 use codegen::compile_linux_live on a live AF_PACKET socket",
-            );
+            return needs_metadata("ifindex needs");
         }
         self.push(Insn::ldw_abs(SKF_AD_IFINDEX));
         Ok(self.eq(n).into())
