@@ -45,6 +45,8 @@
 //! [`LinuxInjector`] is the transmit side: a separate, receive-nothing
 //! `AF_PACKET` socket that `send()`s frames out of the interface it is bound to.
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use super::linux_ring::Ring;
@@ -632,9 +634,10 @@ fn iface_index(fd: libc::c_int, name: &str) -> Result<libc::c_int> {
 
 /// List network interfaces by reading /proc/net/dev.
 pub fn list_interfaces() -> Result<Vec<String>> {
-    let content = std::fs::read_to_string("/proc/net/dev")?;
+    let dev = BufReader::new(File::open("/proc/net/dev")?);
     let mut ifaces = Vec::new();
-    for line in content.lines().skip(2) {
+    for line in dev.lines().skip(2) {
+        let line = line?;
         let name = line.split(':').next().unwrap_or("").trim();
         if !name.is_empty() {
             ifaces.push(name.to_owned());
@@ -660,6 +663,17 @@ mod tests {
     // ensuring the Cargo.toml lower bound (0.2.140) stays honest.
 
     use super::*;
+
+    #[test]
+    fn list_interfaces_returns_bare_names() {
+        let names = list_interfaces().unwrap();
+        assert!(names.iter().any(|n| n == "lo"), "{names:?}");
+        // No header lines and no counters.
+        assert!(
+            !names.iter().any(|n| n.contains([' ', '|', ':'])),
+            "{names:?}"
+        );
+    }
 
     #[test]
     fn libc_packet_mreq_fields_accessible() {
