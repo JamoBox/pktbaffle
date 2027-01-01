@@ -713,6 +713,21 @@ fn arithmetic_verdicts_match_libpcap() {
         ("not ether[0] = 0x45",                                              "xxxxxxxxxxx", ".....xx.x.x"),
         ("ether[12:2] = 0x0800",                                             "xxxxxxxxxx.", "..........."),
         ("ether[0] > 0x40",                                                  "...........", "xxxxxxxxxxx"),
+        // `%` (#198), from libpcap 1.10.4.
+        ("ip[0] % 16 = 5",                                                     "xxxxx..x.x.", "xxxxx..x.x."),
+        ("ip[0] % 4 + 1 = 4",                                                  "xxxxx..x.x.", "xxxxx..x.x."),
+        ("ip[2:2] % ip[8] = 40",                                               "xxx........", "xxx........"),
+        ("100 % ip[8] = 36",                                                   "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("len % 4 = 2",                                                        "xxx....xxxx", "...xxx....."),
+        ("ip[(ip[0] % 64) * 4] = 4",                                           "xxxxxxx..x.", "xxxxxxx..x."),
+        ("ip[16:4] % -16 = 0xc0a80101",                                        "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[2:2] % ip[1] = 0",                                                "...........", "..........."),
+        ("not ip[2:2] % ip[1] = 0",                                            "..........x", "..........x"),
+        // libpcap needs `1 *` before a divisor or count that starts with the
+        // wrong number, and gives these verdicts with it.
+        ("ip[8] % ip[0] = 64",                                                 "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[0] / ip[0] = 1",                                                  "xxxxxxxxxx.", "xxxxxxxxxx."),
+        ("ip[8] << ip[32] = 64",                                               ".....xxx...", ".....xxx..."),
     ];
     for (filter, eth, raw) in table {
         for (link, want) in [(LinkType::Ethernet, eth), (LinkType::RawIp, raw)] {
@@ -731,6 +746,32 @@ fn arithmetic_verdicts_match_libpcap() {
                 }
             };
             let got: String = packets.iter().map(run).collect();
+            assert_eq!(got, want, "{filter} on {link:?}");
+        }
+    }
+}
+
+/// `%` on packet fields (#198). Verdicts from libpcap 1.10.4, the same on all
+/// three link types.
+#[test]
+fn modulo_verdicts_match_libpcap() {
+    let packets = [0, 6, 13].map(|tos| {
+        let mut p = tcp(IP_A, IP_B, 1234, 80);
+        p[15] = tos;
+        p
+    });
+    for (filter, want) in [
+        ("ip[1] % 7 = 6", [false, true, true]),
+        ("ip[1] % 3 = 1", [false, false, true]),
+        // No match for a zero divisor, whatever surrounds it.
+        ("100 % ip[1] = 9", [false, false, true]),
+        ("not 100 % ip[1] = 9", [false, true, false]),
+    ] {
+        for link in [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll] {
+            let prog = compile(filter, link, Target::Classic).unwrap();
+            let got = packets
+                .each_ref()
+                .map(|p| pktbaffle::vm::run(prog.instructions(), &reframe(link, p)));
             assert_eq!(got, want, "{filter} on {link:?}");
         }
     }
@@ -2276,18 +2317,16 @@ fn valid_siblings_of_the_malformed_opcodes_still_run() {
     assert!(!vm(&[raw(0x16, 0)], &[])); // RET|A with A = 0: the issue's baseline
 }
 
-/// The 47 opcodes `vm::run` implements, written out by hand from libpcap's
-/// `bpf_filter()` switch (plus ALU XOR, which pktbaffle's codegen emits).
-/// ALU MOD (0x94 / 0x9c, kernel-only) is not implemented by the VM, so it is
-/// invalid here.
+/// The 49 opcodes `vm::run` implements, written out by hand from libpcap's
+/// `bpf_filter()` switch.
 const VALID_OPCODES: &[u16] = &[
     // LD: W/H/B ABS, W/H/B IND, W LEN, W IMM, W MEM
     0x20, 0x28, 0x30, 0x40, 0x48, 0x50, 0x80, 0x00, 0x60,
     // LDX: W IMM, W LEN, W MEM, B MSH
     0x01, 0x81, 0x61, 0xb1, // ST, STX
-    0x02, 0x03, // ALU K/X: add sub mul div or and lsh rsh; NEG (K only); XOR K/X
+    0x02, 0x03, // ALU K/X: add sub mul div or and lsh rsh; NEG (K only); MOD XOR K/X
     0x04, 0x0c, 0x14, 0x1c, 0x24, 0x2c, 0x34, 0x3c, 0x44, 0x4c, 0x54, 0x5c, 0x64, 0x6c, 0x74, 0x7c,
-    0x84, 0xa4, 0xac, // JMP: JA (K only), JEQ/JGT/JGE/JSET K/X
+    0x84, 0x94, 0x9c, 0xa4, 0xac, // JMP: JA (K only), JEQ/JGT/JGE/JSET K/X
     0x05, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d, 0x45, 0x4d, // RET K/A, TAX, TXA
     0x06, 0x16, 0x07, 0x87,
 ];
@@ -2296,7 +2335,7 @@ const VALID_OPCODES: &[u16] = &[
 fn only_exact_cbpf_opcodes_execute_and_disassemble() {
     use pktbaffle::bpf::{Insn, BPF_ACCEPT};
 
-    assert_eq!(VALID_OPCODES.len(), 47);
+    assert_eq!(VALID_OPCODES.len(), 49);
     let pkt = [0u8; 16];
     for code in 0..=u16::MAX {
         let insn = Insn {
@@ -2346,6 +2385,7 @@ fn compiled_programs_contain_only_valid_opcodes() {
         "ip[0] >> 1 & 3 = 2",
         "ip[0] - 1 = 2",
         "ip[8] * 2 / 2 = 64",
+        "ip[8] % 7 = ip[9] % ip[8]",
         "icmp[icmptype] = icmp-echo",
         "ip6 protochain 6",
         "ip protochain 17",
