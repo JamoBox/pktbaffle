@@ -77,6 +77,8 @@ fn protochain() {
         "ip protochain 6",
         "ip6 protochain 58",
         "ip protochain 6 and port 80",
+        "protochain 6",
+        "protochain 6 and not tcp",
         "ip proto 6",
         "ip6 proto 58",
     ]);
@@ -560,10 +562,18 @@ fn dangling_logical_operators_are_errors() {
 // ── Error cases ───────────────────────────────────────────────────────────────
 
 #[test]
-fn empty_filter_is_error() {
-    // An empty string produces no tokens; parse should return an error.
-    let result = compile("", LinkType::Ethernet, Target::Classic);
-    assert!(result.is_err());
+fn only_a_wholly_empty_filter_may_lack_a_primitive() {
+    // As libpcap 1.10.3: blank filters match everything (#168), but an empty
+    // operand or group is a syntax error.
+    for f in ["", "   ", "\t\r\n "] {
+        assert_eq!(
+            pktbaffle::parse(f).unwrap(),
+            pktbaffle::parse("0 = 0").unwrap()
+        );
+    }
+    for f in ["()", "( )", "not", "!", "tcp and ()"] {
+        assert!(pktbaffle::parse(f).is_err(), "{f:?} must be a parse error");
+    }
 }
 
 #[test]
@@ -2410,6 +2420,8 @@ fn protocol_names_are_their_numbers() {
         (r"ip6 proto \udp", "ip6 proto 17"),
         (r"ip protochain \tcp", "ip protochain 6"),
         (r"ip6 protochain \tcp", "ip6 protochain 6"),
+        ("protochain 6", "ip protochain 6 or ip6 protochain 6"),
+        (r"protochain \tcp", "protochain 6"),
         (r"proto \udp", "proto 17"),
         ("proto gre", "proto 47"),
         ("ip proto gre", "ip proto 47"),
@@ -2534,6 +2546,7 @@ fn every_numeric_field_is_bounded() {
         ("ip proto", "IP protocol number", 0xff),
         ("ip6 proto", "IP protocol number", 0xff),
         ("ip protochain", "IP protocol number", 0xff),
+        ("protochain", "IP protocol number", 0xff),
         ("ether proto", "EtherType", 0xffff),
         ("port", "port number", 0xffff),
         ("tcp dst port", "port number", 0xffff),

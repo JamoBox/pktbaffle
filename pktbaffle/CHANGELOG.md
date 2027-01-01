@@ -28,6 +28,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `tcp port ssh`, `portrange 80-https`. They come from a built-in table and not
   the system's services file, so filters compile the same everywhere. As in
   libpcap 1.10.3, `port http` is TCP only and `udp port http` is an error.
+- **`protochain N` without `ip` or `ip6`** (#189), which is
+  `ip protochain N or ip6 protochain N`, as in libpcap.
 - **The 29 `icmp6-*` type constants** (#175), such as `icmp6-echo` and
   `icmp6-neighborsolicit`, can be used wherever a number can.
 - **Keywords for link-layer protocols** (#176), as in libpcap: `stp`, `ipx`,
@@ -66,8 +68,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **An empty or whitespace-only filter matches every packet** (#168), as in
+  libpcap. It was a parse error.
 - **Breaking: `len & 1` is a parse error** (#169, #206), as in libpcap. It was
   read as `len & 1 != 0`.
+- **`ip protochain N` and `ip6 protochain N` follow the headers** (#163), for
+  both targets. They were the same as `ip proto N` and `ip6 proto N`, so they
+  missed a protocol behind an authentication header (AH) or an IPv6 hop-by-hop,
+  routing or destination options header. They look past up to 8 headers. Unlike
+  libpcap 1.10.3, they also find what comes later than the header after an AH,
+  or after a fragment header whose reserved byte is not 0.
 - **`ether[...]` compiles on `LinkType::RawIp` for classic BPF** (#177), counting
   from the start of the IP header, as in libpcap and the eBPF target.
 - **A named offset can be followed directly by a size** (#166).
@@ -478,8 +488,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **IPv6 network prefix filters** — `net 2001:db8::/32` and similar CIDR
   expressions now compile correctly.
-- **`ip protochain` / `ip6 protochain`** — follow extension-header chains to
-  match an inner protocol.
+- **`ip protochain` / `ip6 protochain`** — accepted, but only as `ip proto` /
+  `ip6 proto`: no header chain is followed until #163.
 - **Named protocol keywords after `ip proto` / `ip6 proto`** — e.g.
   `ip proto tcp` in addition to numeric values.
 - **Arithmetic and bitwise operators in byte-access expressions** —

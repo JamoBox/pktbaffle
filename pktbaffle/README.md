@@ -84,7 +84,7 @@ $ cargo run --example dump_filter -- --ebpf "tcp port 80"
 
 ## Filter expression language
 
-The filter language is identical to the one accepted by `tcpdump` and `pcap_compile(3)`. A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped.
+The filter language is identical to the one accepted by `tcpdump` and `pcap_compile(3)`. A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
 
 Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
 
@@ -187,13 +187,19 @@ ip6 proto 47              # The same, IPv6 only
 
 ip proto gre              # A protocol by name
 ip proto \tcp             # A name that is also a keyword takes a backslash
+
+protochain 6              # TCP, also behind extension headers or an AH
+ip protochain 6           # The same, IPv4 only
+ip6 protochain 6          # The same, IPv6 only
 ```
 
-`proto`, `ip proto`, `ip6 proto`, `ip protochain` and `ip6 protochain` take a number or a name. The names are those in Debian's `/etc/protocols`, such as `gre`, `ospf`, `eigrp`, `l2tp` and `ipv6-icmp`, in upper or lower case. They are built in, whereas libpcap reads the file on the host. Any other name is a `ParseError`; as in libpcap, that includes `\icmp6` and `\igrp`.
+`proto`, `ip proto`, `ip6 proto`, `protochain`, `ip protochain` and `ip6 protochain` take a number or a name. The names are those in Debian's `/etc/protocols`, such as `gre`, `ospf`, `eigrp`, `l2tp` and `ipv6-icmp`, in upper or lower case. They are built in, whereas libpcap reads the file on the host. Any other name is a `ParseError`; as in libpcap, that includes `\icmp6` and `\igrp`.
 
-As in libpcap, a name that is also a keyword (`tcp`, `udp`, `icmp`, `ip`, ...) needs a backslash. pktbaffle also accepts these without one after `ip proto`, `ip6 proto` and the `protochain`s (`ip proto tcp`), and `ip`, `ip6`, `arp`, `rarp` and the [link-layer protocols](#link-layer-protocols) after `ether proto` and `iso proto`. That is an extension: libpcap and tcpdump report a syntax error, so write the backslash in filters you share with them. A backslash also needs quoting in most shells and in Rust strings: `r"ip proto \tcp"`.
+As in libpcap, a name that is also a keyword (`tcp`, `udp`, `icmp`, `ip`, ...) needs a backslash. pktbaffle also accepts these without one after `ip proto`, `ip6 proto`, `ip protochain` and `ip6 protochain` (`ip proto tcp`), and `ip`, `ip6`, `arp`, `rarp` and the [link-layer protocols](#link-layer-protocols) after `ether proto` and `iso proto`. That is an extension: libpcap and tcpdump report a syntax error, so write the backslash in filters you share with them. A backslash also needs quoting in most shells and in Rust strings: `r"ip proto \tcp"`.
 
 `tcp`, `udp`, `sctp`, `ah`, `esp`, `pim` and `proto N` match IPv4 and IPv6, as in libpcap; `icmp`, `igmp`, `vrrp` and `carp` are IPv4-only. On IPv6 the protocol is the header's next-header field or, if that is a fragment header, the next header inside it.
+
+`protochain N` compares N with the protocol in the IP header and then in each header after it, as far as it can follow them: authentication headers (AH) and, on IPv6, the hop-by-hop, routing, fragment and destination options headers. So `ip6 protochain 6` matches TCP behind any of these, and `ip6 protochain 44` any packet with a fragment header. It looks past up to 8 headers; with more, a later protocol is not found, so `not protochain 6` accepts TCP behind 9 headers. libpcap has no such limit, but it uses a loop, which the Linux kernel does not accept in a socket filter. Each walk adds about 75 instructions for IPv4 and 165 for IPv6 to a classic program.
 
 ### Direction qualifiers
 
@@ -772,7 +778,7 @@ cbpf.matches_with_len(&raw_frame[..60], 1500);
 
 ## Parsing only
 
-Call `pktbaffle::parse` to turn a filter string into an AST (`ast::Expr`) without generating any bytecode. Useful for validating expressions, linting, or building your own code generator:
+Call `pktbaffle::parse` to turn a filter string into an AST (`ast::Expr`) without generating any bytecode. Useful for validating expressions, linting, or building your own code generator. An empty filter gives the same AST as `0 = 0`, which is always true.
 
 ```rust
 let expr = pktbaffle::parse("host 10.0.0.1 and tcp port 22")?;
@@ -877,7 +883,7 @@ If the wrong link type is used, field offsets will be wrong and the filter will 
 - **Byte-access arithmetic** — `%` with a packet field or `len` is a `CodegenError`, unlike in libpcap.
 - **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](#packet-direction).
 - **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets), LLC types (`llc rr`), DECnet addresses (`decnet host 10.1`), IS-IS PDU types (`isis proto N`, `l1`, `iih`, ...) and `gateway` are a `ParseError`. So is any other libpcap keyword not in this document, such as `length`, `wlan`, `fddi`, `ppp` and those for ATM, SS7 and 802.11 fields.
-- **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does.
+- **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does. `protochain N` looks past up to 8 headers.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).
 
 ---

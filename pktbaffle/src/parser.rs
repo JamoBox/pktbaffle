@@ -6,6 +6,7 @@
 //! right: `a or b and c` is `(a or b) and c`.
 //!
 //! ```text
+//! filter    ::= expr?                                  // empty = match all
 //! expr      ::= not_expr (('and' | 'or')? not_expr)*   // juxtaposition = AND
 //! not_expr  ::= ('not' | '!')* atom
 //! atom      ::= '(' expr ')' | qualifier id | id | relation | primitive
@@ -22,8 +23,8 @@
 //!
 //! A `name` is a word that is no keyword, or any word after a `\`. `port` and
 //! `portrange` take service names, `proto` and `protochain` protocol names.
-//! `ether proto`, `iso proto`, `ip proto`, `ip6 proto` and the `protochain`s also
-//! take a keyword without the `\`, which libpcap does not.
+//! `ether proto`, `iso proto`, `ip proto`, `ip6 proto`, `ip protochain` and
+//! `ip6 protochain` also take a keyword without the `\`, which libpcap does not.
 
 use std::net::IpAddr;
 
@@ -32,7 +33,8 @@ use crate::error::{Error, Result};
 use crate::lexer::{Spanned, Token};
 use crate::services;
 
-/// Parse a slice of [`Spanned`] tokens into a filter expression tree.
+/// Parse a slice of [`Spanned`] tokens into a filter expression tree. No tokens
+/// give one that is always true.
 ///
 /// This is the low-level entry point. Most callers should use
 /// [`pktbaffle::parse`][crate::parse], which handles lexing automatically.
@@ -51,6 +53,16 @@ use crate::services;
 /// println!("{expr:#?}");
 /// ```
 pub fn parse(tokens: &[Spanned]) -> Result<Expr> {
+    if tokens.is_empty() {
+        // libpcap's `prog: null` accepts every packet (#168). So does `0 = 0`,
+        // which codegen folds away.
+        let zero = Arith(vec![ArithTerm::Const(0)]);
+        return Ok(Expr::Primitive(Primitive::Relation(Relation {
+            left: zero.clone(),
+            op: CmpOp::Eq,
+            right: zero,
+        })));
+    }
     let mut p = Parser {
         tokens,
         pos: 0,
@@ -228,6 +240,8 @@ enum IdKind {
     EtherProto,
     IsoProto,
     AnyIpProto,
+    /// `protochain`, for IPv4 and IPv6.
+    AnyIpProtoChain,
     /// `ip proto`, `ip6 protochain`, ...: what the number builds.
     IpProto(fn(u8) -> Primitive),
 }
@@ -482,6 +496,7 @@ impl Parser<'_> {
                     | Token::Igmp
                     | Token::Sctp
                     | Token::Proto
+                    | Token::Protochain
                     | Token::Ah
                     | Token::Esp
                     | Token::Pim
@@ -545,6 +560,7 @@ impl Parser<'_> {
         let number = match (self.cur_tok(), self.peek_tok(1)) {
             _ if ether => None,
             (Some(Token::Proto), _) => Some((1, IdKind::AnyIpProto)),
+            (Some(Token::Protochain), _) => Some((1, IdKind::AnyIpProtoChain)),
             (Some(Token::LinkProto(name)), Some(Token::Proto)) if name == "iso" => {
                 Some((2, IdKind::IsoProto))
             }
@@ -660,6 +676,12 @@ impl Parser<'_> {
             IdKind::IsoProto => Primitive::IsoProto(self.parse_iso_proto()?),
             // No keywords: libpcap rejects `proto tcp`.
             IdKind::AnyIpProto => Primitive::AnyIpProto(self.parse_proto_id()?),
+            IdKind::AnyIpProtoChain => {
+                let n = self.parse_proto_id()?;
+                let [v4, v6] = [Primitive::IpProtoChain(n), Primitive::Ip6ProtoChain(n)]
+                    .map(|p| Box::new(Expr::Primitive(p)));
+                return Ok(Expr::Or(v4, v6));
+            }
             IdKind::IpProto(primitive) => primitive(self.parse_proto_num()?),
         };
         let v6 = match prim {

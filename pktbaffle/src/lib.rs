@@ -220,6 +220,8 @@ impl Program {
 
 /// Parse and compile a filter expression into a [`Program`].
 ///
+/// As in libpcap, a filter that is empty or only whitespace matches every packet.
+///
 /// # Errors
 ///
 /// Returns [`Error::LexError`] for unrecognised characters,
@@ -244,6 +246,9 @@ pub fn compile(filter: &str, link: LinkType, target: Target) -> Result<Program> 
 ///
 /// Useful for inspecting or transforming the filter tree before compilation,
 /// or for validating syntax without committing to a [`Target`] or [`LinkType`].
+///
+/// An empty or whitespace-only filter, which matches every packet, parses to the
+/// same tree as `0 = 0`.
 ///
 /// # Errors
 ///
