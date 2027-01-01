@@ -177,12 +177,12 @@ fn to_le_bytes_length_matches_instruction_count() {
 
 // ── Capabilities ──────────────────────────────────────────────────────────────
 
-/// The README's table of filters that need CAP_PERFMON to load is right (#216).
+/// The table in `docs/usage.md` of filters that need CAP_PERFMON to load is right (#216).
 /// The verifier (checked on Linux 6.18) wants it for two instructions: adding a
 /// register to a packet pointer, and subtracting one packet pointer from another.
 #[test]
-fn readme_cap_perfmon_table_is_right() {
-    let rows = include_str!("../README.md")
+fn cap_perfmon_table_is_right() {
+    let rows = include_str!("../docs/usage.md")
         .lines()
         .skip_while(|l| *l != "| Filters | `CAP_PERFMON` | Examples |")
         .skip(2)

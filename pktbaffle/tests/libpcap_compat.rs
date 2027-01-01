@@ -27,8 +27,8 @@
 //!
 //! # Differences from libpcap
 //!
-//! Listed in the README, under "Differences from libpcap".
-//! `readme_lists_real_differences` in `tests/readme_examples.rs` checks the
+//! Listed in `docs/libpcap-differences.md`.
+//! `listed_differences_are_real` in `tests/docs_examples.rs` checks the
 //! filters there, so a change to one of them has to update the list.
 
 #[cfg(feature = "vm")]
@@ -234,7 +234,7 @@ fn llc_and_isis_type_program_lengths() {
 
 /// All but the Geneve ones, DECnet addresses out of range, and `mpls and llc`,
 /// which compiles but never matches, are errors in libpcap 1.10.3 too; the
-/// README lists those differences (#176).
+/// docs list those differences (#176).
 #[test]
 fn link_protocol_keywords_rejected() {
     for (filter, why) in [

@@ -59,6 +59,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it was left out of the data and of saved files. As in libpcap, it now counts
   towards the snaplen and `orig_len()`. Code that relied on received frames being
   untagged now finds the EtherType 4 bytes further on.
+- **Docs: the README covers the essentials**, and the details moved to `docs/`.
 
 ## [0.5.0] - 2026-12-27
 
