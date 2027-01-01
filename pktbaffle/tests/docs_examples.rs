@@ -1,14 +1,12 @@
-//! Every filter in the README's filter-language code blocks must compile.
+//! The README and `docs/` must show filters that compile and real output.
 
 use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
 #[test]
-fn readme_filter_examples_compile() {
+fn filter_examples_compile() {
     let mut lines = include_str!("../README.md")
         .lines()
-        .skip_while(|l| *l != "## Filter expression language")
-        .skip(1)
-        .take_while(|l| !l.starts_with("## "));
+        .chain(include_str!("../docs/filter-syntax.md").lines());
     let (mut count, mut failed) = (0, Vec::new());
     // Only `ip broadcast` needs it.
     let netmask = [255, 255, 255, 0].into();
@@ -31,28 +29,23 @@ fn readme_filter_examples_compile() {
         }
     }
     // Guards against the extraction silently finding nothing.
-    assert!(count > 100, "only {count} README filters found");
+    assert!(count > 100, "only {count} filters found");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// The README's listings (`tcp port 80` and `tcp and port 80` are one program)
-/// and its AST are what the crate prints (#214).
+/// The listing and the AST in `docs/usage.md` are what the crate prints (#214).
 #[test]
-fn readme_output_samples_are_real() {
-    let readme = include_str!("../README.md").replace("\r\n", "\n");
-    let listing = |f| {
-        let prog = compile(f, LinkType::Ethernet, Target::Classic).unwrap();
-        prog.as_classic().unwrap().to_string()
-    };
-    let full = listing("tcp port 80");
-    assert_eq!(full, listing("tcp and port 80"));
-    assert!(readme.contains(full.trim_end()), "{full}");
+fn output_samples_are_real() {
+    let usage = include_str!("../docs/usage.md").replace("\r\n", "\n");
+    let prog = compile("tcp port 80", LinkType::Ethernet, Target::Classic).unwrap();
+    let full = prog.as_classic().unwrap().to_string();
+    assert!(usage.contains(full.trim_end()), "{full}");
     let count = format!("({} instructions)  target=Classic", full.lines().count());
-    assert!(readme.contains(&count), "{count}");
-    for line in readme.lines().filter(|l| l.starts_with("(0")) {
+    assert!(usage.contains(&count), "{count}");
+    for line in usage.lines().filter(|l| l.starts_with("(0")) {
         assert!(full.lines().any(|l| l == line), "{line}");
     }
 
     let ast = pktbaffle::parse("host 10.0.0.1 and tcp port 22").unwrap();
-    assert!(readme.contains(&format!("```\n{ast:#?}\n```")), "{ast:#?}");
+    assert!(usage.contains(&format!("```\n{ast:#?}\n```")), "{ast:#?}");
 }

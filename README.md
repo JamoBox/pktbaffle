@@ -24,13 +24,13 @@ use pktbaffle::{compile, codegen::LinkType, Target};
 let prog = compile("tcp port 443", LinkType::Ethernet, Target::Classic)?;
 ```
 
-See [pktbaffle/README.md](pktbaffle/README.md) for the full filter expression reference.
+See the [README](pktbaffle/README.md) to get started, and the [filter expression language](pktbaffle/docs/filter-syntax.md) for the full reference.
 
 ---
 
 ## pkttap
 
-Wraps platform-specific live capture (Linux AF_PACKET, macOS /dev/bpf, Windows Npcap) and pcap/pcapng file I/O behind a unified API, using pktbaffle to compile filter expressions. Packets are yielded as borrowed views with no per-packet allocation; on Linux, `.ring(RingConfig::new())` opts into a `TPACKET_V3` mmap ring that drops the per-packet syscall and kernel copy as well. `Injector` sends raw frames the other way, for replay and test tooling.
+Captures from live interfaces (Linux AF_PACKET, macOS /dev/bpf, Windows Npcap), reads and writes pcap/pcapng files, and sends raw frames, behind one API that uses pktbaffle for its filters.
 
 ```toml
 [dependencies]
@@ -51,10 +51,10 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
-See [pkttap/README.md](pkttap/README.md) for full documentation.
+See the [README](pkttap/README.md) for more, including links to the full documentation.
 
 ---
 
 ## License
 
-Licensed under the [MIT license](LICENSE-MIT).
+Licensed under the [MIT license](LICENSE.md).

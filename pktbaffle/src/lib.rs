@@ -53,6 +53,10 @@
 //! | `len <= 64` | Packets ≤ 64 bytes |
 //! | `tcp[13] & 0x02 != 0` | TCP SYN flag (raw byte access) |
 //!
+//! The [filter reference] covers every primitive, operator and named constant.
+//!
+//! [filter reference]: https://github.com/JamoBox/pktbaffle/blob/main/pktbaffle/docs/filter-syntax.md
+//!
 //! # Compilation pipeline
 //!
 //! Calling [`compile`] runs the following stages in sequence:

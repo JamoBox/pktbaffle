@@ -99,6 +99,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   spanning tree; it was compared with the type/length field, which is a length
   there. 0xe0 (IPX), 0x809b (AppleTalk) and 0x80f3 (AARP) are also looked for in
   a SNAP header.
+- **Docs: the README covers the essentials**, and the details moved to
+  `docs/filter-syntax.md` and `docs/usage.md`.
 
 ## [0.3.0] - 2026-12-27
 
