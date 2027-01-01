@@ -1,5 +1,5 @@
-//! Filters on live Linux sockets that need packet metadata: `vlan`, `inbound`
-//! and `outbound` (issues #143 and #178).
+//! Filters on live Linux sockets that need packet metadata: `vlan`, `inbound`,
+//! `outbound` and `ifindex` (issues #143, #178 and #307).
 //!
 //! A tagged frame sent on `lo` is captured twice: as sent, with the tag in the
 //! data, and as received, after the kernel moved the tag to the metadata. Both
@@ -82,6 +82,10 @@ fn filters_match_sent_and_received_frames() {
         ("outbound and udp", [0, 0, 1]),
         ("vlan 100 and inbound", [1, 0, 0]),
         ("not (outbound or vlan)", [0, 0, 1]),
+        // `lo` is always interface 1.
+        ("ifindex 1", [2, 2, 2]),
+        ("not ifindex 1", [0, 0, 0]),
+        ("ifindex 2 or vlan 100", [2, 0, 0]),
     ] {
         for ring in [None, Some(ring())] {
             let mmap = ring.is_some();

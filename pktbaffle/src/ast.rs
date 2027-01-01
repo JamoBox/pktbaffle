@@ -300,6 +300,10 @@ pub enum Primitive {
     Inbound,
     /// Sent by this host: `outbound`. As [`Inbound`](Self::Inbound).
     Outbound,
+    /// Seen on the network interface with this index: `ifindex 2`. It is only in
+    /// the metadata of a Linux socket, for every link type, so only
+    /// [`compile_linux_live`](crate::codegen::compile_linux_live) takes it.
+    Ifindex(u32),
     /// Comparison of two arithmetic expressions: `tcp[13] & 2 != 0`.
     Relation(Relation),
 }

@@ -156,6 +156,9 @@ pub(crate) const BPF_MEMWORDS: u32 = 16;
 /// `SKF_AD_OFF + SKF_AD_PKTTYPE`: a load here gives the `PACKET_*` type of the
 /// packet, which Linux keeps in its metadata.
 pub(crate) const SKF_AD_PKTTYPE: u32 = 0xffff_f000 + 4;
+/// `SKF_AD_OFF + SKF_AD_IFINDEX`: a load here gives the index of the interface
+/// the packet was seen on.
+pub(crate) const SKF_AD_IFINDEX: u32 = 0xffff_f000 + 8;
 /// `SKF_AD_OFF + SKF_AD_VLAN_TAG`: a load here gives the VLAN tag that Linux
 /// moved from the packet to its metadata.
 pub(crate) const SKF_AD_VLAN_TAG: u32 = 0xffff_f000 + 44;
@@ -456,6 +459,7 @@ fn fmt_insn(f: &mut std::fmt::Formatter<'_>, insn: &Insn, pc: Option<usize>) -> 
             match mode {
                 // `tcpdump -d` has these names too.
                 BPF_ABS if k == SKF_AD_PKTTYPE => write!(f, "{:<8} [type]", mnem),
+                BPF_ABS if k == SKF_AD_IFINDEX => write!(f, "{:<8} [ifidx]", mnem),
                 BPF_ABS if k == SKF_AD_VLAN_TAG => write!(f, "{:<8} [vlan_tci]", mnem),
                 BPF_ABS if k == SKF_AD_VLAN_TAG_PRESENT => write!(f, "{:<8} [vlanp]", mnem),
                 BPF_ABS => write!(f, "{:<8} [{}]", mnem, k),

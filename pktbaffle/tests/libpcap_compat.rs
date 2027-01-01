@@ -788,6 +788,71 @@ fn inbound_and_outbound_compile_where_the_direction_is_known() {
     }
 }
 
+/// Syntax errors in libpcap 1.10.5 too (#307).
+#[test]
+fn numbers_in_parentheses_byte_and_ifindex_take_no_more_than_in_libpcap() {
+    for filter in [
+        "vlan (5 or 6)",
+        "vlan (ip)",
+        "vlan ()",
+        "vlan (5",
+        "vlan ((5)",
+        "vlan (-5)",
+        "vlan (not 5)",
+        "vlan (2+3)",
+        "vlan (5) 6",
+        "vlan (4096)",
+        "mpls (1048576)",
+        "pppoes (65536)",
+        "less (5)",
+        "length 5",
+        "length[0] = 1",
+        "byte",
+        "byte 0",
+        "byte 0 != 1",
+        "byte 0 >= 1",
+        "byte 0 <= 1",
+        "byte 0 ^ 1",
+        "byte (0) = 1",
+        "byte 0 = (1)",
+        "byte 0 = 1 + 1",
+        "byte 0 & 1 != 0",
+        "byte -1 = 0",
+        "byte 0 = 1 or 2",
+        "ether byte 0 = 1",
+        "ifindex",
+        "ifindex (1)",
+        "ifindex > 1",
+        "ifindex 1 or 2",
+    ] {
+        assert!(pktbaffle::parse(filter).is_err(), "{filter}");
+    }
+}
+
+/// As in libpcap, only for a live Linux socket, whatever the link type (#307).
+#[test]
+fn ifindex_compiles_for_a_live_linux_socket_only() {
+    let links = [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll];
+    let live = |filter: &str, link| {
+        let expr = pktbaffle::parse(filter).unwrap();
+        pktbaffle::codegen::compile_linux_live(&expr, link).map(|p| p.to_string())
+    };
+    for link in links {
+        for target in [Target::Classic, Target::Extended] {
+            let e = compile("ip and ifindex 1", link, target).unwrap_err();
+            assert!(e.to_string().contains("compile_linux_live"), "{e}");
+        }
+        let prog = live("ifindex 1", link).unwrap();
+        assert!(
+            prog.starts_with("(000) ld       [ifidx]\n(001) jeq      #0x1 "),
+            "{prog}"
+        );
+    }
+    let either = live("ifindex 1 or ifindex 2", LinkType::Ethernet).unwrap();
+    assert_eq!(either.matches("[ifidx]").count(), 1, "{either}");
+    live("ifindex 1 and ifindex 2", LinkType::Ethernet).unwrap_err();
+}
+
 /// A live filter is rejected only if it cannot match with the first tag in the
 /// metadata, nor with it in the data.
 #[test]

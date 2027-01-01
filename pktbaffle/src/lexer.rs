@@ -69,6 +69,10 @@ pub enum Token {
     Inbound,
     Outbound,
 
+    // ── other primitives on a number ─────────────────────────────────────────
+    Byte,
+    Ifindex,
+
     // ── length keyword ────────────────────────────────────────────────────────
     Len,
 
@@ -555,8 +559,10 @@ fn keyword_or_ident(s: &str) -> Token {
         // Direction
         "inbound" => Token::Inbound,
         "outbound" => Token::Outbound,
+        "byte" => Token::Byte,
+        "ifindex" => Token::Ifindex,
         // Length
-        "len" => Token::Len,
+        "len" | "length" => Token::Len,
         // Net mask
         "mask" => Token::Mask,
         // Gateway

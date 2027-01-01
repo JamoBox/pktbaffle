@@ -17,6 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`CaptureBuilder::netmask` and `FanoutGroup::netmask`**
   ([#159](https://github.com/JamoBox/pktbaffle/issues/159)) give the IPv4 netmask
   that `ip broadcast` in a filter string needs, as in libpcap.
+- **`ifindex N` in the filter string of a live capture on Linux**
+  ([#307](https://github.com/JamoBox/pktbaffle/issues/307)), as in libpcap.
 
 ### Changed
 

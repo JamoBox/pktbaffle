@@ -23,7 +23,7 @@ How to use the library. For the filters themselves, see [Filter expression langu
 
 Produces a `bpf::Program` — the original Berkeley Packet Filter format. This is the format required by:
 
-- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`; a filter with `vlan`, `inbound` or `outbound` needs [`compile_linux_live`](filter-syntax.md#vlan-and-mpls))
+- Linux `SO_ATTACH_FILTER` (raw sockets, `AF_PACKET`; a filter with `vlan`, `inbound`, `outbound` or `ifindex` needs [`compile_linux_live`](filter-syntax.md#vlan-and-mpls))
 - macOS `/dev/bpf*` via `BIOCSETF`
 - Windows Npcap via `pcap_setfilter`
 - All `pcap_compile`-compatible APIs
@@ -124,6 +124,7 @@ Not every primitive exists for every link type. These are a `CodegenError` where
 | `vlan`, `mpls` | ✓ | | |
 | `llc`, `llc rr`, ... | ✓ | | |
 | `inbound`, `outbound` ([elsewhere live only](filter-syntax.md#packet-direction)) | | | ✓ |
+| `ifindex` ([live only](filter-syntax.md#network-interface)) | | | |
 
 The 20-byte SLL2 header (`DLT_LINUX_SLL2`), which newer versions of `tcpdump` write for `-i any` by default, is not supported.
 

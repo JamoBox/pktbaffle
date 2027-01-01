@@ -61,6 +61,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   address out of range is an error.
 - **`ppp`, `slip`, `fddi`, `tr` and `wlan`** (#197) are other words for `ether`,
   like `link`: `ppp[0] = 1`, `wlan host 00:11:22:33:44:55`.
+- **`vlan (5)`, `mpls (5)`, `pppoes (5)`, `length` and `byte 0 = 1`** (#307), as
+  in libpcap. `length` is another word for `len`, and `byte N op M` tests
+  `ether[N]` with `=`, `<`, `>`, `&` or `|`. Unlike in libpcap 1.10.5, which
+  forgets to read the byte, `&` and `|` work.
+- **`ifindex N`** (#307), the index of the network interface, and
+  `ast::Primitive::Ifindex`. As it is in the metadata of a Linux socket, only
+  `codegen::compile_linux_live` takes it.
 - **`ebpf::Insn::sub64_reg`**, next to `add64_reg`.
 
 ### Changed

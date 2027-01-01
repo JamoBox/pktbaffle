@@ -31,11 +31,8 @@ Do not use these in filters you share with `tcpdump`.
 | `decnet net 10.1/16` | An error. libpcap ignores the `/16` | Deliberate |
 | `portrange 80-90-100`, `portrange 80-90x` | An error. libpcap ignores what follows the second number | Deliberate |
 | `inbound`, `outbound` | On Ethernet and raw IP they need `codegen::compile_linux_live`, as only a live Linux socket knows the direction. libpcap compiles them for any handle on Linux. See [Packet direction](filter-syntax.md#packet-direction) | Deliberate |
+| `ifindex 1` | Needs `codegen::compile_linux_live`, for every link type, as only a live Linux socket knows the interface. libpcap compiles it for any handle on Linux except a capture file. See [Network interface](filter-syntax.md#network-interface) | Deliberate |
 | `geneve`, `geneve 100` | `udp dst port 6081` matches the outer packets ([#196](https://github.com/JamoBox/pktbaffle/issues/196)) | Gap |
-| `vlan (5)`, `mpls (5)`, `pppoes (5)` | Leave out the parentheses | Gap |
-| `length > 64` | `len > 64` | Gap |
-| `byte 0 = 1` | `ether[0] = 1` | Gap |
-| `ifindex 1` | Capture on that interface | Gap |
 
 Also:
 
@@ -52,6 +49,8 @@ Also:
 | `protochain` past an AH, or a fragment header whose reserved byte is not 0, and then another header | Finds the protocol | Reads the header after it from the wrong place. A protocol directly after the AH or fragment header is found | Deliberate |
 | `portrange 80-0x5a` | `portrange 80-90` | `portrange 0-80`: it reads the second number only up to the `x` | Deliberate |
 | `isis`, `esis`, `clnp`, `iso proto N`, `isis proto N` and the IS-IS types (`l1`, `l2`, `iih`, `lsp`, `snp`, `csnp`, `psnp`) on `LinkType::LinuxSll` | Match | Never match: reads the wrong byte | Deliberate |
+| `byte 0 & 1`, `byte 0 \| 1` | Test byte 0 of the frame | Never reads the byte: tests whatever value the filter loaded last | Deliberate |
+| `pppoes and ifindex 1` | Reads the interface index | Reads another field | Deliberate |
 | `pppoes and inbound`, `pppoes and outbound` on `LinkType::LinuxSll` | Reads the direction from the cooked header | Reads another field | Deliberate |
 | `host 10.0.0.1 or ip host (10.0.0.1 or 10.0.0.2)` | Matches packets from 10.0.0.2 | Misses them: its optimiser drops that check (`tcpdump -O` matches them) | Deliberate |
 | `0 % ip[1] = 0` | Matches IPv4 packets where `ip[1]` is not 0 | Matches every packet: its optimiser drops the checks (`tcpdump -O` agrees with pktbaffle) | Deliberate |
