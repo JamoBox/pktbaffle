@@ -51,7 +51,7 @@ pub enum Token {
 
     // ── protocols of the link-layer header ───────────────────────────────────
     /// `stp`, `ipx`, `isis`, ...: one keyword for each protocol that is neither
-    /// IP nor ARP.
+    /// IP nor ARP, and `l1`, `csnp`, ... for the kinds of IS-IS packets.
     LinkProto(String),
     Llc,
 
@@ -116,6 +116,9 @@ pub enum Token {
     /// written (2-4): libpcap's mask for an un-prefixed `host`/`net` is 8 bits
     /// per octet written.
     Ipv4([u8; 4], u8),
+    /// Two numbers with a dot that are no short IPv4 address, because one is
+    /// over 255: `10.1023` can be a DECnet address.
+    Dotted(u16, u16),
     Ipv6(std::net::Ipv6Addr),
     Mac([u8; 6]),
     /// A word that is no keyword, or any word written with a `\` before it.
@@ -421,7 +424,12 @@ fn parse_numlike(raw: &str, offset: usize) -> Result<Token> {
     // IPv4 (contains a dot): up to four decimal octets, leading zeros allowed
     // (`010` is 10, as in libpcap). Fewer than four are zero-padded; the token
     // keeps how many were written, which sets the mask of a bare `host`/`net`.
-    if raw.contains('.') {
+    if let Some((area, node)) = raw.split_once('.') {
+        if let (Ok(area), Ok(node)) = (area.parse(), node.parse()) {
+            if area > 255 || node > 255 {
+                return Ok(Token::Dotted(area, node));
+            }
+        }
         let mut octets = [0u8; 4];
         let mut parts = 0;
         for (i, p) in raw.split('.').enumerate() {
@@ -510,7 +518,7 @@ fn keyword_or_ident(s: &str) -> Token {
         "net" => Token::Net,
         "port" => Token::Port,
         "portrange" => Token::PortRange,
-        "ether" | "link" => Token::Ether,
+        "ether" | "link" | "ppp" | "slip" | "fddi" | "tr" | "wlan" => Token::Ether,
         "broadcast" => Token::Broadcast,
         "multicast" => Token::Multicast,
         "ip" => Token::Ip,
@@ -534,9 +542,8 @@ fn keyword_or_ident(s: &str) -> Token {
         "vrrp" | "carp" => Token::Vrrp,
         // Protocols of the link-layer header
         "aarp" | "atalk" | "clnp" | "decnet" | "es-is" | "esis" | "ipx" | "is-is" | "isis"
-        | "iso" | "lat" | "mopdl" | "moprc" | "netbeui" | "sca" | "stp" => {
-            Token::LinkProto(s.to_string())
-        }
+        | "iso" | "lat" | "mopdl" | "moprc" | "netbeui" | "sca" | "stp" | "l1" | "l2" | "iih"
+        | "lsp" | "snp" | "csnp" | "psnp" => Token::LinkProto(s.to_string()),
         "llc" => Token::Llc,
         // Encapsulation
         "vlan" => Token::Vlan,
