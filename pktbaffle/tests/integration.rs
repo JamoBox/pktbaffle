@@ -274,9 +274,8 @@ fn and_or_equal_precedence_left_assoc() {
             "arp or tcp and udp or icmp",
             "((arp or tcp) and udp) or icmp",
         ),
-        // A protocol name belongs to the qualifier after it (#136). libpcap
-        // 1.10.3 groups this the same way, then rejects `udp host`.
-        ("tcp or udp host 10.0.0.1", "tcp or (udp host 10.0.0.1)"),
+        // A protocol name belongs to the qualifier after it (#136).
+        ("tcp or ip host 10.0.0.1", "tcp or (ip host 10.0.0.1)"),
         // `not` still binds tighter than both.
         ("not tcp or udp and icmp", "((not tcp) or udp) and icmp"),
         ("tcp or not udp and icmp", "(tcp or (not udp)) and icmp"),
@@ -369,6 +368,55 @@ fn operands_need_an_operator_between_them() {
         "tcp and !udp",
         "tcp && not port 80",
         "net 10.0.0.0 mask 255.0.0.0",
+    ] {
+        ast(f);
+    }
+}
+
+/// A protocol only goes before an address or port it fits (#179). libpcap 1.10.3
+/// rejects the first list ("'tcp' modifier applied to host", "illegal qualifier
+/// of 'port'") and accepts the second.
+#[test]
+fn protocol_has_to_fit_what_it_qualifies() {
+    for (f, want) in [
+        ("tcp host 10.0.0.1", "'tcp' cannot qualify an address"),
+        ("tcp src 10.0.0.1", "'tcp' cannot qualify an address"),
+        ("tcp host ::1", "'tcp' cannot qualify an address"),
+        ("udp net 10.0.0.0/8", "'udp' cannot qualify an address"),
+        ("udp net ::/0", "'udp' cannot qualify an address"),
+        (
+            "sctp dst (10.0.0.1 or ::1)",
+            "'sctp' cannot qualify an address",
+        ),
+        ("icmp host 10.0.0.1", "'icmp' cannot qualify an address"),
+        ("icmp6 host ::1", "'icmp6' cannot qualify an address"),
+        ("ah src host 10.0.0.1", "'ah' cannot qualify an address"),
+        ("ip port 80", "'ip' cannot qualify a port"),
+        ("ip6 src port 80", "'ip6' cannot qualify a port"),
+        ("arp port 80", "'arp' cannot qualify a port"),
+        ("icmp port 80", "'icmp' cannot qualify a port"),
+        ("ip portrange 1-5", "'ip' cannot qualify a port"),
+    ] {
+        for (before, offset) in [("", 0), ("arp or not ", 11)] {
+            let err = pktbaffle::parse(&format!("{before}{f}"))
+                .expect_err(f)
+                .to_string();
+            assert!(
+                err.contains(want) && err.ends_with(&format!("at offset {offset}")),
+                "{f:?}: {err}"
+            );
+        }
+    }
+    for f in [
+        "tcp and host 10.0.0.1",
+        "ip and port 80",
+        "ip net 10.0.0.0/8",
+        "ip6 net ::/0",
+        "arp host 10.0.0.1",
+        "rarp src 10.0.0.1",
+        "tcp port 80",
+        "udp dst portrange 1-5",
+        "sctp src port 80",
     ] {
         ast(f);
     }

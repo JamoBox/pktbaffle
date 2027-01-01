@@ -261,7 +261,7 @@ Both word and symbol forms are accepted:
 | `or`  | `\|\|` | Either side must match |
 | `not` | `!`    | Negation |
 
-As in libpcap, two primitives need an `and` or `or` between them: `tcp !udp`, `host 10.0.0.1 port 80` and `net 10.0.0.0 255.0.0.0` (where `mask` is missing) are a `ParseError`. Only the words of one primitive go without, as in `tcp dst port 80`. Unlike libpcap, pktbaffle also accepts a transport protocol before an address (`tcp host 10.0.0.1`) and `ip` or `ip6` before a port (`ip port 80`), which mean `tcp and host 10.0.0.1` and `ip and port 80`.
+As in libpcap, two primitives need an `and` or `or` between them: `tcp !udp`, `host 10.0.0.1 port 80` and `net 10.0.0.0 255.0.0.0` (where `mask` is missing) are a `ParseError`. Only the words of one primitive go without, as in `tcp dst port 80`. Only `ip`, `ip6`, `arp` and `rarp` go before an IP address that way, and only `tcp`, `udp` and `sctp` before a port: `tcp host 10.0.0.1` and `ip port 80` are errors, for which you can write `tcp and host 10.0.0.1` and `ip and port 80`.
 
 **Precedence:** `not` binds tightest. `and` and `or` have *equal* precedence and associate left to right, exactly
 as in libpcap/tcpdump (see pcap-filter(7)). So `a or b and c` is `(a or b) and c`,

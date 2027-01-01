@@ -326,13 +326,18 @@ impl Parser<'_> {
 
     /// The current token as the filter spells it.
     fn cur_text(&self) -> &str {
+        self.text(self.pos)
+    }
+
+    /// The token at `pos` as the filter spells it.
+    fn text(&self, pos: usize) -> &str {
         let offset = |pos| {
             self.tokens
                 .get(pos)
                 .map_or(self.src.len(), |t: &Spanned| t.offset)
         };
         // Only whitespace separates tokens.
-        self.src[offset(self.pos)..offset(self.pos + 1)].trim_end()
+        self.src[offset(pos)..offset(pos + 1)].trim_end()
     }
 
     // ── expression levels ────────────────────────────────────────────────────
@@ -367,8 +372,10 @@ impl Parser<'_> {
         loop {
             // One operand: `not* ('(' | primitive | id | qualifier not* ('(' | id))`.
             let mut nots = self.eat_nots();
+            let qualifier = self.pos;
             let qualified = match self.parse_qualifier()? {
                 Some(qual) => {
+                    self.check_proto(qualifier, &qual)?;
                     self.qual = Some(qual);
                     nots += self.eat_nots();
                     true
@@ -628,6 +635,39 @@ impl Parser<'_> {
         Ok(Some(Qualifier { proto, dir, kind }))
     }
 
+    /// Fail if the protocol in `qual`, which starts at `start`, does not go with
+    /// its type, as in libpcap ("'tcp' modifier applied to host"): `tcp host A`
+    /// is not `tcp and host A` (#179).
+    fn check_proto(&self, start: usize, qual: &Qualifier) -> Result<()> {
+        let Some(proto) = &qual.proto else {
+            return Ok(());
+        };
+        let (fits, what) = match qual.kind {
+            IdKind::Port | IdKind::PortRange => (
+                matches!(
+                    proto,
+                    Primitive::Proto(Proto::Tcp | Proto::Udp | Proto::Sctp)
+                ),
+                "a port",
+            ),
+            _ => (
+                matches!(
+                    proto,
+                    Primitive::Proto(Proto::Ip | Proto::Ip6 | Proto::Arp | Proto::Rarp)
+                ),
+                "an address",
+            ),
+        };
+        if fits {
+            return Ok(());
+        }
+        let name = self.text(start);
+        Err(self.err_at(
+            start,
+            format_args!("'{name}' cannot qualify {what}; write '{name} and ...'"),
+        ))
+    }
+
     /// Parse an address, port or number under the qualifier in force.
     fn parse_id(&mut self) -> Result<Expr> {
         let Some(Qualifier { proto, dir, kind }) = self.qual.clone() else {
@@ -675,7 +715,7 @@ impl Parser<'_> {
                 start,
                 "the protocol before the address is for the other IP version",
             )),
-            (Some(guard), _) if l4.is_none() || v6.is_some() => Ok(Expr::And(
+            (Some(guard), _) if l4.is_none() => Ok(Expr::And(
                 Box::new(Expr::Primitive(guard)),
                 Box::new(Expr::Primitive(prim)),
             )),

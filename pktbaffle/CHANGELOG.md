@@ -52,7 +52,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   filter that matches nothing. `tcp !udp`, `host 10.0.0.1 port 80`,
   `tcp (port 80)` and `net 10.0.0.0 255.0.0.0` (without `mask`) now return a
   parse error. `tcp port 80` and other qualifiers of one primitive work as
-  before, and so do `tcp host 10.0.0.1` and `ip port 80`, which libpcap rejects.
+  before.
+- **Breaking: the protocol before an address or port has to go with it** (#179),
+  as in libpcap. `tcp host 10.0.0.1`, `icmp net 10.0.0.0/8`, `ip port 80` and the
+  like now return a parse error; write `tcp and host 10.0.0.1`.
 - **Parse errors quote the filter and give a byte offset** (#211):
   `expected 'and' or 'or', got 'foo' at offset 4` instead of
   `unexpected token Some(Ident("foo")) — trailing input`.
