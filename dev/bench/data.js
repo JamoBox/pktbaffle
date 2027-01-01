@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798805764255,
+  "lastUpdate": 1798806036197,
   "repoUrl": "https://github.com/JamoBox/pktbaffle",
   "entries": {
     "Benchmark": [
@@ -7261,6 +7261,168 @@ window.BENCHMARK_DATA = {
             "name": "dump_write/throughput",
             "value": 5198170,
             "range": "± 32176",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "2273100+JamoBox@users.noreply.github.com",
+            "name": "Pete Wicken",
+            "username": "JamoBox"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "65e7078939c0c334fca1550294c6c92434d7dd76",
+          "message": "Merge pull request #301 from JamoBox/claude/project-thread-qy2po1\n\nAccept every MAC address form and names like pop-3",
+          "timestamp": "2027-01-01T12:11:55Z",
+          "tree_id": "ba1922dc6655cbbd67c45083732b640572733a8e",
+          "url": "https://github.com/JamoBox/pktbaffle/commit/65e7078939c0c334fca1550294c6c92434d7dd76"
+        },
+        "date": 1798806035639,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "parse/simple",
+            "value": 54,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse/medium",
+            "value": 112,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse/complex",
+            "value": 669,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "parse/boolean_chain",
+            "value": 732,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cbpf/simple",
+            "value": 1239,
+            "range": "± 68",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cbpf/medium",
+            "value": 2043,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cbpf/complex",
+            "value": 5138,
+            "range": "± 95",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cbpf/boolean_chain",
+            "value": 4866,
+            "range": "± 288",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ebpf/simple",
+            "value": 1554,
+            "range": "± 35",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ebpf/complex",
+            "value": 5820,
+            "range": "± 80",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ebpf/boolean_chain",
+            "value": 5254,
+            "range": "± 87",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter/simple/accept",
+            "value": 9,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter/simple/reject",
+            "value": 9,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter/complex/accept",
+            "value": 24,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "filter/complex/reject",
+            "value": 13,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "throughput/mixed_1000",
+            "value": 8012,
+            "range": "± 340",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packet/construction",
+            "value": 4,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packet/to_owned",
+            "value": 9,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packet/as_ref_fields",
+            "value": 3,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "file_capture/unfiltered",
+            "value": 100937,
+            "range": "± 1728",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "file_capture/filter_match_all",
+            "value": 105015,
+            "range": "± 1682",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "file_capture/filter_reject_all",
+            "value": 101981,
+            "range": "± 4659",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dump_write/throughput",
+            "value": 3867761,
+            "range": "± 258221",
             "unit": "ns/iter"
           }
         ]
