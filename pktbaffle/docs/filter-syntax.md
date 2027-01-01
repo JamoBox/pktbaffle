@@ -15,7 +15,7 @@
 - [Named constants](#named-constants)
 - [Combining expressions](#combining-expressions)
 
-The filter language is identical to the one accepted by `tcpdump` and `pcap_compile(3)`. A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
+The filter language is the one accepted by `tcpdump` and `pcap_compile(3)`, with [a few differences](libpcap-differences.md#differences-from-libpcap). A filter is a boolean expression over packet fields; packets that evaluate to `true` are accepted, all others are dropped. As in libpcap, an empty or whitespace-only filter accepts every packet.
 
 Integer literals use C syntax, as in libpcap: decimal (`80`), hexadecimal (`0x50`), or octal with a leading `0` (`010` is 8, so `tcp port 010` matches port 8). `08`, `09` and `0800` are errors, as in libpcap, so write EtherTypes as `0x0800`; so is a literal over 32 bits. Twelve digits in a row are always a [MAC address](#ethernet-and-link-layer), so `len = 000000000012` is an error, as in libpcap. The octets of a dotted IPv4 address are always decimal, with leading zeros allowed (`host 010.1.2.3` is 10.1.2.3).
 

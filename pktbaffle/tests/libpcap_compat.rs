@@ -25,32 +25,11 @@
 //! suddenly balloons.  Exact instruction-sequence pinning lives in
 //! `tests/bytecode.rs`.
 //!
-//! # Known gaps vs libpcap
+//! # Differences from libpcap
 //!
-//! The following libpcap features are **not** currently supported.  They must
-//! return `Err` rather than silently misbehaving (see `mod unsupported`).
-//!
-//! | Feature | Behaviour | Notes |
-//! |---------|-----------|-------|
-//! | `gateway host` | `Err(ParseError)` | Requires ARP/routing table at compile time |
-//! | `pppoes and inbound` | Reads the packet type | libpcap reads another field after `pppoes` |
-//! | `port http`, ... | Built-in names | libpcap reads the host's `/etc/services` |
-//! | `portrange 0x50-0x5a`, `portrange 80 - 90` | Accepted as `portrange 80-90` | libpcap takes only one word, with decimal numbers or names |
-//! | `ip[10-2]`, `len-14 > 100`, `64-ip[8] = 3` | Accepted as `ip[10 - 2]`, `len - 14 > 100`, `64 - ip[8] = 3` | libpcap: "syntax error", as `10-2` is one word (#207) |
-//! | `portrange 80-90-100` | `Err(ParseError)` | libpcap ignores what follows the second number |
-//! | `protochain N` | Looks past up to 8 headers | libpcap has no limit, but the Linux kernel refuses its loop. After an AH, or a fragment header whose reserved byte is not 0, libpcap reads the next header from the wrong place (#163) |
-//! | bare `broadcast` | Ethernet-only | Does not include `ip broadcast`; use `ether broadcast or ip broadcast` |
-//! | bare `multicast` | Ethernet-only | Does not include `ip multicast` or `ip6 multicast`; use explicit OR |
-//! | `ip proto tcp`, `ether proto ip`, ... | Accepted as `ip proto \tcp` | libpcap: "syntax error" for a keyword without the `\` (#170) |
-//! | `ip proto gre`, ... | Built-in names, in any case | libpcap reads the host's `/etc/protocols`, which has one or two spellings of each |
-//! | `geneve` | `Err(ParseError)` | The headers after it are at an offset read from the packet (#176) |
-//! | `decnet host 64.1`, `10.1024`, `10.1.2` | `Err(ParseError)` | libpcap drops the excess bits or numbers and matches another address |
-//! | `decnet net 10.1/16` | `Err(ParseError)` | libpcap ignores the prefix length and matches another address |
-//! | `isis proto 256` | `Err(ParseError)` | Never matches in libpcap |
-//! | `isis`, `esis`, `clnp`, `isis proto N`, `l1`, ... on `LinuxSll` | Match | libpcap 1.10.3 reads the wrong byte, so they never match |
-//! | `vlan (5)`, `mpls (5)`, `pppoes (5)` | `Err(ParseError)` | Write the number without parentheses |
-//! | filters that never match | `Err(CodegenError)` | "expression rejects all packets", as in libpcap, but each finds a few that the other compiles |
-//! | classic program over 4096 insns | `Err(CodegenError)` | libpcap's `pcap_compile` returns it and only fails at `pcap_setfilter`; the kernel's `BPF_MAXINSNS` is 4096 (#203) |
+//! Listed in `docs/libpcap-differences.md`.
+//! `listed_differences_are_real` in `tests/docs_examples.rs` checks the
+//! filters there, so a change to one of them has to update the list.
 
 #[cfg(feature = "vm")]
 mod common;
@@ -254,8 +233,8 @@ fn llc_and_isis_type_program_lengths() {
 }
 
 /// All but the Geneve ones, DECnet addresses out of range, and `mpls and llc`,
-/// which compiles but never matches, are errors in libpcap 1.10.3 too; those are
-/// the known gaps above (#176).
+/// which compiles but never matches, are errors in libpcap 1.10.3 too; the
+/// docs list those differences (#176).
 #[test]
 fn link_protocol_keywords_rejected() {
     for (filter, why) in [

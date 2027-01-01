@@ -1300,8 +1300,7 @@ fn ip6_multicast_rejects_ipv4() {
 //   broadcast  →  dst MAC == FF:FF:FF:FF:FF:FF
 //   multicast  →  bit 0 of dst MAC byte 0 is set
 //
-// libpcap additionally ORs in ip broadcast / ip multicast / ip6 multicast.
-// That gap is documented in tests/libpcap_compat.rs.
+// So does libpcap: without a protocol both are about the link layer.
 //
 // Note: MAC_B = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66] — 0x11 & 0x01 = 1, so
 // MAC_B is itself a multicast address.  Tests that want a unicast destination

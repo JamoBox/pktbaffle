@@ -312,13 +312,12 @@ The `Error` type implements `std::error::Error` and `Display`, so it works with 
 
 ## Limitations
 
+For unsupported keywords, and other filters that libpcap treats differently, see [Differences from libpcap](libpcap-differences.md#differences-from-libpcap).
+
 - **Repeated checks** — most repeated protocol checks and packet loads are eliminated, but generated programs are not always minimal.
 - **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
-- **4096-instruction limit (classic BPF)** — `Target::Classic` returns a `CodegenError` ("filter expression is too complex") for a program over `BPF_MAXINSNS` (4096) instructions, the most the Linux kernel accepts for `SO_ATTACH_FILTER`. libpcap's `pcap_compile` returns such a program and only fails later, at `pcap_setfilter`.
 - **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression; classic BPF has 16 slots. Program length is not checked against the kernel's limits; see [Extended BPF](#extended-bpf-targetextended).
 - **`CAP_PERFMON` (eBPF)** — filters on ports, transport-header fields or `len` need it to load; see [Extended BPF](#extended-bpf-targetextended).
 - **`%` and `^` on macOS** — the macOS kernel's BPF (checked in xnu-6153, macOS 10.15) has neither instruction, so a live capture with a classic program that computes them from packet fields or `len` fails to open. Capture files, the software VM and Linux are not affected.
-- **`inbound` / `outbound`** — need `LinkType::LinuxSll`, or a live Linux socket and `codegen::compile_linux_live`; otherwise a `CodegenError`. See [Packet direction](filter-syntax.md#packet-direction).
-- **Unsupported keywords** — `geneve` (`udp dst port 6081` matches the outer packets) and `gateway` are a `ParseError`. So is any other libpcap keyword not in the [filter reference](filter-syntax.md), such as `length` and those for ATM, SS7 and 802.11 fields.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does. `protochain N` looks past up to 8 headers.
 - **Nesting limits** — up to 9995 nested parentheses, as libpcap 1.10.3 allows around a primitive; deeper nesting is a `ParseError`. Arithmetic may nest as deep, counting unary `-`. `and` / `or` / `not` chains have no length limit (long ones may still exceed the 4096-instruction limit of classic BPF and return a `CodegenError`).

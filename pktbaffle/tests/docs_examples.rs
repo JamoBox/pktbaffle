@@ -1,4 +1,6 @@
-//! The README and `docs/` must show filters that compile and real output.
+//! The README and `docs/` must show filters that compile and real output, and
+//! the filters listed as different from libpcap must be accepted or rejected as
+//! the list says.
 
 use pktbaffle::{compile, compile_with_netmask, LinkType, Target};
 
@@ -31,6 +33,30 @@ fn filter_examples_compile() {
     // Guards against the extraction silently finding nothing.
     assert!(count > 100, "only {count} filters found");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The filters listed as accepted only here, or only by libpcap, still are on
+/// our side. libpcap's side is not run.
+#[test]
+fn listed_differences_are_real() {
+    for (heading, accepted) in [
+        ("## Accepted here, rejected by libpcap", true),
+        ("## Rejected here, accepted by libpcap", false),
+    ] {
+        let filters: Vec<_> = include_str!("../docs/libpcap-differences.md")
+            .lines()
+            .skip_while(|l| *l != heading)
+            .skip(1)
+            .take_while(|l| !l.starts_with("## "))
+            .filter_map(|line| line.strip_prefix("| `")?.split_once("` |"))
+            .flat_map(|(cell, _)| cell.split("`, `"))
+            .collect();
+        assert!(!filters.is_empty(), "no filters under {heading:?}");
+        for f in filters {
+            let result = compile(f, LinkType::Ethernet, Target::Classic);
+            assert_eq!(result.is_ok(), accepted, "{f:?}: {result:?}; {heading:?}");
+        }
+    }
 }
 
 /// The listing and the AST in `docs/usage.md` are what the crate prints (#214).

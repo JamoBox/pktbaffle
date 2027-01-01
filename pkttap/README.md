@@ -59,7 +59,7 @@ cargo run --example inspect -p pkttap -- eth0 "tcp port 443"
 - [Sending packets](docs/injection.md): injecting frames and replaying captures
 - [Platforms](docs/platforms.md): feature support, privileges and interface names on each system
 - [Examples and benchmarks](docs/examples.md)
-- [Filter expression language](../pktbaffle/docs/filter-syntax.md)
+- [Filter expression language](../pktbaffle/docs/filter-syntax.md), and its [differences from libpcap](../pktbaffle/docs/libpcap-differences.md)
 - [API reference](https://docs.rs/pkttap) on docs.rs
 - [Changelog](CHANGELOG.md)
 

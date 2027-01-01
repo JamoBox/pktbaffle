@@ -48,6 +48,7 @@ len > 1200                            # large packets
 
 - [Filter expression language](docs/filter-syntax.md): every primitive, operator and named constant
 - [Using pktbaffle](docs/usage.md): targets, link types, program output, the software VM, errors and limitations
+- [Differences from libpcap](docs/libpcap-differences.md)
 - [API reference](https://docs.rs/pktbaffle) on docs.rs
 - [Changelog](CHANGELOG.md)
 
