@@ -1,4 +1,4 @@
-//! Live capture of real loopback traffic with a filter string (#315).
+//! Live capture of real loopback traffic with a filter string (#315, #306).
 //!
 //! macOS and Windows capture it with BSD loopback framing, and Linux with an
 //! Ethernet header. The tests skip themselves, with a note, where loopback can't
@@ -32,8 +32,9 @@ fn open(filter: &str) -> Option<Capture> {
     }
 }
 
-/// Filter for one of two UDP ports on `ip` while both get packets.
-fn captures_only_the_port(ip: &str) {
+/// Filter for one of two UDP ports on `ip` while both get packets. The filter is
+/// `udp dst port` and `extra`, which has to match them all.
+fn captures_only_the_port(ip: &str, extra: &str) {
     let (wanted, other) = match (UdpSocket::bind((ip, 0)), UdpSocket::bind((ip, 0))) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
@@ -42,7 +43,8 @@ fn captures_only_the_port(ip: &str) {
         }
     };
     let port = wanted.local_addr().unwrap().port();
-    let Some(mut cap) = open(&format!("udp dst port {port}")) else {
+    let filter = format!("udp dst port {port}{extra}");
+    let Some(mut cap) = open(&filter) else {
         return;
     };
     assert_eq!(cap.link_type(), LINK_TYPE);
@@ -78,7 +80,6 @@ fn captures_only_the_port(ip: &str) {
             dump.write_packet(pkt.as_ref()).unwrap();
         }
         drop(dump);
-        let filter = format!("udp dst port {port}");
         let mut file = Capture::from_file(&path).filter(&*filter).open().unwrap();
         assert_eq!(file.link_type(), LINK_TYPE);
         for pkt in &got {
@@ -90,10 +91,28 @@ fn captures_only_the_port(ip: &str) {
 
 #[test]
 fn filter_matches_ipv4_loopback_traffic() {
-    captures_only_the_port("127.0.0.1");
+    captures_only_the_port("127.0.0.1", "");
 }
 
 #[test]
 fn filter_matches_ipv6_loopback_traffic() {
-    captures_only_the_port("::1");
+    captures_only_the_port("::1", "");
+}
+
+/// The macOS kernel has no `mod` instruction, so there the filter runs in user space.
+#[test]
+fn filter_with_an_instruction_macos_lacks() {
+    captures_only_the_port("127.0.0.1", " and ip[0] % 16 = 5");
+}
+
+/// The macOS kernel takes at most 512 instructions.
+#[test]
+fn filter_too_long_for_macos() {
+    let hosts: String = (1..255).map(|i| format!("host 10.0.0.{i} or ")).collect();
+    let extra = format!(" and ({hosts}host 127.0.0.1)");
+    let prog = pktbaffle::parse(&format!("udp dst port 1{extra}"))
+        .and_then(|e| pktbaffle::codegen::compile(&e, LINK_TYPE))
+        .unwrap();
+    assert!(prog.len() > 512, "{} instructions", prog.len());
+    captures_only_the_port("127.0.0.1", &extra);
 }

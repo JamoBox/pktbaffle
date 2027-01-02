@@ -4,6 +4,7 @@
 
 use std::io::Write;
 
+use pcap_file::Endianness;
 use pkttap::{Capture, Packet};
 
 // ── Packet byte builders ──────────────────────────────────────────────────────
@@ -130,37 +131,42 @@ pub fn pcap_bytes(link_type: u32, packets: &[&[u8]]) -> Vec<u8> {
     buf
 }
 
+/// A pcapng block whose body is `fields`, in this byte order, and then `rest`,
+/// padded to 32 bits.
+pub fn pcapng_block(endianness: Endianness, kind: u32, fields: &[u32], rest: &[u8]) -> Vec<u8> {
+    let word = |w: u32| match endianness {
+        Endianness::Little => w.to_le_bytes(),
+        Endianness::Big => w.to_be_bytes(),
+    };
+    let padding = rest.len().next_multiple_of(4) - rest.len();
+    let len = word((12 + 4 * fields.len() + rest.len() + padding) as u32);
+    let fields: Vec<u8> = fields.iter().flat_map(|&f| word(f)).collect();
+    [
+        &word(kind)[..],
+        &len,
+        &fields,
+        rest,
+        &[0; 3][..padding],
+        &len,
+    ]
+    .concat()
+}
+
+/// A little-endian [`pcapng_block`].
+pub fn pcapng_block_le(kind: u32, fields: &[u32], rest: &[u8]) -> Vec<u8> {
+    pcapng_block(Endianness::Little, kind, fields, rest)
+}
+
+/// A little-endian pcapng file.
 pub fn pcapng_bytes(link_types: &[u16], packets: &[(u32, &[u8])]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&0x0A0D0D0Au32.to_le_bytes());
-    buf.extend_from_slice(&28u32.to_le_bytes());
-    buf.extend_from_slice(&0x1A2B3C4Du32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0xFFFFFFFFFFFFFFFFu64.to_le_bytes());
-    buf.extend_from_slice(&28u32.to_le_bytes());
+    // Version 1.0, and no section length.
+    let mut buf = pcapng_block_le(0x0A0D0D0A, &[0x1A2B3C4D, 1, u32::MAX, u32::MAX], &[]);
     for &lt in link_types {
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&20u32.to_le_bytes());
-        buf.extend_from_slice(&lt.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&65535u32.to_le_bytes());
-        buf.extend_from_slice(&20u32.to_le_bytes());
+        buf.extend(pcapng_block_le(1, &[lt.into(), 65535], &[]));
     }
     for &(iface_id, data) in packets {
-        let cap_len = data.len() as u32;
-        let padded = (cap_len + 3) & !3;
-        let total_len = 32 + padded;
-        buf.extend_from_slice(&6u32.to_le_bytes());
-        buf.extend_from_slice(&total_len.to_le_bytes());
-        buf.extend_from_slice(&iface_id.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&cap_len.to_le_bytes());
-        buf.extend_from_slice(&cap_len.to_le_bytes());
-        buf.extend_from_slice(data);
-        buf.extend(std::iter::repeat(0u8).take((padded - cap_len) as usize));
-        buf.extend_from_slice(&total_len.to_le_bytes());
+        let len = data.len() as u32;
+        buf.extend(pcapng_block_le(6, &[iface_id, 0, 0, len, len], data));
     }
     buf
 }

@@ -38,7 +38,7 @@ sudo setcap cap_net_raw=ep ./your_binary
 
 **Interface names:** Use the names shown by `ip link` or `ifconfig` (e.g., `eth0`, `enp3s0`, `wlan0`, `lo`).
 
-**Link type:** Determined automatically by reading `/sys/class/net/<iface>/type`. Ethernet NICs and the loopback interface both report `Ethernet` (the kernel prepends a synthetic Ethernet header on loopback for `AF_PACKET`). Wi-Fi in monitor mode and CAN are [not supported](#unsupported-link-types), and all other interfaces, such as tunnels, count as `RawIp`.
+**Link type:** Determined automatically by reading `/sys/class/net/<iface>/type`. Ethernet NICs and the loopback interface both report `Ethernet` (the kernel prepends a synthetic Ethernet header on loopback for `AF_PACKET`). Interfaces whose packets start with the IP header, such as TUN, WireGuard, PPP, GRE and other IP tunnels, report `RawIp`. GRE tunnels without a fixed unicast remote address also report `RawIp`, but their packets start with the outer IP and GRE headers, so filter strings see those, not the packet inside. All others, such as Wi-Fi in monitor mode, CAN and netlink monitor, are [not supported](#unsupported-link-types).
 
 ```rust
 // All interfaces (including loopback)
@@ -56,6 +56,8 @@ let mut cap = Capture::live("lo").filter("icmp").open()?;
 pkttap uses `/dev/bpf*` character devices with `BIOCSETF` for kernel-level cBPF filtering. No C libraries are required.
 
 **Receive path:** each `read()` returns a batch of packets from a 512 KiB kernel buffer, the size libpcap uses.
+
+**Filters the kernel refuses:** the kernel takes at most 512 instructions, and has none for `%` and `^`. pkttap runs such filters in user space instead, as libpcap does, with the same results. The kernel then copies every packet to the process, which takes more CPU time and fills the buffer sooner, so watch `dropped` in the [capture statistics](capture.md#capture-statistics) on a busy interface.
 
 **Privileges:** `/dev/bpf*` is typically root-only. Either run as root or use Wireshark's `ChmodBPF` helper to grant access to a group.
 

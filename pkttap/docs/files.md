@@ -29,7 +29,7 @@ while let Some(pkt) = cap.next()? {
 }
 ```
 
-`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors. After an error in one packet, such as an invalid timestamp, or in one pcapng block whose length is intact, the next call goes on after it. If the file can't be read any further, for example because it ends in the middle of a packet or a captured length in a pcap file is corrupt, `next()` returns the error once and then `Ok(None)`.
+`next()` returns `Ok(None)` at end-of-file. Use `?` to propagate I/O or parse errors. After an error in one packet, such as an invalid timestamp, or in one pcapng block whose length is intact, the next call goes on after it. A damaged pcapng interface or section header block is different: the packets after it depend on it, so the capture ends. Before the first interface, `open()` returns the error for such a block, and ignores bad contents in other blocks that hold no packet. If the file can't be read any further, for example because it ends in the middle of a packet or a captured length in a pcap file is corrupt, `next()` returns the error once and then `Ok(None)`.
 
 This also applies to a file that is still being written: if `next()` reaches a packet that is only half written, the capture ends, and you have to open the file again to read the rest.
 

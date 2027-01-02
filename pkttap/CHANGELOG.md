@@ -26,7 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Breaking: `LinkType` is `#[non_exhaustive]`** (#315). A `match` on it needs a
   `_` arm.
 - **Breaking: a filter string on an interface with an unsupported link type is an
-  error** (#315), as for files, e.g. Wi-Fi in monitor mode. Such captures were
+  error** (#315, #325), as for files, e.g. Wi-Fi in monitor mode or netlink
+  monitor. Such captures were
   filtered as Ethernet, or on Linux as raw IP. Without a filter they still work,
   and `link_type()` is now `Ethernet` for them on Linux too.
 - **Breaking: some filter strings that libpcap rejects are now errors**
@@ -55,6 +56,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `BsdLoopback` there and not `Ethernet`, and `Dump` labels files accordingly. On
   macOS this also fixes filters on tunnels, such as `utun0`, and on both systems
   those on raw IP interfaces.
+- **Filters that the macOS kernel refuses work in live captures** (#306): those
+  with `%` or `^` on packet fields or `len`, and those of more than 512
+  instructions, such as a long list of hosts. Opening the capture failed. They now
+  run in user space, as in libpcap.
 - **`Dump` writes `.pcap` files in the byte order of the host** (#315), as it does
   `.pcapng` files, and not always big-endian. tcpdump filters such as `ip` and `udp`
   matched nothing in files of loopback packets.
@@ -89,8 +94,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Reading a damaged file ends** (#317). If the file ends in the middle of a
   packet, or a captured length in a pcap file is corrupt, `next()` returns the
   error once and then `Ok(None)`. After a pcapng block with bad contents but an
-  intact length, it goes on with the next block. It returned the same error on
-  every call, so a program that skips errors never finished.
+  intact length, it goes on with the next block, unless it is an interface or
+  section header block, which later packets depend on. It returned the same error
+  on every call, so a program that skips errors never finished.
+- **A bad pcapng block before the first interface is ignored** (#327), as in
+  libpcap, unless it is a packet, interface or section header block. It made
+  `open()` fail, although the packets could be read.
 - **pcapng timestamps use the resolution and offset of their interface**
   (#312). They were always taken for nanoseconds, so packets from files in
   microseconds, the default of the format, were dated January 1970. A timestamp
