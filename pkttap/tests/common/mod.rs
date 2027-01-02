@@ -152,18 +152,21 @@ pub fn pcapng_block(endianness: Endianness, kind: u32, fields: &[u32], rest: &[u
     .concat()
 }
 
+/// A little-endian [`pcapng_block`].
+pub fn pcapng_block_le(kind: u32, fields: &[u32], rest: &[u8]) -> Vec<u8> {
+    pcapng_block(Endianness::Little, kind, fields, rest)
+}
+
 /// A little-endian pcapng file.
 pub fn pcapng_bytes(link_types: &[u16], packets: &[(u32, &[u8])]) -> Vec<u8> {
-    let block =
-        |kind, fields: &[u32], rest: &[u8]| pcapng_block(Endianness::Little, kind, fields, rest);
     // Version 1.0, and no section length.
-    let mut buf = block(0x0A0D0D0A, &[0x1A2B3C4D, 1, u32::MAX, u32::MAX], &[]);
+    let mut buf = pcapng_block_le(0x0A0D0D0A, &[0x1A2B3C4D, 1, u32::MAX, u32::MAX], &[]);
     for &lt in link_types {
-        buf.extend(block(1, &[lt.into(), 65535], &[]));
+        buf.extend(pcapng_block_le(1, &[lt.into(), 65535], &[]));
     }
     for &(iface_id, data) in packets {
         let len = data.len() as u32;
-        buf.extend(block(6, &[iface_id, 0, 0, len, len], data));
+        buf.extend(pcapng_block_le(6, &[iface_id, 0, 0, len, len], data));
     }
     buf
 }

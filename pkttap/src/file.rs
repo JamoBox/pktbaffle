@@ -23,6 +23,7 @@ use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::blocks::interface_description::{
     InterfaceDescriptionBlock, InterfaceDescriptionOption,
 };
+use pcap_file::pcapng::blocks::{ENHANCED_PACKET_BLOCK, PACKET_BLOCK, SIMPLE_PACKET_BLOCK};
 use pcap_file::pcapng::Block;
 use pcap_file::pcapng::PcapNgReader;
 use pcap_file::{DataLink, Endianness, PcapError};
@@ -184,15 +185,16 @@ impl FileCapture {
 }
 
 /// Read up to the first Interface Description Block and return its link type, or
-/// `None` if the file has none.
+/// `None` if the file has none. As in libpcap, the contents of other blocks are
+/// not looked at, so they may be bad.
 fn first_interface(r: &mut PcapNgReader<BufReader<File>>) -> Result<Option<DataLink>> {
-    while let Some(block) = r.next_block().transpose()? {
-        match block {
-            Block::InterfaceDescription(idb) => return Ok(Some(idb.linktype)),
-            Block::EnhancedPacket(_) | Block::SimplePacket(_) | Block::Packet(_) => {
-                return Err(no_interface(0));
-            }
-            _ => {}
+    while let Some(block) = r.next_raw_block().transpose()? {
+        if let ENHANCED_PACKET_BLOCK | SIMPLE_PACKET_BLOCK | PACKET_BLOCK = block.type_ {
+            return Err(no_interface(0));
+        }
+        // The reader decodes interface blocks itself.
+        if let Some(idb) = r.interfaces().first() {
+            return Ok(Some(idb.linktype));
         }
     }
     Ok(None)
