@@ -370,6 +370,24 @@ impl Insn {
         Self::stmt(BPF_LDX | BPF_W | BPF_MEM, k)
     }
 
+    /// Load accumulator from scratch memory slot `k` (`A = M[k]`).
+    #[inline]
+    pub(crate) fn ld_mem(k: u32) -> Self {
+        Self::stmt(BPF_LD | BPF_MEM, k)
+    }
+
+    /// Copy X register to accumulator (`X → A`).
+    #[inline]
+    pub(crate) fn txa() -> Self {
+        Self::stmt(BPF_MISC | BPF_TXA, 0)
+    }
+
+    /// Add X register to accumulator (`A += X`).
+    #[inline]
+    pub(crate) fn add_x() -> Self {
+        Self::stmt(BPF_ALU | BPF_ADD | BPF_X, 0)
+    }
+
     /// Unconditional jump forward by `offset` instructions.
     #[inline]
     pub fn ja(offset: u32) -> Self {

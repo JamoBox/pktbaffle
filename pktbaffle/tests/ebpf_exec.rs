@@ -569,6 +569,8 @@ mod parity {
         "geneve or tcp port 80",
         "geneve 100 and tcp port 80",
         "geneve and ether src aa:bb:cc:dd:ee:ff",
+        "geneve and ether[0] = 0x46",
+        "geneve and ether[ether[0] & 1] = 0x46",
         "geneve and ip protochain 6",
         "geneve and tcp[((tcp[12] & 0xf0) >> 2):4] = 0x47455420",
         // ── length

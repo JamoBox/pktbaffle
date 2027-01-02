@@ -363,7 +363,7 @@ It works on every link type, and the number may be in parentheses, as for `vlan`
 
 For packets that `geneve` does not match, what follows is about the packet itself: `geneve 100 or geneve 200`, `geneve or tcp port 80` and `not geneve and ip` do what they say. libpcap has no defined result for these.
 
-If there is no Ethernet header inside, primitives that need one, such as `ether host` and `ether[0] = 1`, do not match.
+If there is no Ethernet header inside, `ether host` and `ether multicast` do not match, and `ether[...]` counts from the start of the packet inside, as in libpcap.
 
 The program holds what follows a `geneve` a second time, for the packets inside. Two scratch slots hold offsets there, which leaves one for [arithmetic with `Target::Extended`](usage.md#errors-and-limitations).
 

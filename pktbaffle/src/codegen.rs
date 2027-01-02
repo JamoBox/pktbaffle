@@ -936,7 +936,7 @@ impl Shape {
             ]);
         } else {
             if l_first && !commutative {
-                steps.push(Step::Emit(Insn::stmt(BPF_LD | BPF_MEM, slot)));
+                steps.push(Step::Emit(Insn::ld_mem(slot)));
                 steps.push(Step::Emit(Insn::tax()));
             } else {
                 steps.push(Step::Emit(Insn::ldx_mem(slot)));
@@ -1109,7 +1109,7 @@ impl Codegen {
         self.ld(BPF_B, net);
         self.push(Insn::and_k(0x0f));
         self.push(Insn::lsh_k(2));
-        self.push(Insn::stmt(BPF_ALU | BPF_ADD | BPF_X, 0));
+        self.push(Insn::add_x());
         self.push(Insn::tax());
     }
 
@@ -1119,9 +1119,27 @@ impl Codegen {
             self.push(Insn::ldx_imm(40));
             return;
         };
-        self.push(Insn::stmt(BPF_LD | BPF_MEM, slot));
+        self.push(Insn::ld_mem(slot));
         self.push(Insn::add_k(40));
         self.push(Insn::tax());
+    }
+
+    /// Set X as [`Self::ldx_ip4_end`] or [`Self::ldx_ip6_end`] does, but leave A
+    /// as it is, using scratch slot `slot` if needed.
+    fn ldx_ip_end_keeping_a(&mut self, v6: bool, net: Off, slot: u32) -> Result<()> {
+        let moved = net.slot.is_some();
+        if moved {
+            self.store(slot)?;
+        }
+        if v6 {
+            self.ldx_ip6_end(net);
+        } else {
+            self.ldx_ip4_end(net);
+        }
+        if moved {
+            self.push(Insn::ld_mem(slot));
+        }
+        Ok(())
     }
 
     // Resolve a patch to point to `target_idx`.
@@ -1432,16 +1450,7 @@ impl Codegen {
             Primitive::Inbound => self.emit_direction(false),
             Primitive::Outbound => self.emit_direction(true),
             Primitive::Ifindex(n) => self.emit_ifindex(*n),
-            Primitive::Relation(r) => {
-                let mut terms = r.left.terms().iter().chain(r.right.terms());
-                let no_ether = terms
-                    .any(|t| matches!(t, ArithTerm::Load(l) | ArithTerm::LoadAt(l) if l.layer == Layer::Raw))
-                    .then(|| self.emit_inner_ether())
-                    .flatten();
-                let mut p = self.emit_relation(r)?;
-                p.failure.extend(no_ether);
-                Ok(p)
-            }
+            Primitive::Relation(r) => self.emit_raw_relation(r),
         }
     }
 
@@ -1750,27 +1759,16 @@ impl Codegen {
         let mut p = self.emit_ethertype(et)?;
         let net = self.net_offset();
         let slot = self.encap.free_slot();
-        let moved = net.slot.is_some();
+        let v6 = et == 0x86dd;
         // A = the protocol of the next header, which is X + `net.k` bytes in.
-        self.ld(BPF_B, net + if et == 0x86dd { 6 } else { 9 });
-        if moved {
-            self.push(Insn::st(slot)); // finding X takes A
-        }
-        let options: &[u32] = if et == 0x86dd {
-            self.ldx_ip6_end(net);
-            &[0, 60, 43]
-        } else {
-            self.ldx_ip4_end(net);
-            &[]
-        };
-        if moved {
-            self.push(Insn::stmt(BPF_LD | BPF_MEM, slot));
-        }
+        self.ld(BPF_B, net + if v6 { 6 } else { 9 });
+        self.ldx_ip_end_keeping_a(v6, net, slot)?;
+        let options: &[u32] = if v6 { &[0, 60, 43] } else { &[] };
         let net = net.k;
         for _ in 0..MAX_CHAIN {
             p.success.push(self.is(n as u32));
             let is_option = options.iter().map(|&h| self.is(h)).collect();
-            let is_fragment = (et == 0x86dd).then(|| self.is(44));
+            let is_fragment = v6.then(|| self.is(44));
             p.failure.push(self.eq(51));
             // The second byte is the length: of an AH in words, less 2, and of
             // the others in 8 bytes, less 1. A fragment header is 8 bytes long.
@@ -1790,7 +1788,7 @@ impl Codegen {
                 self.push(Insn::ld_imm(8));
                 self.resolve_all(done, self.insns.len());
             }
-            self.push(Insn::stmt(BPF_ALU | BPF_ADD | BPF_X, 0));
+            self.push(Insn::add_x());
             self.push(Insn::st(slot));
             self.push(Insn::ldb_ind(net));
             self.push(Insn::ldx_mem(slot));
@@ -2105,16 +2103,23 @@ impl Codegen {
     /// for other Ethernet headers.
     fn emit_inner_ether(&mut self) -> Option<Patch> {
         let slot = self.encap.link.slot.filter(|_| !self.encap.in_ppp())?;
-        self.push(Insn::stmt(BPF_LD | BPF_MEM, INNER_PROTO));
+        self.push(Insn::ld_mem(INNER_PROTO));
         self.push(Insn::ldx_mem(slot));
         self.push(Insn::stmt(BPF_ALU | BPF_SUB | BPF_X, 0));
         Some(self.eq(12))
     }
 
-    fn emit_ether_host(&mut self, addr: &MacAddr, dir: Dir) -> Result<Patches> {
-        self.require_ether("ethernet addresses")?;
+    /// For a primitive that tests the MAC addresses: an error where there can be
+    /// none, and a failure if a Geneve packet has none inside.
+    fn emit_mac_prereqs(&mut self, what: &str) -> Result<Patches> {
+        self.require_ether(what)?;
         let mut p = Patches::default();
         p.failure.extend(self.emit_inner_ether());
+        Ok(p)
+    }
+
+    fn emit_ether_host(&mut self, addr: &MacAddr, dir: Dir) -> Result<Patches> {
+        let p = self.emit_mac_prereqs("ethernet addresses")?;
         let link = self.encap.link;
         let [a, b, c, d, e, f] = addr.0;
         Ok(self.check_dir(p, (link + 6, link), dir, |cg, off| {
@@ -2126,9 +2131,7 @@ impl Codegen {
     }
 
     fn emit_ether_multicast(&mut self) -> Result<Patches> {
-        self.require_ether("link-layer multicast filters")?;
-        let mut p = Patches::default();
-        p.failure.extend(self.emit_inner_ether());
+        let mut p = self.emit_mac_prereqs("link-layer multicast filters")?;
         // Bit 0 of the first byte of the destination MAC.
         self.ld(BPF_B, self.encap.link);
         p.failure
@@ -2302,7 +2305,7 @@ impl Codegen {
         p.failure
             .push(Patch::Jt(self.push(Insn::jset_k(0xc0, 0, 0))));
         if let Some(vni) = vni {
-            self.push(Insn::stmt(BPF_LD | BPF_W | BPF_IND, geneve + 4));
+            self.push(Insn::ldw_ind(geneve + 4));
             self.push(Insn::rsh_k(8));
             p.failure.push(self.eq(vni));
         }
@@ -2313,7 +2316,7 @@ impl Codegen {
             cg.push(Insn::ldb_ind(geneve));
             cg.push(Insn::and_k(0x3f)); // length of the options in words
             cg.push(Insn::lsh_k(2));
-            cg.push(Insn::stmt(BPF_ALU | BPF_ADD | BPF_X, 0));
+            cg.push(Insn::add_x());
             cg.push(Insn::add_k(plus));
             cg.push(Insn::st(INNER_LINK));
         };
@@ -2323,7 +2326,7 @@ impl Codegen {
         let ether = Patch::Ja(self.push(Insn::ja(0)));
         self.resolve(no_ether, self.insns.len());
         header_end(self, geneve + 8 - 14);
-        self.push(Insn::stmt(BPF_MISC | BPF_TXA, 0));
+        self.push(Insn::txa());
         self.push(Insn::add_k(geneve + 2));
         self.push(Insn::st(INNER_PROTO));
         let other = Patch::Ja(self.push(Insn::ja(0)));
@@ -2339,6 +2342,32 @@ impl Codegen {
     }
 
     // ── relations ─────────────────────────────────────────────────────────────
+
+    /// Emit a relation. `ether[...]` counts from the Ethernet header or, like
+    /// libpcap, if a Geneve packet has none inside, from the start of what is.
+    /// So behind `geneve` the relation is emitted for either place.
+    fn emit_raw_relation(&mut self, rel: &Relation) -> Result<Patches> {
+        let is_raw = |t: &ArithTerm| match t {
+            ArithTerm::Load(load) | ArithTerm::LoadAt(load) => load.layer == Layer::Raw,
+            _ => false,
+        };
+        let raw = [&rel.left, &rel.right]
+            .iter()
+            .any(|e| e.terms().iter().any(is_raw));
+        let no_ether = if raw { self.emit_inner_ether() } else { None };
+        let mut p = self.emit_relation(rel)?;
+        if let Some(no_ether) = no_ether {
+            p.success.push(Patch::Ja(self.push(Insn::ja(0))));
+            self.resolve(no_ether, self.insns.len());
+            let link = self.encap.link;
+            self.encap.link = link + LinkType::Ethernet.net_offset();
+            let other = self.emit_relation(rel)?;
+            self.encap.link = link;
+            p.success.extend(other.success);
+            p.failure.extend(other.failure);
+        }
+        Ok(p)
+    }
 
     fn emit_relation(&mut self, rel: &Relation) -> Result<Patches> {
         let (mut left, mut op, mut right) = (&rel.left, rel.op, &rel.right);
@@ -2421,20 +2450,13 @@ impl Codegen {
                         Layer::Raw => self.encap.link,
                         Layer::Net | Layer::Trans => self.net_offset(),
                     };
-                    match (load.layer, base.slot) {
-                        (Layer::Trans, None) => self.ldx_ip4_end(base),
-                        (Layer::Trans, Some(_)) => {
-                            self.store(slot)?;
-                            self.ldx_ip4_end(base);
-                            self.push(Insn::stmt(BPF_LD | BPF_MEM, slot));
-                        }
-                        (_, Some(link)) => {
-                            self.push(Insn::ldx_mem(link));
-                        }
-                        (_, None) => {}
+                    if load.layer == Layer::Trans {
+                        self.ldx_ip_end_keeping_a(false, base, slot)?;
+                    } else if let Some(start) = base.slot {
+                        self.push(Insn::ldx_mem(start));
                     }
                     if load.layer == Layer::Trans || base.slot.is_some() {
-                        self.push(Insn::stmt(BPF_ALU | BPF_ADD | BPF_X, 0));
+                        self.push(Insn::add_x());
                     }
                     self.push(Insn::tax());
                     let k = (base + load.offset as u32).k;

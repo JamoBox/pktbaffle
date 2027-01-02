@@ -404,7 +404,7 @@ fn cache_loads(
         };
         busy.push((slot, from, to));
         for i in at {
-            insns[i] = Insn::stmt(BPF_LD | BPF_MEM, slot);
+            insns[i] = Insn::ld_mem(slot);
         }
         // A later load has no reuse, and may find the slot taken.
         for &i in loads[bit].iter().filter(|&&i| i < to) {
@@ -575,9 +575,6 @@ mod tests {
     fn ret_drop() -> Insn {
         Insn::ret_k(BPF_DROP)
     }
-    fn ld_mem(k: u32) -> Insn {
-        Insn::stmt(BPF_LD | BPF_MEM, k)
-    }
 
     #[test]
     fn dedup_removes_repeated_load() {
@@ -734,7 +731,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[3] = ld_mem(0);
+        want[3] = Insn::ld_mem(0);
         want.insert(1, Insn::st(0));
         optimize(&mut insns);
         assert_eq!(insns, want);
@@ -798,7 +795,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[2] = ld_mem(0);
+        want[2] = Insn::ld_mem(0);
         want.insert(1, Insn::st(0));
         optimize(&mut insns);
         assert_eq!(insns, want);
@@ -856,7 +853,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[3] = ld_mem(1);
+        want[3] = Insn::ld_mem(1);
         want.insert(1, Insn::st(1));
         optimize(&mut insns);
         assert_eq!(insns, want);
@@ -877,7 +874,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[6] = ld_mem(0);
+        want[6] = Insn::ld_mem(0);
         want.insert(5, Insn::st(0));
         optimize(&mut insns);
         assert_eq!(insns, want);

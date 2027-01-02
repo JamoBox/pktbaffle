@@ -19,6 +19,7 @@ Do not use these in filters you share with `tcpdump`.
 | `portrange 80 - 90` | `portrange 80-90`. libpcap needs a range to be one word | Deliberate |
 | `ip[10-2] = 0`, `len-14 > 100`, `64-ip[8] = 3` | Subtraction. libpcap needs spaces around the `-` | Deliberate |
 | `ip[8] / ip[0] = 1`, `ip[8] % ip[0] = 1`, `ip[0] / (0 + 2) = 1`, `ip[0] >> (32 - 4) = 0` | Only the value of a divisor or shift count matters. libpcap goes by the first number in it, even the offset of a field. See [Raw byte access](filter-syntax.md#raw-byte-access) | Deliberate |
+| `geneve and ip protochain 6`, `geneve and ip6 protochain 58` | The header chain of the packet inside. libpcap has no `protochain` after headers of variable length | Deliberate |
 
 ## Rejected here, accepted by libpcap
 
@@ -36,6 +37,7 @@ Do not use these in filters you share with `tcpdump`.
 Also:
 
 - **Link types** (gap): only the four that [pktbaffle supports](usage.md#link-types), so the keywords for 802.11, ATM, SS7 and `pflog` are errors, as they are in libpcap on these link types.
+- **Ethernet keywords that may follow a `geneve` that did not match** (deliberate): `geneve or vlan` and `not geneve and ether host 00:11:22:33:44:55` are errors on `RawIp`, `LinuxSll` and `BsdLoopback`, as there they test a packet without an Ethernet header. libpcap compiles them, with an undefined result.
 - **`gateway`** (deliberate): needs name lookups too. libpcap builds with IPv6 support, which are the usual ones, reject it as well.
 - **Long programs** (deliberate): a classic program over 4096 instructions is a `CodegenError`. libpcap's `pcap_compile` returns it, and `pcap_setfilter` then fails. See [Classic BPF](usage.md#classic-bpf-targetclassic).
 
@@ -52,9 +54,7 @@ Also:
 | `pppoes and ifindex 1` | Reads the interface index | Reads another field | Deliberate |
 | `pppoes and inbound`, `pppoes and outbound` | Reads the direction | Reads another field | Deliberate |
 | `geneve or ip`, `not geneve and ip`, `geneve 1 or geneve 2`, on packets that the first `geneve` does not match | What follows it tests the packet itself | Undefined: uses offsets it never stored | Deliberate |
-| `geneve and ether[0] = 0x45`, with no Ethernet header inside | No match, like `ether host` | Reads the start of the packet inside | Deliberate |
 | `geneve and vlan and ip`, with no Ethernet header inside | Finds what is behind the tag | Reads the wrong bytes | Deliberate |
-| `geneve and ip protochain 6` | Works | An error: no `protochain` after headers of variable length | Deliberate |
 | `host 10.0.0.1 or ip host (10.0.0.1 or 10.0.0.2)` | Matches packets from 10.0.0.2 | Misses them: its optimiser drops that check (`tcpdump -O` matches them) | Deliberate |
 | `0 % ip[1] = 0` | Matches IPv4 packets where `ip[1]` is not 0 | Matches every packet: its optimiser drops the checks (`tcpdump -O` agrees with pktbaffle) | Deliberate |
 | `ip` and `ip6` on `LinkType::BsdLoopback` (`DLT_NULL`) | Goes by the version in the IP header, so captures from any system work | Goes by the address family before it. For IPv6 it knows the values of the BSDs and macOS in files, and only that of the system it runs on otherwise | Deliberate |

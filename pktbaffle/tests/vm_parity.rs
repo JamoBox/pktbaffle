@@ -2107,22 +2107,26 @@ fn geneve_moves_the_rest_of_the_filter() {
     }
 }
 
-/// Without an Ethernet header inside there is nothing for Ethernet primitives to
-/// match. libpcap 1.10.3 agrees except on `ether[...]`, which it reads from the
-/// start of the payload.
+/// Without an Ethernet header inside, MAC address primitives do not match, and
+/// `ether[...]` counts from the start of the payload, as in libpcap 1.10.4.
 #[test]
-fn ethernet_primitives_need_a_frame_inside_geneve() {
-    let ip = &geneve_outers()[0];
-    let frame = eth_geneve(ip, 2, 100, 0x0800, &ip_packet(false, None, 6));
-    for filter in [
-        "geneve and ether src aa:bb:cc:dd:ee:ff",
-        "geneve and ether multicast",
-        "geneve and ether[0] = 0x45",
-        "geneve and ether[len - len] = 0x45",
-    ] {
-        assert!(!run_filter(filter, &frame), "{filter}");
+fn geneve_without_a_frame_inside() {
+    let inner = ip_packet(false, None, 6);
+    for outer in geneve_outers() {
+        let frame = eth_geneve(&outer, 2, 100, 0x0800, &inner);
+        for (filter, want) in [
+            ("geneve and ether src aa:bb:cc:dd:ee:ff", false),
+            ("geneve and ether multicast", false),
+            ("geneve and ether[0] = 0x45", true),
+            ("geneve and ether[0] != 0x45", false),
+            ("geneve and not ether[0] = 0x45", false),
+            ("geneve and ether[len - len] = 0x45", true),
+            ("geneve and ether[9] = ip[9] and tcp", true),
+            ("geneve and ether[0] = 0x46 or ip", true),
+        ] {
+            assert_eq!(run_filter(filter, &frame), want, "{filter}");
+        }
     }
-    assert!(run_filter("geneve and not ether[0] = 0x45 and ip", &frame));
 }
 
 /// The tag in the metadata is that of the outer frame, so as in libpcap 1.10.3 a
