@@ -38,7 +38,7 @@ sudo setcap cap_net_raw=ep ./your_binary
 
 **Interface names:** Use the names shown by `ip link` or `ifconfig` (e.g., `eth0`, `enp3s0`, `wlan0`, `lo`).
 
-**Link type:** Determined automatically by reading `/sys/class/net/<iface>/type`. Ethernet NICs and the loopback interface both report `Ethernet` (the kernel prepends a synthetic Ethernet header on loopback for `AF_PACKET`). Interfaces whose packets start with the IP header, such as TUN, WireGuard, PPP, GRE and other IP tunnels, report `RawIp`. All others, such as Wi-Fi in monitor mode, CAN and netlink monitor, are [not supported](#unsupported-link-types).
+**Link type:** Determined automatically by reading `/sys/class/net/<iface>/type`. Ethernet NICs and the loopback interface both report `Ethernet` (the kernel prepends a synthetic Ethernet header on loopback for `AF_PACKET`). Interfaces whose packets start with the IP header, such as TUN, WireGuard, PPP, GRE and other IP tunnels, report `RawIp`. GRE tunnels without a fixed unicast remote address also report `RawIp`, but their packets start with the outer IP and GRE headers, so filter strings see those, not the packet inside. All others, such as Wi-Fi in monitor mode, CAN and netlink monitor, are [not supported](#unsupported-link-types).
 
 ```rust
 // All interfaces (including loopback)

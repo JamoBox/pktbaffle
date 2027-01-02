@@ -183,7 +183,7 @@ fn arphrd_to_datalink(arphrd: u32) -> DataLink {
         | 512 | 519 // PPP, RAWIP
         | 768 | 769 | 776 // TUNNEL, TUNNEL6, SIT
         | 778 | 779 | 823 // IPGRE, PIMREG, IP6GRE
-        | 821 | 825 // PHONET_PIPE, 6LOWPAN
+        | 19 | 821 | 825 // ATM (classical IP), PHONET_PIPE, 6LOWPAN
         | 0xFFFE | 0xFFFF // NONE (TUN, WireGuard), VOID
         => DataLink::RAW,
         _ => DataLink::Unknown(arphrd),
@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn only_raw_ip_interfaces_are_raw_ip() {
         let raw = [
-            15, 256, 257, 258, 259, 264, 512, 518, 519, 768, 769, 776, 778, 779, 821, 823, 825,
+            15, 19, 256, 257, 258, 259, 264, 512, 518, 519, 768, 769, 776, 778, 779, 821, 823, 825,
             0xFFFE, 0xFFFF,
         ];
         for arphrd in 0..=0xFFFF {
