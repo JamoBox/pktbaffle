@@ -561,6 +561,16 @@ mod parity {
         "pppoes",
         "pppoes 7",
         "pppoed",
+        // ── Geneve
+        "geneve",
+        "geneve 100",
+        "not geneve",
+        "udp and not geneve",
+        "geneve or tcp port 80",
+        "geneve 100 and tcp port 80",
+        "geneve and ether src aa:bb:cc:dd:ee:ff",
+        "geneve and ip protochain 6",
+        "geneve and tcp[((tcp[12] & 0xf0) >> 2):4] = 0x47455420",
         // ── length
         "less 100",
         "greater 100",
@@ -684,16 +694,14 @@ mod parity {
     /// Named packets every filter is run against.
     fn corpus() -> Vec<(&'static str, Vec<u8>)> {
         let full = tcp(IP_A, IP_B, 1234, 80);
+        let get = [&tcp_with_ip_options(1234, 80), &b"GET / HTTP/1.1"[..]].concat();
         vec![
             ("tcp_a_b_1234_80", full.clone()),
             ("tcp_b_a_80_1234", tcp(IP_B, IP_A, 80, 1234)),
             ("tcp_c_a_5555_443", tcp(IP_C, IP_A, 5555, 443)),
             ("tcp_a_a_1000_2000", tcp(IP_A, IP_A, 1000, 2000)),
             ("tcp_ip_options", tcp_with_ip_options(1234, 80)),
-            (
-                "tcp_get",
-                [&tcp_with_ip_options(1234, 80), &b"GET / HTTP/1.1"[..]].concat(),
-            ),
+            ("tcp_get", get.clone()),
             (
                 "tcp_mac_swapped",
                 eth_ipv4_tcp(MAC_A, MAC_B, IP_A, IP_B, 1234, 80, 0x02, 0),
@@ -747,6 +755,14 @@ mod parity {
             ("mpls_mcast_100", eth_mpls(0x8848, 100)),
             ("pppoes_7", eth_pppoe(0x8864, 7)),
             ("pppoed", eth_pppoe(0x8863, 0)),
+            (
+                "geneve_100",
+                eth_geneve(&ipv4(17)[14..34], 2, 100, 0x6558, &get),
+            ),
+            (
+                "geneve_200_ipv6",
+                eth_geneve(&ipv6(None, 17)[14..54], 0, 200, 0x0800, &get[14..]),
+            ),
             ("ipv4_frag_tcp", ipv4_non_first_fragment()),
             ("runt_10", full[..10].to_vec()),
             ("eth_only_14", full[..14].to_vec()),

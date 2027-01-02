@@ -32,7 +32,6 @@ Do not use these in filters you share with `tcpdump`.
 | `portrange 80-90-100`, `portrange 80-90x` | An error. libpcap ignores what follows the second number | Deliberate |
 | `inbound`, `outbound` | On all link types but `LinuxSll` they need `codegen::compile_linux_live`, as only a live Linux socket knows the direction. libpcap compiles them for any handle on Linux. See [Packet direction](filter-syntax.md#packet-direction) | Deliberate |
 | `ifindex 1` | Needs `codegen::compile_linux_live`, for every link type, as the packet does not say. libpcap compiles it for any handle on Linux except a capture file. XDP programs could read the interface too, but `Target::Extended` does not support that yet. See [Network interface](filter-syntax.md#network-interface) | Deliberate, but a gap for XDP |
-| `geneve`, `geneve 100` | `udp dst port 6081` matches the outer packets ([#196](https://github.com/JamoBox/pktbaffle/issues/196)) | Gap |
 
 Also:
 
@@ -52,6 +51,10 @@ Also:
 | `byte 0 & 1`, `byte 0 \| 1` | Test byte 0 of the frame | Never reads the byte: tests whatever value the filter loaded last | Deliberate |
 | `pppoes and ifindex 1` | Reads the interface index | Reads another field | Deliberate |
 | `pppoes and inbound`, `pppoes and outbound` | Reads the direction | Reads another field | Deliberate |
+| `geneve or ip`, `not geneve and ip`, `geneve 1 or geneve 2`, on packets that the first `geneve` does not match | What follows it tests the packet itself | Undefined: uses offsets it never stored | Deliberate |
+| `geneve and ether[0] = 0x45`, with no Ethernet header inside | No match, like `ether host` | Reads the start of the packet inside | Deliberate |
+| `geneve and vlan and ip`, with no Ethernet header inside | Finds what is behind the tag | Reads the wrong bytes | Deliberate |
+| `geneve and ip protochain 6` | Works | An error: no `protochain` after headers of variable length | Deliberate |
 | `host 10.0.0.1 or ip host (10.0.0.1 or 10.0.0.2)` | Matches packets from 10.0.0.2 | Misses them: its optimiser drops that check (`tcpdump -O` matches them) | Deliberate |
 | `0 % ip[1] = 0` | Matches IPv4 packets where `ip[1]` is not 0 | Matches every packet: its optimiser drops the checks (`tcpdump -O` agrees with pktbaffle) | Deliberate |
 | `ip` and `ip6` on `LinkType::BsdLoopback` (`DLT_NULL`) | Goes by the version in the IP header, so captures from any system work | Goes by the address family before it. For IPv6 it knows the values of the BSDs and macOS in files, and only that of the system it runs on otherwise | Deliberate |

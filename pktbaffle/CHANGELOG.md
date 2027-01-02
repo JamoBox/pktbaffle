@@ -51,8 +51,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `clnp`, `esis`, `isis` and `llc`. Also `iso proto`, `carp` (IP protocol 112,
   like `vrrp`), `link` as another word for `ether`, and the names
   `ether proto` lacked, such as `\ipx` and `\stp`. Unlike in libpcap 1.10.3,
-  `isis`, `esis` and `clnp` also work on `LinkType::LinuxSll`. `geneve` is still
-  an error, which now says so. As `isis` is now a keyword, `proto isis` needs a
+  `isis`, `esis` and `clnp` also work on `LinkType::LinuxSll`. As `isis` is now a keyword, `proto isis` needs a
   backslash, as in libpcap: `proto \isis`.
 - **LLC types, DECnet addresses and IS-IS PDU types** (#297), as in libpcap:
   `llc rr`, `llc u` and the like; `decnet host 10.1`, also with `src` and `dst`;
@@ -68,6 +67,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`ifindex N`** (#307), the index of the network interface, and
   `ast::Primitive::Ifindex`. As it is in the metadata of a Linux socket, only
   `codegen::compile_linux_live` takes it.
+- **`geneve` and `geneve N`** (#196), as in libpcap, for both targets and every
+  link type, and `ast::Primitive::Geneve`. What follows it in the filter is about
+  the packet inside: `geneve 100 and host 10.1.1.1`. For packets that are not
+  Geneve it is about the packet itself, where libpcap reads uninitialised memory.
 - **`ebpf::Insn::sub64_reg`**, next to `add64_reg`.
 - **`LinkType::BsdLoopback`** (#315) for `DLT_NULL` captures: loopback on macOS and
   Npcap's loopback adapter on Windows. It works for either byte order and every

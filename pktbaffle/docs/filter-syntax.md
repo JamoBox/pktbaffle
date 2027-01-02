@@ -8,6 +8,7 @@
 - [Ethernet and link layer](#ethernet-and-link-layer)
 - [Link-layer protocols](#link-layer-protocols)
 - [VLAN and MPLS](#vlan-and-mpls)
+- [Geneve](#geneve)
 - [Packet direction](#packet-direction)
 - [Network interface](#network-interface)
 - [Broadcast and multicast](#broadcast-and-multicast)
@@ -347,6 +348,24 @@ As libpcap does for a live handle, the first `vlan` of the filter then looks in 
 If the tag was in the metadata, the headers after it have not moved, so raw offsets differ between the two: in `vlan and ether[12:2] = 0x800`, libpcap and pktbaffle read the EtherType of a received frame, but the TPID of one that still has its tag.
 
 As in libpcap, `vlan` and `mpls` are a `CodegenError` for every link type but `LinkType::Ethernet`. `mpls` inside a PPPoE session (`pppoes and mpls`) works on `LinuxSll`.
+
+## Geneve
+
+```
+geneve                    # UDP to port 6081 with a Geneve header of version 0
+geneve 100                # virtual network identifier (VNI) 100 specifically
+geneve 100 and host 10.1.1.1
+geneve and vlan 5 and tcp port 443
+udp and host 192.168.1.1 and geneve and arp
+```
+
+It works on every link type, and the number may be in parentheses, as for `vlan`. As in libpcap, everything after it in the filter is about the packet inside, so put tests for the outer headers first.
+
+For packets that `geneve` does not match, what follows is about the packet itself: `geneve 100 or geneve 200`, `geneve or tcp port 80` and `not geneve and ip` do what they say. libpcap has no defined result for these.
+
+If there is no Ethernet header inside, primitives that need one, such as `ether host` and `ether[0] = 1`, do not match.
+
+The program holds what follows a `geneve` a second time, for the packets inside. Two scratch slots hold offsets there, which leaves one for [arithmetic with `Target::Extended`](usage.md#errors-and-limitations).
 
 ## Packet direction
 
