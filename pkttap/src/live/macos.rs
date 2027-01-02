@@ -1,14 +1,16 @@
 //! macOS live capture via /dev/bpf* character devices + BIOCSETF.
 //!
 //! The kernel applies the cBPF filter via BIOCSETF before returning data,
-//! so only matching packets reach userspace. Each read() returns one or more
-//! BPF-framed packets; we parse the bpf_hdr prefix from each.
+//! so only matching packets reach userspace. If it refuses the program, we run
+//! the filter on each packet here instead, as libpcap does. Each read() returns
+//! one or more BPF-framed packets; we parse the bpf_hdr prefix from each.
 //!
 //! Injection ([`MacosInjector`]) uses the same device type in the other
 //! direction: each write() transmits one complete link-layer frame.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
@@ -62,6 +64,8 @@ pub struct MacosLive {
     buf_pos: usize,
     snaplen: usize,
     link_type: LinkType,
+    /// The filter, if the kernel refused it. It then passes every packet.
+    user_filter: Option<Program>,
 }
 
 impl MacosLive {
@@ -105,9 +109,15 @@ impl MacosLive {
             super::check(unsafe { libc::ioctl(fd.as_raw_fd(), BIOCPROMISC) })?;
         }
 
-        // Attach BPF filter
+        // Attach BPF filter. The kernel refuses programs of more than 512
+        // instructions and those with `mod` or `xor`, which it lacks. It gives
+        // EINVAL for an invalid program too, but a `Program` is always valid.
+        let mut user_filter = None;
         if let Some(prog) = filter(datalink)? {
-            set_filter(&fd, prog.instructions())?;
+            match set_filter(&fd, prog.instructions()) {
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => user_filter = Some(prog),
+                result => result?,
+            }
         }
 
         Ok(Self {
@@ -117,6 +127,7 @@ impl MacosLive {
             buf_pos: 0,
             snaplen: snaplen as usize,
             link_type: link_type_or_ethernet(datalink),
+            user_filter,
         })
     }
 
@@ -177,23 +188,30 @@ impl MacosLive {
             let fd = self.fd.as_raw_fd();
             self.buf_filled = match super::retry(|| unsafe { libc::read(fd, buf, len) }) {
                 Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
                 Err(e) => return Err(e.into()),
             };
             self.buf_pos = 0;
         }
     }
 
-    /// Parse the BPF frame at `buf_pos`, returning Copy index metadata and
-    /// advancing `buf_pos` past the (word-aligned) frame. Returns `None` if the
-    /// remaining buffer does not hold a complete frame, signalling the caller to
-    /// read a fresh batch. Delegates the pure offset arithmetic to
+    /// Parse the next BPF frame from `buf_pos` that passes `user_filter`,
+    /// returning Copy index metadata and advancing `buf_pos` past the
+    /// (word-aligned) frame. Returns `None` if the remaining buffer does not hold
+    /// such a frame, signalling the caller to read a fresh batch. Delegates to
     /// [`parse_bpf_frame`] so it can be unit-tested without a BPF device.
     fn parse_next_frame(&mut self) -> Option<FrameMeta> {
-        let (meta, next_pos) =
-            parse_bpf_frame(&self.buf, self.buf_pos, self.buf_filled, self.snaplen)?;
-        self.buf_pos = next_pos;
-        Some(meta)
+        let frame = parse_bpf_frame(
+            &self.buf,
+            self.buf_pos,
+            self.buf_filled,
+            self.snaplen,
+            self.user_filter.as_ref(),
+        );
+        // With none left, skip the rest, so that it is not filtered again if the
+        // next read() has no data.
+        self.buf_pos = frame.map_or(self.buf_filled, |(_, next_pos)| next_pos);
+        frame.map(|(meta, _)| meta)
     }
 }
 
@@ -209,43 +227,47 @@ struct FrameMeta {
     orig_len: u32,
 }
 
-/// Pure parser for the BPF frame at `buf[pos..filled]`. Returns the frame's
-/// index metadata and the word-aligned buffer position of the next frame, or
-/// `None` when the remaining bytes do not contain a complete header + caplen
-/// payload. Side-effect-free so it can be exercised by unit tests against a
-/// synthetic buffer.
+/// Pure parser for the BPF frames in `buf[pos..filled]`. Returns the index
+/// metadata of the first one that passes `filter` and the word-aligned buffer
+/// position of the next frame, or `None` when the remaining bytes do not contain
+/// such a frame with a complete header + caplen payload. Side-effect-free so it
+/// can be exercised by unit tests against a synthetic buffer.
 fn parse_bpf_frame(
     buf: &[u8],
-    pos: usize,
+    mut pos: usize,
     filled: usize,
     snaplen: usize,
+    filter: Option<&Program>,
 ) -> Option<(FrameMeta, usize)> {
     let hdr_size = std::mem::size_of::<libc::bpf_hdr>();
-    if pos + hdr_size > filled {
-        return None;
-    }
-    let hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(pos) as *const libc::bpf_hdr) };
-    let data_start = pos + hdr.bh_hdrlen as usize;
-    let cap = (hdr.bh_caplen as usize).min(snaplen);
-    let data_end = data_start + cap;
-    if data_end > filled {
-        return None;
-    }
+    while pos + hdr_size <= filled {
+        let hdr =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(pos) as *const libc::bpf_hdr) };
+        let start = pos + hdr.bh_hdrlen as usize;
+        let cap = hdr.bh_caplen as usize;
+        if start + cap > filled {
+            return None;
+        }
 
-    // Advance past this frame (BPF frames are word-aligned).
-    let frame_len = hdr.bh_hdrlen as usize + hdr.bh_caplen as usize;
-    let next_pos = pos + word_align(frame_len);
+        // Advance past this frame (BPF frames are word-aligned).
+        pos += word_align(hdr.bh_hdrlen as usize + cap);
 
-    Some((
-        FrameMeta {
-            start: data_start,
-            end: data_end,
-            ts_sec: hdr.bh_tstamp.tv_sec as u64,
-            ts_nsec: hdr.bh_tstamp.tv_usec as u32 * 1000,
-            orig_len: hdr.bh_datalen,
-        },
-        next_pos,
-    ))
+        // Like the kernel, filter on all captured bytes and not only the snaplen.
+        let data = &buf[start..start + cap];
+        if filter.is_none_or(|f| f.matches_with_len(data, hdr.bh_datalen)) {
+            return Some((
+                FrameMeta {
+                    start,
+                    end: start + cap.min(snaplen),
+                    ts_sec: hdr.bh_tstamp.tv_sec as u64,
+                    ts_nsec: hdr.bh_tstamp.tv_usec as u32 * 1000,
+                    orig_len: hdr.bh_datalen,
+                },
+                pos,
+            ));
+        }
+    }
+    None
 }
 
 /// Transmit-only BPF device backing [`crate::Injector`].
@@ -321,7 +343,7 @@ fn device_datalink(fd: &OwnedFd) -> Result<DataLink> {
 }
 
 /// Install a cBPF read filter on a BPF device (BIOCSETF).
-fn set_filter(fd: &OwnedFd, insns: &[pktbaffle::bpf::Insn]) -> Result<()> {
+fn set_filter(fd: &OwnedFd, insns: &[pktbaffle::bpf::Insn]) -> io::Result<()> {
     let bpf_prog = BpfProgram {
         bf_len: insns.len() as u32,
         bf_insns: insns.as_ptr(),
@@ -455,7 +477,7 @@ mod tests {
         let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0xee];
         let buf = frame_bytes(1234, 567_000, 5, &payload);
 
-        let (meta, next_pos) = parse_bpf_frame(&buf, 0, buf.len(), 65535).expect("frame");
+        let (meta, next_pos) = parse_bpf_frame(&buf, 0, buf.len(), 65535, None).expect("frame");
         assert_eq!(&buf[meta.start..meta.end], &payload);
         assert_eq!(meta.start, HDR_LEN);
         assert_eq!(meta.end, HDR_LEN + 5);
@@ -473,11 +495,11 @@ mod tests {
         buf.extend(frame_bytes(20, 0, 5, &p2));
         let filled = buf.len();
 
-        let (m1, next) = parse_bpf_frame(&buf, 0, filled, 65535).expect("frame 1");
+        let (m1, next) = parse_bpf_frame(&buf, 0, filled, 65535, None).expect("frame 1");
         assert_eq!(&buf[m1.start..m1.end], &p1);
         assert_eq!(m1.ts_sec, 10);
 
-        let (m2, _) = parse_bpf_frame(&buf, next, filled, 65535).expect("frame 2");
+        let (m2, _) = parse_bpf_frame(&buf, next, filled, 65535, None).expect("frame 2");
         assert_eq!(&buf[m2.start..m2.end], &p2);
         assert_eq!(m2.ts_sec, 20);
     }
@@ -486,23 +508,54 @@ mod tests {
     fn snaplen_truncates_captured_range() {
         let payload = [0u8; 100];
         let buf = frame_bytes(0, 0, 100, &payload);
-        let (meta, _) = parse_bpf_frame(&buf, 0, buf.len(), 20).expect("frame");
+        let (meta, _) = parse_bpf_frame(&buf, 0, buf.len(), 20, None).expect("frame");
         // Captured range is clamped to snaplen; orig_len still reflects datalen.
         assert_eq!(meta.end - meta.start, 20);
         assert_eq!(meta.orig_len, 100);
     }
 
     #[test]
+    fn user_filter_picks_the_frames() {
+        // Byte 30 is past the snaplen of 20, and `len` is the original length.
+        let filter = "ether[30] % 16 = 5 and len = 100";
+        let prog = pktbaffle::parse(filter)
+            .and_then(|e| pktbaffle::codegen::compile(&e, LinkType::Ethernet))
+            .unwrap();
+        let frame = |sec, byte, len| {
+            let mut payload = [0u8; 40];
+            payload[30] = byte;
+            frame_bytes(sec, 0, len, &payload)
+        };
+        let buf = [
+            frame(1, 0x46, 100), // byte differs
+            frame(2, 0x45, 100),
+            frame(3, 0x45, 40), // length differs
+            frame(4, 0x15, 100),
+            frame(5, 0, 100),
+        ]
+        .concat();
+
+        let mut pos = 0;
+        let mut got = Vec::new();
+        while let Some((m, next)) = parse_bpf_frame(&buf, pos, buf.len(), 20, Some(&prog)) {
+            assert_eq!((m.end - m.start, m.orig_len), (20, 100));
+            got.push(m.ts_sec);
+            pos = next;
+        }
+        assert_eq!(got, [2, 4]);
+    }
+
+    #[test]
     fn incomplete_header_returns_none() {
         let buf = frame_bytes(0, 0, 4, &[1, 2, 3, 4]);
         // Pretend the kernel only filled the first few bytes of the header.
-        assert!(parse_bpf_frame(&buf, 0, 4, 65535).is_none());
+        assert!(parse_bpf_frame(&buf, 0, 4, 65535, None).is_none());
     }
 
     #[test]
     fn payload_past_filled_returns_none() {
         let buf = frame_bytes(0, 0, 10, &[0u8; 10]);
         // Header is complete but the claimed caplen runs past `filled`.
-        assert!(parse_bpf_frame(&buf, 0, HDR_LEN + 4, 65535).is_none());
+        assert!(parse_bpf_frame(&buf, 0, HDR_LEN + 4, 65535, None).is_none());
     }
 }
