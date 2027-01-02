@@ -44,7 +44,7 @@ The owned form of a captured packet produced by `PacketRef::to_owned()`.
 _Avoid_: frame, buffer
 
 **VM**:
-The software cBPF interpreter in `pktbaffle` (behind the `vm` feature) that evaluates a Program against raw packet bytes in userspace. Used for file-based filtering where the kernel is not involved.
+The software cBPF interpreter in `pktbaffle` (behind the `vm` feature) that evaluates a Program against raw packet bytes in userspace. Used where the kernel does not filter: for capture files, and for live captures whose filter the macOS kernel refuses.
 _Avoid_: interpreter, evaluator, engine
 
 **Capture buffer**:
