@@ -6,7 +6,7 @@ Cross-platform packet capture with [pktbaffle](../pktbaffle/) filter expressions
 
 ```toml
 [dependencies]
-pkttap = "0.5"
+pkttap = "0.6"
 ```
 
 Live capture and sending packets need:
@@ -22,7 +22,7 @@ Live capture and sending packets need:
 ```rust
 use pkttap::{Capture, Dump};
 
-// Live capture. The filter runs in the kernel.
+// Live capture. The filter runs in the kernel, where the kernel supports it.
 let mut cap = Capture::live("eth0")
     .promiscuous(true)
     .filter("tcp port 443")

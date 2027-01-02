@@ -4,7 +4,7 @@ All notable changes to **pkttap** are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2027-01-02
 
 ### Added
 
@@ -25,6 +25,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Breaking: `LinkType` is `#[non_exhaustive]`** (#315). A `match` on it needs a
   `_` arm.
+- **Breaking: pkttap now uses pktbaffle 0.4.** Code that passes a program to
+  `filter_program`, or uses pktbaffle's types next to pkttap's, has to move to
+  pktbaffle 0.4 too. Filter strings follow its changes, several of which change
+  what an existing filter matches or make it an error; the main ones are below,
+  and its changelog has the rest.
 - **Breaking: a filter string on an interface with an unsupported link type is an
   error** (#315, #325), as for files, e.g. Wi-Fi in monitor mode or netlink
   monitor. Such captures were

@@ -227,7 +227,7 @@ Enable the `vm` feature to run a classic BPF program against a byte slice in use
 
 ```toml
 [dependencies]
-pktbaffle = { version = "0.3", features = ["vm"] }
+pktbaffle = { version = "0.4", features = ["vm"] }
 ```
 
 ```rust
