@@ -15,7 +15,7 @@ Parses the filter syntax used by `tcpdump` and produces classic BPF (cBPF) or ex
 
 ```toml
 [dependencies]
-pktbaffle = "0.3"
+pktbaffle = "0.4"
 ```
 
 ```rust
@@ -34,7 +34,7 @@ Captures from live interfaces (Linux AF_PACKET, macOS /dev/bpf, Windows Npcap), 
 
 ```toml
 [dependencies]
-pkttap = "0.5"
+pkttap = "0.6"
 ```
 
 ```rust

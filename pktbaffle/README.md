@@ -8,7 +8,7 @@ A pure-Rust compiler for libpcap-style packet filter expressions. It takes the f
 
 ```toml
 [dependencies]
-pktbaffle = "0.3"
+pktbaffle = "0.4"
 ```
 
 Add `features = ["vm"]` for the software BPF interpreter, which matches packets in userspace.
