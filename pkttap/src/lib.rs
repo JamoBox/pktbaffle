@@ -30,8 +30,9 @@
 //! [`interfaces`] lists the names that [`Capture::live`] takes, and
 //! [`default_interface`] picks one. [`CaptureBuilder`] has the other options, such
 //! as the snaplen, and [`Capture::stats`] says whether packets were lost. The
-//! filter runs in the kernel, so packets that don't match cost little. Its syntax
-//! is described in the [filter reference].
+//! filter runs in the kernel, so packets that don't match cost little, except for
+//! the few filters that the macOS kernel refuses, which run in user space. Its
+//! syntax is described in the [filter reference].
 //!
 //! # Reading and writing files
 //!
