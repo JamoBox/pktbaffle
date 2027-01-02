@@ -17,6 +17,7 @@ all-features = true
 [dependencies]
 pktbaffle = { version = "0.3.0", path = "../pktbaffle", features = ["vm"] }
 pcap-file = "2"
+byteorder_slice = "3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # `live/linux.rs` and `live/macos.rs` use `libc::ifreq`, which was added in
