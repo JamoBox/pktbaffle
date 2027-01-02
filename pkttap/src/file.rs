@@ -18,6 +18,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+use byteorder_slice::{BigEndian, LittleEndian};
 use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::blocks::interface_description::{
     InterfaceDescriptionBlock, InterfaceDescriptionOption,
@@ -292,17 +293,13 @@ fn fetch_pcapng(
 ) -> Result<Option<PktMeta>> {
     loop {
         let endianness = r.section().endianness;
-        let block = match read(r.next_block(), failed) {
-            Ok(Some(block)) => block,
-            Ok(None) => return Ok(None),
-            Err(e) => {
-                // If only the contents of the block are bad, step over it. Not
-                // after an I/O error: the block may not be damaged.
-                if !matches!(e, Error::Pcap(PcapError::IoError(_))) {
-                    *failed = !matches!(r.next_raw_block(), Some(Ok(_)));
-                }
-                return Err(e);
-            }
+        let Some(raw) = read(r.next_raw_block(), failed)? else {
+            return Ok(None);
+        };
+        // The reader has moved past the block, so bad contents don't end the capture.
+        let block = match endianness {
+            Endianness::Little => raw.try_into_block::<LittleEndian>()?,
+            Endianness::Big => raw.try_into_block::<BigEndian>()?,
         };
         let (data, interface, raw_ts, orig_len) = match block {
             // `pcap-file` ignores the resolution and takes the field for nanoseconds.

@@ -87,8 +87,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Reading a damaged file ends** (#317). If the file ends in the middle of a
   packet, or a captured length in a pcap file is corrupt, `next()` returns the
   error once and then `Ok(None)`. After a pcapng block with bad contents but an
-  intact length, it goes on with the next block. It returned the same error on
-  every call, so a program that skips errors never finished.
+  intact length, it goes on with the next block, unless it is an interface or
+  section header block, which later packets depend on. It returned the same error
+  on every call, so a program that skips errors never finished.
 - **pcapng timestamps use the resolution and offset of their interface**
   (#312). They were always taken for nanoseconds, so packets from files in
   microseconds, the default of the format, were dated January 1970. A timestamp

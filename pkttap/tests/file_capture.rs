@@ -532,20 +532,24 @@ fn bad_pcapng_blocks_are_stepped_over() {
     let (a, b) = ([1u8; 20], [2u8; 24]);
     let good = common::pcapng_bytes(&[ETHERNET], &[(0, &a), (0, &b)]);
     let second = 48 + 32 + a.len();
-    let block = |kind: u32, body: &[u8]| {
-        let len = (12 + body.len() as u32).to_le_bytes();
-        [&kind.to_le_bytes()[..], &len, body, &len].concat()
+    let block = |kind, fields: &[u32], rest: &[u8]| {
+        common::pcapng_block(Endianness::Little, kind, fields, rest)
     };
-    let packet = |captured: u32, rest: &[u8]| {
-        let fields = [0, 0, 0, captured, 20].map(u32::to_le_bytes).concat();
-        block(6, &[&fields, &a[..], rest].concat())
-    };
+    let packet =
+        |captured, options: &[u8]| block(6, &[0, 0, 0, captured, 20], &[&a[..], options].concat());
     for (name, bad) in [
         ("captured length", packet(0x7fff_ffff, &[])),
         // `epb_flags` with a length of 200.
         ("option", packet(20, &[2, 0, 200, 0])),
         // An IPv4 record of 2 bytes.
-        ("name resolution", block(4, &[1, 0, 2, 0, 9, 9, 0, 0])),
+        ("name resolution", block(4, &[], &[1, 0, 2, 0, 9, 9, 0, 0])),
+        // `pcap-file` takes the next two for blocks that it has not fully read.
+        ("name resolution without an end", block(4, &[], &[])),
+        // `isb_ifrecv` with a length of 4 instead of 8.
+        (
+            "statistics option",
+            block(5, &[0, 0, 0], &[4, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+        ),
     ] {
         let mut bytes = good.clone();
         bytes.splice(second..second, bad);
@@ -554,6 +558,29 @@ fn bad_pcapng_blocks_are_stepped_over() {
         assert_eq!(cap.next().unwrap().unwrap().data(), a, "{name}");
         assert!(cap.next().is_err(), "{name}");
         assert_eq!(cap.next().unwrap().unwrap().data(), b, "{name}");
+        assert!(cap.next().unwrap().is_none(), "{name}");
+    }
+}
+
+/// The packets after a bad interface or section header block depend on it, so
+/// they can't be read.
+#[test]
+fn bad_interface_and_section_blocks_end_the_capture() {
+    let pkt = [1u8; 20];
+    let good = common::pcapng_bytes(&[ETHERNET], &[(0, &pkt)]);
+    let block = |kind, fields: &[u32], rest: &[u8]| {
+        common::pcapng_block(Endianness::Little, kind, fields, rest)
+    };
+    for (name, bad) in [
+        // `if_tsresol` with a length of 200.
+        ("interface", block(1, &[1, 0], &[9, 0, 200, 0])),
+        ("section header", block(0x0A0D0D0A, &[0, 1, 0, 0], &[])),
+    ] {
+        // The good file after it must not be read either.
+        let tmp = common::temp_file(&[&good[..], &bad, &good].concat());
+        let mut cap = Capture::from_file(tmp.path()).open().unwrap();
+        assert_eq!(cap.next().unwrap().unwrap().data(), pkt, "{name}");
+        assert!(cap.next().is_err(), "{name}");
         assert!(cap.next().unwrap().is_none(), "{name}");
     }
 }
@@ -685,22 +712,9 @@ fn pcapng_packet_block_timestamp() {
     const TS: u64 = 1_700_000_000_123_456;
     for endianness in [Endianness::Little, Endianness::Big] {
         let mut bytes = pcapng_with_timestamp(endianness, vec![], 0);
-        for field in [
-            2u32, // block type
-            36,
-            0, // interface and drop count
-            (TS >> 32) as u32,
-            TS as u32,
-            4, // captured length
-            4, // original length
-            0, // data
-            36,
-        ] {
-            bytes.extend(match endianness {
-                Endianness::Little => field.to_le_bytes(),
-                Endianness::Big => field.to_be_bytes(),
-            });
-        }
+        // Interface and drop count, timestamp, captured and original length.
+        let fields = [0, (TS >> 32) as u32, TS as u32, 4, 4];
+        bytes.extend(common::pcapng_block(endianness, 2, &fields, &[0; 4]));
         let got = common::read_all(common::temp_file(&bytes).path());
         assert_eq!(
             got[1].timestamp(),
