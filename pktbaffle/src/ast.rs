@@ -278,6 +278,16 @@ pub enum Primitive {
         /// The session ID, or `None` for any.
         session_id: Option<u16>,
     },
+    /// Match Geneve packets, UDP to port 6081 with a Geneve header of version 0:
+    /// `geneve`, `geneve 100`.
+    ///
+    /// For packets that match, everything after this primitive in the filter is
+    /// about the packet inside. For others it is about the packet itself, as if
+    /// this were not there.
+    Geneve {
+        /// The virtual network identifier (0–16777215), or `None` for any.
+        vni: Option<u32>,
+    },
     /// The IPv4 header or an AH after it names this protocol: `ip protochain N`.
     /// Looks past up to 8 headers.
     IpProtoChain(u8),

@@ -157,6 +157,7 @@ fn translate(prog: &[bpf::Insn]) -> Result<Vec<Insn>> {
             }
             (bpf::BPF_ST, _) if insn.k < CACHE_SLOTS => out.extend(copy(R7 + insn.k as u8, R4)),
             (bpf::BPF_MISC, bpf::BPF_TAX) => out.push(Insn::mov64_reg(R6, R4)),
+            (bpf::BPF_MISC, bpf::BPF_TXA) => out.extend(copy(R4, R6)),
             (bpf::BPF_ALU, _) if src == R6 => {
                 match insn.code & 0xf0 {
                     // Classic BPF drops the packet; eBPF makes a quotient 0

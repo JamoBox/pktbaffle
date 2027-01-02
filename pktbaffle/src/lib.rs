@@ -89,6 +89,7 @@
 //! | `ether host aa:bb:cc:dd:ee:ff` | Ethernet MAC address |
 //! | `vlan 100` | VLAN-tagged, ID 100 |
 //! | `mpls` | Any MPLS-labeled packet |
+//! | `geneve 100 and tcp` | TCP inside Geneve, VNI 100 |
 //! | `ip multicast` | IPv4 destination 224.0.0.0 or above |
 //! | `ip6 and tcp port 80` | IPv6 HTTP traffic |
 //! | `len <= 64` | Packets ≤ 64 bytes |

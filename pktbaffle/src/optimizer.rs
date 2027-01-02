@@ -170,8 +170,9 @@ fn thread_jumps(insns: &[Insn], targets: &mut [[usize; 2]]) {
 ///
 /// Two equal numbers stand for the same value, whichever path led to them. A
 /// load is identified by its opcode, its offset and, if indirect, the number
-/// of the X it adds. Where paths with different values join, the register
-/// gets a new number.
+/// of the X it adds, and the scratch slots programs may use are followed like
+/// A and X. Where paths with different values join, the register gets a new
+/// number.
 ///
 /// cBPF jumps are strictly forward, so a single in-order sweep that meets
 /// the out-states of all predecessor edges (fall-through and jump alike) is
@@ -183,22 +184,24 @@ fn number_values(insns: &[Insn], targets: &[[usize; 2]]) -> (Vec<u32>, Vec<bool>
     let mut numbers = vec![0; insns.len()];
     let mut redundant = vec![false; insns.len()];
     let mut loads: HashMap<(u16, u32, u32), u32> = HashMap::new();
-    // 0 and 1 are what A and X hold on entry.
-    let mut last = 1;
+    // What A, X and the scratch slots hold on entry.
+    const STATE: usize = 2 + CACHE_SLOTS as usize;
+    let entry: [u32; STATE] = std::array::from_fn(|i| i as u32);
+    let mut last = STATE as u32 - 1;
     let mut fresh = || {
         last += 1;
         last
     };
-    // `[A, X]` before each instruction; `None` until a predecessor edge
-    // reaches it. Instructions never reached propagate nothing.
-    let mut in_state: Vec<Option<[u32; 2]>> = vec![None; insns.len() + 1];
-    in_state[0] = Some([0, 1]);
+    // `[A, X, M[0], ..]` before each instruction; `None` until a predecessor
+    // edge reaches it. Instructions never reached propagate nothing.
+    let mut in_state = vec![None; insns.len() + 1];
+    in_state[0] = Some(entry);
 
     for (i, &insn) in insns.iter().enumerate() {
         let Some(mut state) = in_state[i] else {
             continue;
         };
-        let [a, x] = state;
+        let [a, x, ..] = state;
         let class = insn.code & 0x07;
         let mode = insn.code & 0xe0;
         let to_a = writes_a(insn);
@@ -209,6 +212,9 @@ fn number_values(insns: &[Insn], targets: &[[usize; 2]]) -> (Vec<u32>, Vec<bool>
                     let key = (insn.code, insn.k, base);
                     *loads.entry(key).or_insert_with(&mut fresh)
                 }
+                BPF_LD | BPF_LDX if mode == BPF_MEM && insn.k < CACHE_SLOTS => {
+                    state[2 + insn.k as usize]
+                }
                 BPF_MISC => [a, x][to_a as usize],
                 _ => fresh(),
             };
@@ -216,6 +222,8 @@ fn number_values(insns: &[Insn], targets: &[[usize; 2]]) -> (Vec<u32>, Vec<bool>
             redundant[i] = *reg == number;
             *reg = number;
             numbers[i] = number;
+        } else if (class == BPF_ST || class == BPF_STX) && insn.k < CACHE_SLOTS {
+            state[2 + insn.k as usize] = if class == BPF_ST { a } else { x };
         }
         if class == BPF_RET {
             continue;
@@ -396,7 +404,7 @@ fn cache_loads(
         };
         busy.push((slot, from, to));
         for i in at {
-            insns[i] = Insn::stmt(BPF_LD | BPF_MEM, slot);
+            insns[i] = Insn::ld_mem(slot);
         }
         // A later load has no reuse, and may find the slot taken.
         for &i in loads[bit].iter().filter(|&&i| i < to) {
@@ -567,9 +575,6 @@ mod tests {
     fn ret_drop() -> Insn {
         Insn::ret_k(BPF_DROP)
     }
-    fn ld_mem(k: u32) -> Insn {
-        Insn::stmt(BPF_LD | BPF_MEM, k)
-    }
 
     #[test]
     fn dedup_removes_repeated_load() {
@@ -726,7 +731,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[3] = ld_mem(0);
+        want[3] = Insn::ld_mem(0);
         want.insert(1, Insn::st(0));
         optimize(&mut insns);
         assert_eq!(insns, want);
@@ -790,7 +795,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[2] = ld_mem(0);
+        want[2] = Insn::ld_mem(0);
         want.insert(1, Insn::st(0));
         optimize(&mut insns);
         assert_eq!(insns, want);
@@ -848,7 +853,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[3] = ld_mem(1);
+        want[3] = Insn::ld_mem(1);
         want.insert(1, Insn::st(1));
         optimize(&mut insns);
         assert_eq!(insns, want);
@@ -869,7 +874,7 @@ mod tests {
             ret_drop(),
         ];
         let mut want = insns.clone();
-        want[6] = ld_mem(0);
+        want[6] = Insn::ld_mem(0);
         want.insert(5, Insn::st(0));
         optimize(&mut insns);
         assert_eq!(insns, want);

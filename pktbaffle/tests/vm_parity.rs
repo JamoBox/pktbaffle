@@ -1978,6 +1978,177 @@ fn encapsulation_on_linux_sll() {
     }
 }
 
+// ── Geneve (#196) ────────────────────────────────────────────────────────────
+
+/// IP headers for around Geneve: IPv4, IPv4 with options, IPv6.
+fn geneve_outers() -> [Vec<u8>; 3] {
+    let ip4 = ip_packet(false, None, 17)[..20].to_vec();
+    let mut ip4_options = [&ip4[..], &[1; 8]].concat();
+    ip4_options[0] = 0x47;
+    [ip4, ip4_options, ip_packet(true, None, 17)[..40].to_vec()]
+}
+
+/// libpcap 1.10.3's verdicts (`pcap_compile` + `pcap_offline_filter` on
+/// DLT_EN10MB) for the frames in [`geneve_has_libpcap_verdicts`], in that order.
+const GENEVE_VERDICTS: &[(&str, [u8; 9])] = &[
+    ("geneve", [1, 1, 1, 1, 1, 0, 0, 0, 0]),
+    ("geneve 100", [1, 1, 0, 1, 0, 0, 0, 0, 0]),
+    ("geneve 101", [0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ("geneve (0xffffff)", [0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("not geneve", [0, 0, 0, 0, 0, 1, 1, 1, 1]),
+    ("not geneve 100", [0, 0, 1, 0, 1, 1, 1, 1, 1]),
+    ("udp and geneve", [1, 1, 1, 1, 1, 0, 0, 0, 0]),
+    ("geneve and ip", [1, 1, 0, 1, 0, 0, 0, 0, 0]),
+    ("geneve and ip6", [0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    ("geneve 100 and host 10.1.1.1", [1, 1, 0, 0, 0, 0, 0, 0, 0]),
+    (
+        "geneve 100 and not host 10.1.1.1",
+        [0, 0, 0, 1, 0, 0, 0, 0, 0],
+    ),
+    ("geneve and tcp port 80", [1, 1, 0, 0, 1, 0, 0, 0, 0]),
+    ("geneve and udp dst port 80", [0, 0, 0, 1, 0, 0, 0, 0, 0]),
+    (
+        "geneve and vlan 5 and tcp port 443",
+        [0, 0, 1, 0, 0, 0, 0, 0, 0],
+    ),
+    ("geneve and tcp[13] = 2", [1, 1, 0, 0, 0, 0, 0, 0, 0]),
+    (
+        "geneve and ether src aa:bb:cc:dd:ee:ff",
+        [1, 1, 1, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        "geneve and not ether multicast",
+        [0, 0, 0, 1, 1, 0, 0, 0, 0],
+    ),
+    ("geneve and ether proto 0x86dd", [0, 0, 0, 0, 1, 0, 0, 0, 0]),
+    (
+        "geneve 100 and (tcp or udp) and dst port 80",
+        [1, 1, 0, 1, 0, 0, 0, 0, 0],
+    ),
+];
+
+#[test]
+fn geneve_has_libpcap_verdicts() {
+    let [ip4, ip4_options, ip6] = geneve_outers();
+    let inner = tcp([10, 1, 1, 1], [10, 2, 2, 2], 1234, 80);
+    let inner_vlan = eth_vlan_ipv4_tcp(5, IP_A, IP_B, 1234, 443, 2);
+    let first = eth_geneve(&ip4, 0, 100, 0x6558, &inner);
+    let (mut version_1, mut fragment) = (first.clone(), first.clone());
+    version_1[42] |= 0x40;
+    fragment[21] = 1;
+    let frames = [
+        first,
+        eth_geneve(&ip6, 2, 100, 0x6558, &inner),
+        eth_geneve(&ip4_options, 1, 200, 0x6558, &inner_vlan),
+        // Without an Ethernet header inside.
+        eth_geneve(&ip4, 1, 100, 0x0800, &ip_packet(false, None, 17)),
+        eth_geneve(&ip6, 0, 0xff_ffff, 0x86dd, &ip_packet(true, None, 6)),
+        version_1,
+        fragment,
+        udp(IP_A, IP_B, 1234, 53),
+        tcp(IP_A, IP_B, 1234, 80),
+    ];
+    check_verdicts(&[LinkType::Ethernet], GENEVE_VERDICTS, &frames);
+}
+
+/// Behind `geneve` a filter gives the verdict it gives for the inner frame
+/// alone, and after a `geneve` that does not match the one it gives for the
+/// packet itself. libpcap 1.10.3 reads uninitialised memory for the latter.
+#[test]
+fn geneve_moves_the_rest_of_the_filter() {
+    let links = [LinkType::Ethernet, LinkType::RawIp, LinkType::LinuxSll];
+    let [ip4, ip4_options, ip6] = geneve_outers();
+    let nested = eth_geneve(&ip6, 1, 7, 0x6558, &tcp(IP_A, IP_B, 1234, 80));
+    let plain: Vec<_> = encap_frames().into_iter().chain([nested]).collect();
+    let mut wrapped = Vec::new();
+    for (n, frame) in plain.iter().enumerate() {
+        let (outer, options) = [(&ip4, 0), (&ip4_options, 3), (&ip6, 63)][n % 3];
+        wrapped.push(eth_geneve(outer, options, 100, 0x6558, frame));
+    }
+    let more = [
+        "geneve",
+        "geneve 7 and tcp port 80",
+        "geneve 8 or vlan 100",
+        "geneve 8 or geneve 7",
+        "vlan and (geneve or ip)",
+        "pppoes and (geneve or ip)",
+        "not geneve and tcp",
+        "(geneve and udp) or port 80",
+        "ether src aa:bb:cc:dd:ee:ff and not ether multicast",
+        "ip protochain 6 or ip6 protochain 58",
+        "tcp[((tcp[12] & 0xf0) >> 2):2] = 0 or tcp[0:2] + 1 = ip[8] * 2 + 1107",
+        "portrange 70-90 and not udp port 80",
+    ];
+    for filter in ENCAP_VERDICTS.iter().map(|r| r.0).chain(more) {
+        let verdicts = |frames: &[Vec<u8>]| -> Vec<_> {
+            let frames = frames.iter().cloned();
+            frames
+                .zip(plain.iter().map(|inner| run_filter(filter, inner)))
+                .collect()
+        };
+        check_list(
+            &links,
+            &format!("geneve and ({filter})"),
+            &verdicts(&wrapped),
+        );
+        check_list(
+            &links,
+            &format!("geneve 100 and ({filter})"),
+            &verdicts(&wrapped),
+        );
+        // Nothing in `plain` has VNI 9.
+        for f in [
+            format!("geneve 9 or ({filter})"),
+            format!("not geneve 9 and ({filter})"),
+            format!("(geneve 9 and vlan and udp) or ({filter})"),
+        ] {
+            check_list(&links[..1], &f, &verdicts(&plain));
+        }
+    }
+}
+
+/// Without an Ethernet header inside, MAC address primitives do not match, and
+/// `ether[...]` counts from the start of the payload, as in libpcap 1.10.4.
+#[test]
+fn geneve_without_a_frame_inside() {
+    let inner = ip_packet(false, None, 6);
+    for outer in geneve_outers() {
+        let frame = eth_geneve(&outer, 2, 100, 0x0800, &inner);
+        for (filter, want) in [
+            ("geneve and ether src aa:bb:cc:dd:ee:ff", false),
+            ("geneve and ether multicast", false),
+            ("geneve and ether[0] = 0x45", true),
+            ("geneve and ether[0] != 0x45", false),
+            ("geneve and not ether[0] = 0x45", false),
+            ("geneve and ether[len - len] = 0x45", true),
+            ("geneve and ether[9] = ip[9] and tcp", true),
+            ("geneve and ether[0] = 0x46 or ip", true),
+        ] {
+            assert_eq!(run_filter(filter, &frame), want, "{filter}");
+        }
+    }
+}
+
+/// The tag in the metadata is that of the outer frame, so as in libpcap 1.10.3 a
+/// `vlan` after `geneve` does not look there.
+#[test]
+fn live_vlan_after_geneve_reads_the_packet() {
+    let inner = eth_vlan_ipv4_tcp(5, IP_A, IP_B, 1234, 80, 2);
+    let frame = eth_geneve(&geneve_outers()[0], 0, 100, 0x6558, &inner);
+    let filter = "geneve and vlan 5 and tcp port 80";
+    for tag in [None, Some(5), Some(7)] {
+        assert!(run_linux_live(filter, &frame, 0, tag), "{tag:?}");
+        assert!(!run_linux_live("geneve and vlan 7", &frame, 0, tag));
+    }
+    let filter = "vlan 7 and geneve and vlan 5 and tcp port 80";
+    assert!(run_linux_live(filter, &frame, 0, Some(7)));
+    assert!(!run_linux_live(filter, &frame, 0, Some(5)));
+    // Sent frames still have their tag.
+    let tagged = [&frame[..12], &[0x81, 0, 0, 7], &frame[12..]].concat();
+    assert!(run_linux_live(filter, &tagged, 0, None));
+    assert!(!run_linux_live(filter, &frame, 0, None));
+}
+
 /// An unread encapsulation header drops the packet, as in libpcap.
 #[test]
 fn truncated_encapsulation_never_matches() {

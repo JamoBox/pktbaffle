@@ -23,8 +23,8 @@
 //!
 //! A `name` is a word that is no keyword, or any word after a `\`. `port` and
 //! `portrange` take service names, `proto` and `protochain` protocol names.
-//! A `primitive` is a keyword, with a number after some. That of `vlan`, `mpls`
-//! and `pppoes` may be in parentheses.
+//! A `primitive` is a keyword, with a number after some. That of `vlan`, `mpls`,
+//! `pppoes` and `geneve` may be in parentheses.
 //!
 //! `ether proto`, `iso proto`, `ip proto`, `ip6 proto`, `ip protochain` and
 //! `ip6 protochain` also take a keyword without the `\`, which libpcap does not.
@@ -937,8 +937,11 @@ impl Parser<'_> {
             }
 
             // ── encapsulation primitives ─────────────────────────────────────
-            Some(Token::Geneve) => Err(self
-                .err("'geneve' is not supported; 'udp dst port 6081' matches the outer packets")),
+            Some(Token::Geneve) => {
+                self.advance();
+                let vni = self.parse_optional_pnum("Geneve VNI", 0xff_ffff)?;
+                Ok(Primitive::Geneve { vni })
+            }
             Some(Token::Vlan) => {
                 self.advance();
                 let id = self.parse_optional_pnum("VLAN tag", 4095)?;

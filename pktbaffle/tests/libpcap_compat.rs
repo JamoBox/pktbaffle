@@ -232,9 +232,9 @@ fn llc_and_isis_type_program_lengths() {
     }
 }
 
-/// All but the Geneve ones, DECnet addresses out of range, and `mpls and llc`,
-/// which compiles but never matches, are errors in libpcap 1.10.3 too; the
-/// docs list those differences (#176).
+/// All but DECnet addresses out of range and `mpls and llc`, which compiles but
+/// never matches, are errors in libpcap 1.10.3 too; the docs list those
+/// differences (#176).
 #[test]
 fn link_protocol_keywords_rejected() {
     for (filter, why) in [
@@ -266,8 +266,6 @@ fn link_protocol_keywords_rejected() {
         ("pppoes and llc", "after pppoes"),
         ("llc foo", "unknown LLC type name 'foo'"),
         ("llc rr or ui", ""),
-        ("geneve", "'geneve' is not supported"),
-        ("udp and geneve", "'geneve' is not supported"),
         ("mpls and l1", "over mpls"),
     ] {
         let err = try_eth(filter).expect_err(filter).to_string();
@@ -459,6 +457,47 @@ fn encapsulation_primitives() {
         "pppoes",
         "pppoes 100",
     ]);
+}
+
+/// As in libpcap 1.10.3, on every link type: what is inside is Ethernet (#196).
+#[test]
+fn geneve() {
+    let links = [
+        LinkType::Ethernet,
+        LinkType::RawIp,
+        LinkType::LinuxSll,
+        LinkType::BsdLoopback,
+    ];
+    for target in [Target::Classic, Target::Extended] {
+        for link in links {
+            for f in [
+                "geneve",
+                "geneve 100",
+                "geneve (100)",
+                "geneve 0xffffff",
+                "not geneve",
+                "geneve and vlan 5 and mpls and ip",
+                "geneve and ether host aa:bb:cc:dd:ee:ff",
+                "geneve 1 and geneve 2 and llc",
+            ] {
+                compile(f, link, target).unwrap_or_else(|e| panic!("{f:?} {link:?}: {e}"));
+            }
+        }
+        for (f, why) in [
+            (
+                "geneve 16777216",
+                "Geneve VNI 16777216 greater than maximum 16777215",
+            ),
+            ("geneve (1 or 2)", "')'"),
+            ("geneve foo", ""),
+            ("geneve and mpls and vlan", "no VLAN match after MPLS"),
+        ] {
+            let e = compile(f, LinkType::Ethernet, target).expect_err(f);
+            assert!(e.to_string().contains(why), "{f:?}: {e}");
+        }
+    }
+    // For packets that are not Geneve, `vlan` is about the packet itself here.
+    assert!(compile("geneve or vlan", LinkType::RawIp, Target::Classic).is_err());
 }
 
 /// libpcap 1.10.3 rejects each of the first list ("no VLAN match after MPLS",

@@ -79,7 +79,7 @@ for insn in ebpf.instructions() {
 | Ports | needed | `port 80`, `tcp port 443`, `portrange 1-1024` |
 | Fields after the IPv4 header, whose length varies | needed | `tcp[13] & 2 != 0`, `udp[0] = 1`, `icmp[0] = 8` |
 | Packet length | needed | `len > 100`, `less 64`, `greater 64` |
-| `protochain`, and offsets computed from the packet | needed | `ip protochain 6`, `ether[ether[0]] = 1` |
+| `protochain`, `geneve`, and offsets computed from the packet | needed | `ip protochain 6`, `geneve 100`, `ether[ether[0]] = 1` |
 | Protocols, addresses, VLANs, and fields at a fixed offset | not needed | `tcp`, `ip`, `host 1.2.3.4`, `net 10.0.0.0/8`, `ether host aa:bb:cc:dd:ee:ff`, `vlan 100`, `ip[8] = 64`, `icmp6[0] = 128` |
 
 **Program size.** `compile` does not check an extended program against the kernel's limits, so `bpf(2)` can still refuse a long one with `E2BIG`. The kernel takes at most 1,000,000 instructions (`ebpf.len()` gives the count), but the verifier usually gives up long before that, at 8192 branches left to follow: on Linux 6.18 it loads an `or` list of 4000 IPv4 hosts (about 16,000 instructions) and rejects one of 5000.
@@ -323,7 +323,7 @@ For unsupported keywords, and other filters that libpcap treats differently, see
 
 - **Repeated checks** — most repeated protocol checks and packet loads are eliminated, but generated programs are not always minimal.
 - **`ENOMEM` from `SO_ATTACH_FILTER`** — Linux can refuse a filter that is under the 4096-instruction limit; see [Classic BPF](#classic-bpf-targetclassic).
-- **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression; classic BPF has 16 slots. Program length is not checked against the kernel's limits; see [Extended BPF](#extended-bpf-targetextended).
+- **eBPF limits** — a packet offset past 65535 is a `CodegenError`, or no match if it is computed from the packet. So is arithmetic that needs more than 3 scratch slots, which takes 16 fields in one evenly nested expression, or more than 1 behind `geneve`, where 2 are taken; classic BPF has 16 slots. Program length is not checked against the kernel's limits; see [Extended BPF](#extended-bpf-targetextended).
 - **`CAP_PERFMON` (eBPF)** — filters on ports, transport-header fields or `len` need it to load; see [Extended BPF](#extended-bpf-targetextended).
 - **macOS kernel limits** — `BIOCSETF` fails with `EINVAL` for a classic program of more than 512 instructions, or one that computes `%` or `^` from packet fields or `len`, as the macOS kernel's BPF has neither instruction. Run such a program in user space with the [software VM](#software-vm), as [pkttap](../../pkttap/) does.
 - **IPv6 extension headers** — protocol checks (`tcp`, `proto N`, `icmp6`, ...) look through one fragment header and no other extension header; port checks look through none. Both are what libpcap does. `protochain N` looks past up to 8 headers.

@@ -272,6 +272,23 @@ pub fn ip_packet(v6: bool, ext: Option<(u8, u16)>, proto: u8) -> Vec<u8> {
     p
 }
 
+/// Ethernet / `outer` / UDP to port 6081 / Geneve with `options` words of options
+/// / `payload` of ethertype `proto`. `outer` is an IP header, with any protocol.
+pub fn eth_geneve(outer: &[u8], options: u8, vni: u32, proto: u16, payload: &[u8]) -> Vec<u8> {
+    let mut outer = outer.to_vec();
+    let v6 = outer[0] >> 4 == 6;
+    outer[if v6 { 6 } else { 9 }] = IPPROTO_UDP;
+    let ethertype = if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 };
+    let mut p = [&MAC_B[..], &MAC_A, &ethertype.to_be_bytes(), &outer].concat();
+    for field in [1234, 6081, 0, 0, u16::from(options) << 8, proto] {
+        p.extend_from_slice(&field.to_be_bytes());
+    }
+    p.extend_from_slice(&(vni << 8).to_be_bytes());
+    p.extend(std::iter::repeat_n(0xee, usize::from(options) * 4));
+    p.extend_from_slice(payload);
+    p
+}
+
 /// Ethernet / MPLS (label, bottom-of-stack, TTL 64) / IPv4 header.
 pub fn eth_mpls(ethertype: u16, label: u32) -> Vec<u8> {
     let mut p = Vec::new();
