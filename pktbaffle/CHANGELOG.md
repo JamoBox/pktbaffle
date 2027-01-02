@@ -61,6 +61,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   address out of range is an error.
 - **`ppp`, `slip`, `fddi`, `tr` and `wlan`** (#197) are other words for `ether`,
   like `link`: `ppp[0] = 1`, `wlan host 00:11:22:33:44:55`.
+- **`vlan (5)`, `mpls (5)`, `pppoes (5)`, `length` and `byte 0 = 1`** (#307), as
+  in libpcap. `length` is another word for `len`, and `byte N op M` tests
+  `ether[N]` with `=`, `<`, `>`, `&` or `|`. Unlike in libpcap 1.10.5, which
+  forgets to read the byte, `&` and `|` work.
+- **`ifindex N`** (#307), the index of the network interface, and
+  `ast::Primitive::Ifindex`. As it is in the metadata of a Linux socket, only
+  `codegen::compile_linux_live` takes it.
 - **`ebpf::Insn::sub64_reg`**, next to `add64_reg`.
 - **`LinkType::BsdLoopback`** (#315) for `DLT_NULL` captures: loopback on macOS and
   Npcap's loopback adapter on Windows. It works for either byte order and every
@@ -81,6 +88,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Parse errors quote the filter and give a byte offset** (#211):
   `expected 'and' or 'or', got 'foo' at offset 4` instead of
   `unexpected token Some(Ident("foo")) — trailing input`.
+- **Parsing makes fewer allocations** (#98): names in a filter are no longer
+  copied.
 - **Divisors and shift counts are checked by their value** (#198), for `/`, `%`,
   `<<` and `>>`. `ip[8] / ip[0]`, `ip[0] / (0 + 2)` and `ip[0] >> (32 - 4)` now
   compile. libpcap rejects them, as it only looks at the first number written.

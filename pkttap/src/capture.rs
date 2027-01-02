@@ -134,8 +134,8 @@ impl CaptureBuilder {
 
     /// Attach a pre-compiled cBPF program.
     ///
-    /// For a live capture on Linux whose filter contains `vlan`, `inbound` or
-    /// `outbound`, compile it with [`pktbaffle::codegen::compile_linux_live`],
+    /// For a live capture on Linux whose filter contains `vlan`, `inbound`,
+    /// `outbound` or `ifindex`, compile it with [`pktbaffle::codegen::compile_linux_live`],
     /// as [`filter`](Self::filter) does; for anything else, with
     /// [`pktbaffle::compile`].
     ///
@@ -478,9 +478,9 @@ pub(crate) fn parse_filter(filter: &str, netmask: Option<Ipv4Addr>) -> Result<Op
 
 /// The program for `spec`, to attach to a live capture of `datalink` packets.
 ///
-/// On Linux, `vlan`, `inbound` and `outbound` have to look in the kernel's
-/// packet metadata, which is where the direction and a received frame's
-/// outermost tag are. Other kernels have no such metadata for a filter to read,
+/// On Linux, `vlan`, `inbound`, `outbound` and `ifindex` have to look in the
+/// kernel's packet metadata, which is where the direction, the interface and a
+/// received frame's outermost tag are. Other kernels have no such metadata for a filter to read,
 /// and neither do files, whose filters `FileCapture` compiles.
 pub(crate) fn compile_live_filter(
     spec: Option<&FilterSpec>,

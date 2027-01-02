@@ -23,6 +23,9 @@
 //!
 //! A `name` is a word that is no keyword, or any word after a `\`. `port` and
 //! `portrange` take service names, `proto` and `protochain` protocol names.
+//! A `primitive` is a keyword, with a number after some. That of `vlan`, `mpls`
+//! and `pppoes` may be in parentheses.
+//!
 //! `ether proto`, `iso proto`, `ip proto`, `ip6 proto`, `ip protochain` and
 //! `ip6 protochain` also take a keyword without the `\`, which libpcap does not.
 
@@ -240,17 +243,28 @@ fn any_of(terms: impl IntoIterator<Item = Expr>) -> Expr {
 /// The field at `offset` in the network-layer header, or its bits in `mask`,
 /// equals `value`.
 fn header_eq(offset: i32, size: AccessSize, mask: Option<u32>, value: u32) -> Primitive {
-    let mut left = vec![ArithTerm::Load(ByteLoad {
+    let load = ByteLoad {
         layer: Layer::Net,
         offset,
         size,
-    })];
-    if let Some(mask) = mask {
-        left.extend([ArithTerm::Const(mask), ArithTerm::Binary(ArithOp::And)]);
+    };
+    compare_field(load, mask.map(|m| (ArithOp::And, m)), CmpOp::Eq, value)
+}
+
+/// The field that `load` reads, after `arith` if given, compared with `value`.
+fn compare_field(
+    load: ByteLoad,
+    arith: Option<(ArithOp, u32)>,
+    op: CmpOp,
+    value: u32,
+) -> Primitive {
+    let mut left = vec![ArithTerm::Load(load)];
+    if let Some((arith, n)) = arith {
+        left.extend([ArithTerm::Const(n), ArithTerm::Binary(arith)]);
     }
     Primitive::Relation(Relation {
         left: Arith(left),
-        op: CmpOp::Eq,
+        op,
         right: Arith(vec![ArithTerm::Const(value)]),
     })
 }
@@ -309,22 +323,22 @@ struct Level {
 struct Parser<'a> {
     /// What `tokens` were read from.
     src: &'a str,
-    tokens: &'a [Spanned],
+    tokens: &'a [Spanned<'a>],
     pos: usize,
     /// The qualifier an id at the current position gets.
     qual: Option<Qualifier>,
 }
 
 impl Parser<'_> {
-    fn cur_tok(&self) -> Option<&Token> {
+    fn cur_tok(&self) -> Option<&Token<'_>> {
         self.tokens.get(self.pos).map(|s| &s.token)
     }
 
-    fn peek_tok(&self, lookahead: usize) -> Option<&Token> {
+    fn peek_tok(&self, lookahead: usize) -> Option<&Token<'_>> {
         self.tokens.get(self.pos + lookahead).map(|s| &s.token)
     }
 
-    fn advance(&mut self) -> Option<&Token> {
+    fn advance(&mut self) -> Option<&Token<'_>> {
         let t = self.tokens.get(self.pos).map(|s| &s.token);
         if t.is_some() {
             self.pos += 1;
@@ -593,9 +607,7 @@ impl Parser<'_> {
             _ if ether => None,
             (Some(Token::Proto), _) => Some((1, IdKind::AnyIpProto)),
             (Some(Token::Protochain), _) => Some((1, IdKind::AnyIpProtoChain)),
-            (Some(Token::LinkProto(name)), Some(Token::Proto)) if name == "iso" => {
-                Some((2, IdKind::IsoProto))
-            }
+            (Some(Token::LinkProto("iso")), Some(Token::Proto)) => Some((2, IdKind::IsoProto)),
             (Some(Token::LinkProto(name)), Some(Token::Proto))
                 if iso_proto_by_name(name) == Some(ISIS) =>
             {
@@ -929,12 +941,12 @@ impl Parser<'_> {
                 .err("'geneve' is not supported; 'udp dst port 6081' matches the outer packets")),
             Some(Token::Vlan) => {
                 self.advance();
-                let id = self.parse_optional_num("VLAN tag", 4095)?;
+                let id = self.parse_optional_pnum("VLAN tag", 4095)?;
                 Ok(Primitive::Vlan { id })
             }
             Some(Token::Mpls) => {
                 self.advance();
-                let label = self.parse_optional_num("MPLS label", 0xf_ffff)?;
+                let label = self.parse_optional_pnum("MPLS label", 0xf_ffff)?;
                 Ok(Primitive::Mpls { label })
             }
             Some(Token::Pppoed) => {
@@ -943,7 +955,7 @@ impl Parser<'_> {
             }
             Some(Token::Pppoes) => {
                 self.advance();
-                let session_id = self.parse_optional_num("PPPoE session number", u16::MAX)?;
+                let session_id = self.parse_optional_pnum("PPPoE session number", u16::MAX)?;
                 Ok(Primitive::PppoeSession { session_id })
             }
 
@@ -957,6 +969,13 @@ impl Parser<'_> {
                 Ok(Primitive::Outbound)
             }
 
+            // ── other primitives on a number ─────────────────────────────────
+            Some(Token::Byte) => self.parse_byte(),
+            Some(Token::Ifindex) => {
+                self.advance();
+                Ok(Primitive::Ifindex(self.parse_u32()?))
+            }
+
             // ── gateway ─────────────────────────────────────────────────────
             Some(Token::Gateway) => {
                 Err(self.err("'gateway' requires DNS resolution and is not supported"))
@@ -966,6 +985,33 @@ impl Parser<'_> {
 
             _ => Err(self.unexpected("a filter primitive such as 'tcp' or 'host 10.0.0.1'")),
         }
+    }
+
+    /// Parse `byte N op M`, which is short for a [`Relation`] on `ether[N]`. As in
+    /// libpcap, `&` and `|` test that the result is not 0, and there are no other
+    /// operators than these.
+    fn parse_byte(&mut self) -> Result<Primitive> {
+        self.advance(); // consume `byte`
+        let offset = self.parse_u32()? as i32;
+        let (arith, op) = match self.cur_tok() {
+            Some(Token::Eq) => (None, CmpOp::Eq),
+            Some(Token::Lt) => (None, CmpOp::Lt),
+            Some(Token::Gt) => (None, CmpOp::Gt),
+            Some(Token::Amp) => (Some(ArithOp::And), CmpOp::Ne),
+            Some(Token::Pipe) => (Some(ArithOp::Or), CmpOp::Ne),
+            _ => return Err(self.unexpected("'=', '<', '>', '&' or '|' after 'byte' and a number")),
+        };
+        self.advance();
+        let n = self.parse_u32()?;
+        let load = ByteLoad {
+            layer: Layer::Raw,
+            offset,
+            size: AccessSize::Byte,
+        };
+        Ok(match arith {
+            Some(arith) => compare_field(load, Some((arith, n)), op, 0),
+            None => compare_field(load, None, op, n),
+        })
     }
 
     fn parse_ether_prim(&mut self) -> Result<Primitive> {
@@ -1362,12 +1408,9 @@ impl Parser<'_> {
             Some(Token::Arp) => net(Proto::Arp),
             Some(Token::Rarp) => net(Proto::Rarp),
             // Not the others, as in libpcap.
-            Some(Token::LinkProto(name))
-                if matches!(
-                    &**name,
-                    "atalk" | "decnet" | "lat" | "mopdl" | "moprc" | "sca"
-                ) =>
-            {
+            Some(Token::LinkProto(
+                name @ ("atalk" | "decnet" | "lat" | "mopdl" | "moprc" | "sca"),
+            )) => {
                 let ethertype = ethertype_by_name(name).expect("an EtherType");
                 (0, vec![Primitive::EtherProto(ethertype)])
             }
@@ -1470,7 +1513,7 @@ impl Parser<'_> {
             Some(Token::Pim) => 103,
             Some(Token::Igrp) => 9,
             Some(Token::Vrrp) => 112,
-            Some(Token::LinkProto(name)) if name == "isis" => 124,
+            Some(Token::LinkProto("isis")) => 124,
             _ => return self.parse_proto_id(),
         };
         self.advance();
@@ -1553,6 +1596,25 @@ impl Parser<'_> {
             Some(Token::Num(_)) => self.parse_num(what, max).map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// [`Self::parse_optional_num`], where as in libpcap the number may be in
+    /// parentheses: `vlan (5)`. Nothing else may, so a `(` has to start one.
+    fn parse_optional_pnum<T>(&mut self, what: &str, max: T) -> Result<Option<T>>
+    where
+        T: TryFrom<u64> + PartialOrd + std::fmt::Display,
+    {
+        let start = self.pos;
+        while self.eat(&Token::LParen) {}
+        let parens = self.pos - start;
+        if parens == 0 {
+            return self.parse_optional_num(what, max);
+        }
+        let n = self.parse_num(what, max)?;
+        for _ in 0..parens {
+            self.expect(&Token::RParen, "')'")?;
+        }
+        Ok(Some(n))
     }
 
     fn parse_u32(&mut self) -> Result<u32> {

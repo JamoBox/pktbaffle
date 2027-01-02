@@ -7,7 +7,7 @@
 //! - [`compile`] is for everything that works on the packet alone: capture files,
 //!   the software VM, macOS, Windows, and most filters on Linux.
 //! - [`compile_linux_live`] is for a Linux `AF_PACKET` socket, where `vlan`,
-//!   `inbound` and `outbound` have to look in the kernel's packet metadata.
+//!   `inbound`, `outbound` and `ifindex` have to look in the kernel's packet metadata.
 //!
 //! Both return an optimized [`bpf::Program`](crate::bpf::Program). For eBPF see
 //! [`ebpf_codegen`](crate::ebpf_codegen).
@@ -245,6 +245,15 @@ fn unsupported<T>(message: impl Into<String>) -> Result<T> {
     Err(Error::CodegenError {
         message: message.into(),
     })
+}
+
+/// The error for a primitive that only [`compile_linux_live`] takes. `what` is the
+/// primitive and its verb.
+fn needs_metadata<T>(what: &str) -> Result<T> {
+    unsupported(format!(
+        "{what} Linux socket metadata: \
+         use codegen::compile_linux_live on a live AF_PACKET socket"
+    ))
 }
 
 /// `a` and `b` in one list, appending the shorter to the longer: a chain
@@ -653,7 +662,8 @@ fn primitive_guards(prim: &Primitive) -> GuardSet {
         | Primitive::Len { .. }
         | Primitive::Relation(_)
         | Primitive::Inbound
-        | Primitive::Outbound => {}
+        | Primitive::Outbound
+        | Primitive::Ifindex(_) => {}
     }
     g.ip =
         matches!(g.ethertype, Some(0x0800 | 0x86dd)) || g.l4.is_some() || g.port_prereqs.is_some();
@@ -1236,6 +1246,7 @@ impl Codegen {
             Primitive::Len { op, value } => self.emit_len(*op, *value),
             Primitive::Inbound => self.emit_direction(false),
             Primitive::Outbound => self.emit_direction(true),
+            Primitive::Ifindex(n) => self.emit_ifindex(*n),
             Primitive::Relation(r) => self.emit_relation(r),
         }
     }
@@ -1920,12 +1931,7 @@ impl Codegen {
         self.push(Insn::ldh_abs(match self.link {
             LinkType::LinuxSll => 0,
             _ if self.live => SKF_AD_PKTTYPE,
-            _ => {
-                return unsupported(
-                    "inbound and outbound need Linux socket metadata: \
-                     use codegen::compile_linux_live on a live AF_PACKET socket",
-                )
-            }
+            _ => return needs_metadata("inbound and outbound need"),
         }));
         let outgoing = self.push(Insn::jeq_k(4, 0, 0));
         Ok(if outbound {
@@ -1933,6 +1939,16 @@ impl Codegen {
         } else {
             Patch::Jt(outgoing).into()
         })
+    }
+
+    /// Compare the index of the interface. As for `emit_direction`, it does not
+    /// move with the headers.
+    fn emit_ifindex(&mut self, n: u32) -> Result<Patches> {
+        if !self.live {
+            return needs_metadata("ifindex needs");
+        }
+        self.push(Insn::ldw_abs(SKF_AD_IFINDEX));
+        Ok(self.eq(n).into())
     }
 
     // ── VLAN ──────────────────────────────────────────────────────────────────
@@ -2221,7 +2237,7 @@ impl Codegen {
 /// constructs that are valid syntax but cannot be represented in classic BPF
 /// for the requested link type (e.g. `mpls` on anything but [`LinkType::Ethernet`]),
 /// for filters that no packet can match (`tcp and udp`), for `inbound` and `outbound` unless the link type is [`LinkType::LinuxSll`]
-/// (see [`compile_linux_live`]), for `ip broadcast` without a netmask (see
+/// and for `ifindex` (see [`compile_linux_live`]), for `ip broadcast` without a netmask (see
 /// [`Expr::set_netmask`]),
 /// and when the finished program is longer than
 /// [`BPF_MAXINSNS`] (4096) instructions, the most the
@@ -2243,7 +2259,8 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
 ///
 /// `inbound` and `outbound` also need the metadata, except on
 /// [`LinkType::LinuxSll`], whose header has the direction. [`compile`] rejects
-/// them for the other link types. A filter with none of these primitives gives
+/// them for the other link types. `ifindex` needs it for every link type, and
+/// [`compile`] always rejects it. A filter with none of these primitives gives
 /// the same program as [`compile`].
 ///
 /// Use the result only on such a socket, with Linux 3.8 or later. Elsewhere
@@ -2264,7 +2281,7 @@ pub fn compile(expr: &Expr, link: LinkType) -> Result<Program> {
 ///
 /// # Errors
 ///
-/// As [`compile`], but `inbound` and `outbound` always compile.
+/// As [`compile`], but `inbound`, `outbound` and `ifindex` always compile.
 pub fn compile_linux_live(expr: &Expr, link: LinkType) -> Result<Program> {
     generate(expr, link, true).and_then(program)
 }

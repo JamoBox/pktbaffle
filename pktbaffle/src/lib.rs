@@ -42,8 +42,8 @@
 //!   them or to write some by hand.
 //! - [`ast`] is the parsed form of a filter, which [`parse`] returns.
 //! - [`codegen`] and [`ebpf_codegen`] compile that form.
-//!   [`codegen::compile_linux_live`] is for filters with `vlan`, `inbound` or
-//!   `outbound` on a live Linux socket.
+//!   [`codegen::compile_linux_live`] is for filters with `vlan`, `inbound`,
+//!   `outbound` or `ifindex` on a live Linux socket.
 //! - [`optimizer`] shortens classic BPF. [`compile`] has already done so.
 #![cfg_attr(feature = "vm", doc = "- [`vm`] runs classic BPF in software.")]
 //!
@@ -179,9 +179,10 @@ pub use bpf::Insn;
 pub enum Target {
     /// Classic BPF (cBPF) — for `SO_ATTACH_FILTER` / raw socket filters.
     ///
-    /// For a filter with `vlan`, `inbound` or `outbound` on a Linux `AF_PACKET`
-    /// socket, use [`codegen::compile_linux_live`] instead: the VLAN tag of a
-    /// received frame and the direction are not in the packet data there.
+    /// For a filter with `vlan`, `inbound`, `outbound` or `ifindex` on a Linux
+    /// `AF_PACKET` socket, use [`codegen::compile_linux_live`] instead: the VLAN
+    /// tag of a received frame, the direction and the interface are not in the
+    /// packet data there.
     ///
     /// The kernel accepts at most [`bpf::BPF_MAXINSNS`] (4096) instructions,
     /// so [`compile`] returns [`Error::CodegenError`] instead of a longer
@@ -321,8 +322,8 @@ impl Program {
 ///
 /// As in libpcap, a filter that is empty or only whitespace matches every packet.
 ///
-/// For a live capture on Linux whose filter contains `vlan`, `inbound` or
-/// `outbound`, use [`codegen::compile_linux_live`] instead.
+/// For a live capture on Linux whose filter contains `vlan`, `inbound`,
+/// `outbound` or `ifindex`, use [`codegen::compile_linux_live`] instead.
 ///
 /// # Example
 ///

@@ -9,6 +9,7 @@
 - [Link-layer protocols](#link-layer-protocols)
 - [VLAN and MPLS](#vlan-and-mpls)
 - [Packet direction](#packet-direction)
+- [Network interface](#network-interface)
 - [Broadcast and multicast](#broadcast-and-multicast)
 - [Packet length](#packet-length)
 - [Raw byte access](#raw-byte-access)
@@ -306,7 +307,10 @@ mpls                      # any MPLS-labeled packet (EtherType 0x8847)
 mpls 1000                 # MPLS label 1000 specifically
 pppoed                    # PPPoE Discovery (EtherType 0x8863)
 pppoes                    # PPPoE Session (EtherType 0x8864)
+pppoes 0x27               # PPPoE session 0x27 specifically
 ```
+
+The number may be in parentheses, as in `vlan (100)`, but it has to be a single one: `vlan (100 or 200)` is an error, as in libpcap.
 
 To match traffic inside a VLAN, an MPLS label stack or a PPPoE session, combine the primitive with another expression. Everything after it is decoded past its header:
 
@@ -350,6 +354,12 @@ As in libpcap, `vlan` and `mpls` are a `CodegenError` for every link type but `L
 
 The header of `LinkType::LinuxSll` says which it is, so there these work with every target. For the other link types only a Linux `AF_PACKET` socket knows the direction, in the same metadata as [VLAN tags](#vlan-and-mpls): use `codegen::compile_linux_live`. `compile` returns a `CodegenError`, because files, macOS, Windows and XDP do not have it.
 
+## Network interface
+
+`ifindex 2` matches packets seen on the network interface with index 2, which `ip link` shows. That is useful on a socket that captures from every interface: `(ifindex 2 or ifindex 3) and tcp`.
+
+The index is not in the packet, for any link type, but in the metadata of a Linux `AF_PACKET` socket. Use `codegen::compile_linux_live`; `compile` returns a `CodegenError`, also for XDP, which has the index but where `ifindex` is not supported yet. libpcap rejects `ifindex` for capture files too. Only a plain number can follow it: `ifindex (2)` and `ifindex > 2` are errors, as in libpcap.
+
 ## Broadcast and multicast
 
 ```
@@ -386,6 +396,9 @@ len != 1500               # anything but 1500 bytes
 
 less 64                   # synonym for len <= 64
 greater 1400              # synonym for len >= 1400
+
+length > 1500             # "length" is another word for "len"
+length - 14 > 100
 ```
 
 In the [software VM](usage.md#software-vm) that length comes from the caller. In an eBPF program it is the length of the XDP buffer.
@@ -445,6 +458,16 @@ icmp[icmptype] == icmp-echo           # ping request
 icmp[icmptype] == icmp-unreach        # destination unreachable
 icmp6[icmp6type] == icmp6-echo        # IPv6 ping request
 tcp[tcpflags:1] == tcp-syn            # with an explicit size
+```
+
+`byte N op M` is an older way to test one byte, counted as in `ether[N]`. Only these operators and plain numbers work, as in libpcap:
+
+```
+byte 0 = 1                # ether[0] = 1
+byte 14 < 0x50            # ether[14] < 0x50
+byte 14 > 0x45            # ether[14] > 0x45
+byte 0 & 1                # ether[0] & 1 != 0
+byte 20 | 0               # ether[20] | 0 != 0
 ```
 
 ## Named constants

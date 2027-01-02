@@ -26,7 +26,7 @@ use std::collections::HashMap;
 
 use crate::bpf::{
     Insn, BPF_ABS, BPF_ALU, BPF_IND, BPF_JA, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_LDX, BPF_MEM,
-    BPF_MISC, BPF_RET, BPF_ST, BPF_STX, BPF_TXA, BPF_X, SKF_AD_PKTTYPE,
+    BPF_MISC, BPF_RET, BPF_ST, BPF_STX, BPF_TXA, BPF_X, SKF_AD_IFINDEX, SKF_AD_PKTTYPE,
 };
 
 /// How many scratch slots, from `M[0]` up, programs may use: the eBPF backend
@@ -36,6 +36,12 @@ pub(crate) const CACHE_SLOTS: u32 = 3;
 /// Absolute loads from here up (`SKF_AD_OFF`) are Linux ancillary data, not
 /// packet fields: some depend on A and X, or differ each time.
 const ANCILLARY: u32 = 0xffff_f000;
+
+/// True for a load of ancillary data that may not be the same each time.
+fn varies(insn: Insn) -> bool {
+    let is_abs = insn.code & 0x07 == BPF_LD && insn.code & 0xe0 == BPF_ABS;
+    is_abs && insn.k >= ANCILLARY && !matches!(insn.k, SKF_AD_PKTTYPE | SKF_AD_IFINDEX)
+}
 
 /// Optimize a program in place, without changing which packets it accepts.
 ///
@@ -196,10 +202,9 @@ fn number_values(insns: &[Insn], targets: &[[usize; 2]]) -> (Vec<u32>, Vec<bool>
         let class = insn.code & 0x07;
         let mode = insn.code & 0xe0;
         let to_a = writes_a(insn);
-        let ancillary = mode == BPF_ABS && insn.k >= ANCILLARY;
         if to_a || class == BPF_LDX || class == BPF_MISC {
             let number = match class {
-                BPF_LD | BPF_LDX if mode != BPF_MEM && !ancillary => {
+                BPF_LD | BPF_LDX if mode != BPF_MEM && !varies(insn) => {
                     let base = if mode == BPF_IND { x } else { 0 };
                     let key = (insn.code, insn.k, base);
                     *loads.entry(key).or_insert_with(&mut fresh)
@@ -269,9 +274,7 @@ pub(crate) fn never_accepts(insns: &[Insn], targets: &[[usize; 2]]) -> bool {
                 let base = match class {
                     BPF_ALU if insn.code & BPF_X == 0 => Some(a),
                     BPF_LD if mode == BPF_IND => Some(x),
-                    // The packet type is the same each time.
-                    BPF_LD if mode == BPF_ABS && insn.k == SKF_AD_PKTTYPE => Some(0),
-                    BPF_LD if mode == BPF_ABS && insn.k >= ANCILLARY => None,
+                    BPF_LD if varies(insn) => None,
                     BPF_LD | BPF_LDX if mode != BPF_MEM => Some(0),
                     _ => None,
                 };
@@ -894,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn ancillary_loads_are_never_reused() {
+    fn ancillary_loads_that_vary_are_not_reused() {
         // SKF_AD_NLATTR searches for the attribute type in X.
         let nlattr = Insn::ldw_abs(ANCILLARY + 12);
         let mut insns = vec![
