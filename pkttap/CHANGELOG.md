@@ -96,6 +96,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   intact length, it goes on with the next block, unless it is an interface or
   section header block, which later packets depend on. It returned the same error
   on every call, so a program that skips errors never finished.
+- **A bad pcapng block before the first interface is ignored** (#327), as in
+  libpcap, unless it is a packet, interface or section header block. It made
+  `open()` fail, although the packets could be read.
 - **pcapng timestamps use the resolution and offset of their interface**
   (#312). They were always taken for nanoseconds, so packets from files in
   microseconds, the default of the format, were dated January 1970. A timestamp

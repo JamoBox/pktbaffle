@@ -1,5 +1,7 @@
 mod common;
 
+use common::pcapng_block_le as block;
+
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -532,9 +534,6 @@ fn bad_pcapng_blocks_are_stepped_over() {
     let (a, b) = ([1u8; 20], [2u8; 24]);
     let good = common::pcapng_bytes(&[ETHERNET], &[(0, &a), (0, &b)]);
     let second = 48 + 32 + a.len();
-    let block = |kind, fields: &[u32], rest: &[u8]| {
-        common::pcapng_block(Endianness::Little, kind, fields, rest)
-    };
     let packet =
         |captured, options: &[u8]| block(6, &[0, 0, 0, captured, 20], &[&a[..], options].concat());
     for (name, bad) in [
@@ -568,9 +567,6 @@ fn bad_pcapng_blocks_are_stepped_over() {
 fn bad_interface_and_section_blocks_end_the_capture() {
     let pkt = [1u8; 20];
     let good = common::pcapng_bytes(&[ETHERNET], &[(0, &pkt)]);
-    let block = |kind, fields: &[u32], rest: &[u8]| {
-        common::pcapng_block(Endianness::Little, kind, fields, rest)
-    };
     for (name, bad) in [
         // `if_tsresol` with a length of 200.
         ("interface", block(1, &[1, 0], &[9, 0, 200, 0])),
@@ -582,6 +578,40 @@ fn bad_interface_and_section_blocks_end_the_capture() {
         assert_eq!(cap.next().unwrap().unwrap().data(), pkt, "{name}");
         assert!(cap.next().is_err(), "{name}");
         assert!(cap.next().unwrap().is_none(), "{name}");
+    }
+}
+
+/// Before the first interface, a bad block must not make `open` fail, unless the
+/// packets depend on it.
+#[test]
+fn bad_pcapng_blocks_before_the_first_interface() {
+    let pkt = [1u8; 20];
+    let good = common::pcapng_bytes(&[RAW], &[(0, &pkt)]);
+    let open = |bad: Vec<u8>| {
+        let mut bytes = good.clone();
+        bytes.splice(28..28, bad); // after the section header
+        let tmp = common::temp_file(&bytes);
+        Capture::from_file(tmp.path())
+            .open()
+            .map(|cap| (cap.link_type(), common::read_all(tmp.path())))
+    };
+    for (name, bad) in [
+        ("name resolution without an end", block(4, &[], &[])),
+        ("statistics", block(5, &[0], &[])),
+    ] {
+        let (link_type, got) = open(bad).expect(name);
+        assert_eq!(link_type, LinkType::RawIp, "{name}");
+        assert_eq!(got.len(), 1, "{name}");
+        assert_eq!(got[0].data(), pkt, "{name}");
+    }
+    for (name, bad) in [
+        // `if_tsresol` with a length of 200.
+        ("interface", block(1, &[1, 0], &[9, 0, 200, 0])),
+        ("section header", block(0x0A0D0D0A, &[0, 1, 0, 0], &[])),
+        // No interface yet, so the contents don't matter.
+        ("packet", block(6, &[], &[])),
+    ] {
+        assert!(open(bad).is_err(), "{name}");
     }
 }
 
