@@ -53,6 +53,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `BsdLoopback` there and not `Ethernet`, and `Dump` labels files accordingly. On
   macOS this also fixes filters on tunnels, such as `utun0`, and on both systems
   those on raw IP interfaces.
+- **Filters that the macOS kernel refuses work in live captures** (#306): those
+  with `%` or `^` on packet fields or `len`, and those of more than 512
+  instructions, such as a long list of hosts. Opening the capture failed. They now
+  run in user space, as in libpcap.
 - **`Dump` writes `.pcap` files in the byte order of the host** (#315), as it does
   `.pcapng` files, and not always big-endian. tcpdump filters such as `ip` and `udp`
   matched nothing in files of loopback packets.

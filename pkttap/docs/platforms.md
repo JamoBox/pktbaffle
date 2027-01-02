@@ -57,6 +57,8 @@ pkttap uses `/dev/bpf*` character devices with `BIOCSETF` for kernel-level cBPF 
 
 **Receive path:** each `read()` returns a batch of packets from a 512 KiB kernel buffer, the size libpcap uses.
 
+**Filters the kernel refuses:** the kernel takes at most 512 instructions, and has none for `%` and `^`. pkttap runs such filters in user space instead, as libpcap does, with the same results. The kernel then copies every packet to the process, which takes more CPU time and fills the buffer sooner, so watch `dropped` in the [capture statistics](capture.md#capture-statistics) on a busy interface.
+
 **Privileges:** `/dev/bpf*` is typically root-only. Either run as root or use Wireshark's `ChmodBPF` helper to grant access to a group.
 
 **Interface names:** Use names shown by `ifconfig` (e.g., `en0`, `en1`).
