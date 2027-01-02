@@ -17,7 +17,8 @@ env:
 # 7 runners: stable/beta/nightly × ubuntu/windows, plus stable on macos.
 # Hosted macOS runners are scarce: a job that waits 15 minutes without getting
 # one is cancelled, so macOS asks for a single runner. Ubuntu and Windows cover
-# the beta and nightly channels.
+# the beta and nightly channels. This is the only job that tests on macOS, as
+# ci.yml leaves it out for the same reason.
 jobs:
   matrix:
     name: test (${{ matrix.os }}, ${{ matrix.rust }})
