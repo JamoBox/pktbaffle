@@ -161,6 +161,8 @@ pub(super) fn packet_ref(
     PacketRef::new(data, ts_sec, ts_nsec, orig_len, link_type)
 }
 
+/// The link type for an `ARPHRD_*` value from linux/if_arp.h. `Unknown` holds that
+/// value, not a `LINKTYPE_*` one.
 fn arphrd_to_datalink(arphrd: u32) -> DataLink {
     match arphrd {
         // ARPHRD_ETHER=1, ARPHRD_LOOPBACK=772: AF_PACKET on loopback prepends a
@@ -171,8 +173,20 @@ fn arphrd_to_datalink(arphrd: u32) -> DataLink {
         801 => DataLink::IEEE802_11,
         802 => DataLink::IEEE802_11_PRISM,
         803 => DataLink::IEEE802_11_RADIOTAP,
-        // Mostly tunnels.
-        _ => DataLink::RAW,
+        804 => DataLink::IEEE802_15_4_NOFCS,
+        824 => DataLink::NETLINK,
+        // Packets start with the IP header. These are the types for which the
+        // kernel's dev_is_mac_header_xmit() is false, and others whose drivers
+        // work the same way.
+        256..=259 | 264 // SLIP, CSLIP, SLIP6, CSLIP6, ADAPT
+        | 15 | 518 // DLCI, RAWHDLC
+        | 512 | 519 // PPP, RAWIP
+        | 768 | 769 | 776 // TUNNEL, TUNNEL6, SIT
+        | 778 | 779 | 823 // IPGRE, PIMREG, IP6GRE
+        | 821 | 825 // PHONET_PIPE, 6LOWPAN
+        | 0xFFFE | 0xFFFF // NONE (TUN, WireGuard), VOID
+        => DataLink::RAW,
+        _ => DataLink::Unknown(arphrd),
     }
 }
 
@@ -254,7 +268,13 @@ impl LinuxLive {
     ) -> Result<Self> {
         let snaplen = snaplen as usize;
         let datalink = query_datalink(iface)?;
-        let filter = filter(datalink)?;
+        let filter = filter(datalink).map_err(|e| match (e, datalink) {
+            // The number is not a `LINKTYPE_*` value, which the message implies.
+            (Error::Platform(_), DataLink::Unknown(arphrd)) => Error::Platform(format!(
+                "filters do not support the link type of {iface} (ARPHRD {arphrd})"
+            )),
+            (e, _) => e,
+        })?;
 
         let fd = packet_socket(ETH_P_ALL)?;
 
@@ -725,6 +745,25 @@ mod tests {
             buf.0.as_ptr() as usize % std::mem::align_of::<libc::cmsghdr>(),
             0
         );
+    }
+
+    /// #325: all but a few types were taken for raw IP.
+    #[test]
+    fn only_raw_ip_interfaces_are_raw_ip() {
+        let raw = [
+            15, 256, 257, 258, 259, 264, 512, 518, 519, 768, 769, 776, 778, 779, 821, 823, 825,
+            0xFFFE, 0xFFFF,
+        ];
+        for arphrd in 0..=0xFFFF {
+            let got = arphrd_to_datalink(arphrd);
+            assert_eq!(got == DataLink::RAW, raw.contains(&arphrd), "{arphrd}");
+            let ethernet = matches!(arphrd, 1 | 772);
+            assert_eq!(got == DataLink::ETHERNET, ethernet, "{arphrd}");
+            assert_eq!(
+                crate::codec::filter_link_type(got).is_ok(),
+                ethernet || got == DataLink::RAW
+            );
+        }
     }
 
     #[test]

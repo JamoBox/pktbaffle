@@ -26,7 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Breaking: `LinkType` is `#[non_exhaustive]`** (#315). A `match` on it needs a
   `_` arm.
 - **Breaking: a filter string on an interface with an unsupported link type is an
-  error** (#315), as for files, e.g. Wi-Fi in monitor mode. Such captures were
+  error** (#315, #325), as for files, e.g. Wi-Fi in monitor mode or netlink monitor. Such captures were
   filtered as Ethernet, or on Linux as raw IP. Without a filter they still work,
   and `link_type()` is now `Ethernet` for them on Linux too.
 - **Breaking: some filter strings that libpcap rejects are now errors**
